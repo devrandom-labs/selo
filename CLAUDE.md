@@ -1,0 +1,121 @@
+# CLAUDE.md
+
+Guidance for Claude Code (claude.ai/code) working in this repository.
+
+## What this is
+
+**bombay-keri** is the **KERI identity layer**: it models a KERI Key Event Log
+(KEL) as a nexus aggregate, so an actor's identity *is* its AID
+(Autonomic Identifier). It answers the question *"what is an identity?"* — the
+rules of self-sovereign identity — as a platform-agnostic library that both
+full-node actors and edge clients share.
+
+This is a **private** repo, layered above the nexus adapter:
+
+```
+bombay-sdk                    (phone/desktop/web clients — depend on this)
+        │
+bombay-keri  ← YOU ARE HERE   (KEL as aggregate; actor identity = AID)
+        │  depends on ↓
+bombay-nexus  +  cesr (public)
+```
+
+Depend on `bombay-nexus` (the runtime adapter) and the **published** `cesr`
+crate (KERI/CESR encoding primitives) — never re-implement CESR here. This repo
+references only the layer below; nothing below ever references it.
+
+> This layer owns identity *semantics* (what a KEL is, how an AID rotates), not
+> device-specific key storage — that is the SDK's job (Secure Enclave, Android
+> Keystore, browser storage). Keep the two apart: the rules live here; where a
+> key physically lives lives in `bombay-sdk`.
+
+## Working method: cards-driven + TDD
+
+This project is **GitHub-project-cards-driven with test-driven development**. Do
+not freelance work.
+
+1. **Start from a card.** All work is scoped by GitHub issues ("cards") on this
+   repo's project board, organized into milestones. Pick the next unblocked
+   card; reference its number in branches, commits, and PRs. Every branch name
+   includes its card number.
+2. **Test first.** Every code change is test-driven — write the failing test,
+   watch it fail, then implement to green.
+3. **Keep `README.md` a user-facing public-API document — maintain it per
+   *card*, not per *commit*.** Card numbers, per-module test narratives, and
+   internal progress live in commits/PRs, never the README.
+4. **`nix flake check` is the single gate** (build + clippy + fmt + tests),
+   mirroring the sibling `bombay`/`nexus` repos.
+5. **No Claude/Anthropic attribution** in commit messages or PR bodies (no
+   `Co-Authored-By` trailer, no "Generated with" line).
+
+### Checking cards — use `gh`
+
+Use the **`joeldsouzax`** account (`gh auth status` should show it active; if
+not, `gh auth switch --user joeldsouzax`).
+
+```bash
+gh issue list --repo devrandom-labs/<this-repo> --state open
+gh issue view <N> --repo devrandom-labs/<this-repo>
+```
+
+The Status field on the board is **Todo / In Progress / Done**.
+
+## Engineering rules (distilled from the nexus project)
+
+This repo holds the **same hygiene bar** as `nexus`/`bombay` — the "god-level"
+clippy config, adopted verbatim once code lands. In nexus each rule "exists
+because of a real bug found in this codebase." They are non-negotiable.
+
+**0. Facts only — no assumptions, no opinions.** If you don't know, say so and
+research it. No "I think / cleaner / feels better." Technical claims about
+algorithms, concurrency, or crypto must cite a primary source. Uncertainty is a
+fact: state it rather than collapsing it into confidence.
+
+**1. Atomicity.** Any operation doing 2+ store calls (multi-key reads,
+read-then-write) must share one transaction/snapshot. Derived state
+(projections, snapshots) is best-effort and re-derivable; it must never block
+event persistence.
+
+**2. Arithmetic safety.** No bare arithmetic in production — use
+`checked_add`/`checked_sub`, return `Err` on overflow. `saturating_add` is
+banned. `debug_assert` is NOT a safety check — use a runtime check for anything
+that would corrupt data.
+
+**3. Error handling.** One variant = one failure domain. Never erase typed
+errors into `Box<dyn Error>` when callers match on them; never discard the
+original with `|_|` (wrap via `#[source]`/`#[from]`). Unknown values are
+`Option`, not sentinels. Overflow/limit errors must NOT reuse a retry-eligible
+code like `Conflict`. All error types use `thiserror`. No `#[non_exhaustive]`
+on enums. Validate at each crate boundary.
+
+**4. API design.** No unused generics/associated types (YAGNI). Internal wire
+helpers are `pub(crate)`, not `pub`. `#[doc(hidden)]` is not access control —
+test-only methods are `#[cfg(test)]`/`#[cfg(feature = "testing")]`. Panics are
+for programmer bugs, never capacity/data limits (return `Result`).
+`new_unchecked` means no validation; if it `assert!`s, it's `new`.
+
+**5. Concurrency.** `Relaxed` ordering requires a structural proof, not a
+comment. Make the invariant self-contained with `Acquire`/`Release` or a mutex.
+
+**6. Functional-first, allocate-last.** Prefer combinators over imperative
+`if`/`match` for simple data flow. Lazy over eager. Borrow before own; justify
+every `clone`/`to_string`/`Box::new` in a hot path. `let ... else` over
+`if let ... else { return }`. All `use` at the top of the file.
+
+**7. Testing — the 4 cross-cutting categories come first** (with TDD, write them
+failing first): (1) Sequence/Protocol — multi-step interactions on the same
+object; (2) Lifecycle — create/close/corrupt/reopen; (3) Defensive boundary —
+inputs that violate an upstream crate's guarantees; (4) Linearizability/
+isolation — concurrent readers+writers with snapshot-consistency assertions.
+
+**8. Test quality.** Calls the actual SUT (don't reimplement prod logic and test
+the reimplementation). Can actually fail. Asserts the *specific* correct value
+(`assert_eq!`, not `contains`). "Concurrent" tests use real overlap
+(`tokio::spawn` + `Barrier`). Proptest ranges include boundaries. Bug-probe
+tests FAIL when the bug exists.
+
+**Shared conventions:** Rust edition 2024; **stable Rust only** (so non-Nix users
+can build with plain `rustup`); conventional commits with scope; dual
+MIT OR Apache-2.0; workspace dependencies declared once in root
+`[workspace.dependencies]`; `nix flake check` is the one CI gate. Adopt
+`cargo-hakari` (workspace-hack) as nexus does.
