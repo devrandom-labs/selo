@@ -119,3 +119,32 @@ can build with plain `rustup`); conventional commits with scope; dual
 MIT OR Apache-2.0; workspace dependencies declared once in root
 `[workspace.dependencies]`; `nix flake check` is the one CI gate. Adopt
 `cargo-hakari` (workspace-hack) as nexus does.
+
+## Architectural decisions — measure, question, decide (principal-engineer bar)
+
+Refactors and design are not "make it compile cleaner." Every load-bearing
+design choice must be **surfaced, measured, and decided against the real
+target** — not inherited by default. (Nexus's rule 9, carried over verbatim in
+spirit: it exists because a silent denormalization once stored a full second
+copy of every event and the cost was never stated or measured.)
+
+- **Don't take the premise (or the existing design) at face value.** A task that
+  says "this is bloated / badly designed" is a hypothesis to verify, not a fact
+  to execute. Measure first, then report the honest reframe.
+- **Surface the implicit load-bearing decision.** Every layer hides one or two
+  choices that dominate its cost/behavior. Make them explicit in code + docs; a
+  silent architectural trade is a defect even when the code "works."
+- **Measure the fork, don't assert it.** A design fork ("copy vs pointer",
+  "denormalize vs normalize", "full zenoh vs zenoh-pico", "liveliness vs
+  heartbeat") ships with data attached. Benchmark it. "Facts only" (rule 0)
+  applies to *design* tradeoffs, not just APIs.
+- **Weight by the real target: IoT / mobile-first.** Decide by the *primary*
+  deployment's binding constraint (flash-write, storage, battery, intermittent
+  connectivity on-device), not the convenient server/default case. Ask "what
+  does this cost on the constrained device, and is the benefit even used there?"
+- **Make genuine either-way forks configurable, with a safe default.** When two
+  real deployments have opposite optima, expose a knob rather than hardcoding one
+  — and keep the default safe / least-surprising.
+- **A "keep it as-is" conclusion is legitimate — but only once measured.** The
+  answer can be "the existing design is right," but you must have the numbers and
+  the explicit rationale, not a shrug.
