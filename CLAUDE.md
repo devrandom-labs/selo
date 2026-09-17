@@ -1,33 +1,68 @@
 # CLAUDE.md
 
-Guidance for Claude Code (claude.ai/code) working in this repository.
+Guidance for AI coding agents working in this repository.
 
 ## What this is
 
-**bombay-keri** is the **KERI identity layer**: it models a KERI Key Event Log
-(KEL) as a nexus aggregate, so an actor's identity *is* its AID
-(Autonomic Identifier). It answers the question *"what is an identity?"* — the
-rules of self-sovereign identity — as a platform-agnostic library that both
-full-node actors and edge clients share.
+**Selo** is the **KERI identity layer** of the devrandom stack: a
+runtime-independent, strongly typed KERI identity domain — controller
+authority, witnesses, watchers, custody, delegation, receipts, duplicity
+judgments, OOBI evidence, and canonical Zenoh naming — as platform-agnostic
+Rust crates shared by full-node actors and edge clients. KERI AIDs are the
+identity plane; Bombay addresses, entity IDs, Mnesis stream identifiers,
+SAIDs, and Zenoh names are distinct routing, content, incarnation, and
+transport identifiers and are never conflated.
 
-This is a **private** repo, layered above the nexus adapter:
+Workspace layout and dependency direction:
 
 ```
-bombay-sdk                    (phone/desktop/web clients — depend on this)
-        │
-bombay-keri  ← YOU ARE HERE   (KEL as aggregate; actor identity = AID)
-        │  depends on ↓
-bombay-nexus  +  cesr (public)
+selo-bombay   (runtime composition: actors, admission, delivery, Zenoh, relay)
+     │  depends on ↓
+selo-mnesis   (durability: aggregates/commands/events/replay on Mnesis)
+     │  depends on ↓
+selo-core     (no_std-capable KERI domain: state algebra, kevery verdicts,
+               receipts, custody contracts, OOBI types, naming, errors)
+selo-naming   (AID-rooted, injective Zenoh naming and parsing laws — see docs/naming.md)
 ```
 
-Depend on `bombay-nexus` (the runtime adapter) and the **published** `cesr`
-crate (KERI/CESR encoding primitives) — never re-implement CESR here. This repo
-references only the layer below; nothing below ever references it.
+- **selo-core owns KERI semantics**: state algebra, kevery classification,
+  evidence, and custody *contracts* — not device key storage, which is the
+  SDK's job. Runtime-neutral: no clocks, tasks, channels, or storage in core.
+- **selo-mnesis owns durability** (Mnesis 0.3.1). **selo-bombay owns runtime
+  composition** and integrates Bombay from **current source at exact revision
+  `1881950e`** per standing direction — never the published `bombay-rs`
+  0.1.0 artifact.
+- **Host-owned KERI concerns** (upstream provides nothing here — gap G-09 in
+  `docs/bombay-integration-status.md`): KEL storage, OOBI resolution, escrow,
+  duplicity evidence, witness-receipt accumulation, witness networking.
 
-> This layer owns identity *semantics* (what a KEL is, how an AID rotates), not
-> device-specific key storage — that is the SDK's job (Secure Enclave, Android
-> Keystore, browser storage). Keep the two apart: the rules live here; where a
-> key physically lives lives in `bombay-sdk`.
+## Verified upstream dependencies (2026-09-17 — see `docs/dependency-contracts.md`)
+
+- `cesr-rs` 0.11.x — package name `cesr-rs`, **library import name `cesr`**.
+  The bare `cesr` name on crates.io is an unrelated **yanked** crate.
+- `keri-events` 0.4.0 — `MessageType` is exactly `{Icp, Rot, Ixn, Dip, Drt,
+  Rct}`; TEL/`Exn` vocabulary is HEAD-only (gap G-08).
+- `keri-codec` 0.8.0 — enable its `alloc` feature: `cesr-stream` 0.6.0 does
+  **not** compile featureless; `keri-codec/alloc` forwards
+  `cesr-stream/alloc`.
+- `keri-rs` 0.0.14 — published sans-IO `KeyState` fold. **Open decision D1**
+  (`docs/domain-model.md`): adopt it vs own the fold in selo-core. Do not
+  adopt it without human ratification.
+- `mnesis` 0.3.1; `thiserror` 2.0.18 (`default-features = false`).
+
+Bombay-family dependencies stay unwired in `selo-core`/`selo-mnesis`; they
+enter only through `selo-bombay` in the integration wave.
+
+## Design documents (read before architecture work)
+
+- `docs/domain-model.md` — canonical vocabulary, KEL state algebra, the
+  nine-way `KeveryVerdict` sum, typed error sums, public type proposals, open
+  decisions D1–D6.
+- `docs/dependency-contracts.md` — pinned upstream APIs, tarball parity,
+  promotion gates.
+- `docs/bombay-integration-status.md` — capability table + gap register
+  G-01–G-09.
+- `docs/naming.md` — Zenoh naming laws.
 
 ## Working method: cards-driven + TDD
 
