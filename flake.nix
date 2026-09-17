@@ -33,7 +33,12 @@
           sha256 = "sha256-mvUGEOHYJpn3ikC5hckneuGixaC+yGrkMM/liDIDgoU=";
         };
         craneLib = (crane.mkLib pkgs).overrideToolchain toolchain;
-        src = craneLib.fileset.commonCargoSources ./.;
+        # commonCargoSources yields the cargo-relevant fileset; toSource
+        # materializes it as the path crane's derivations require.
+        src = pkgs.lib.fileset.toSource {
+          root = ./.;
+          fileset = craneLib.fileset.commonCargoSources ./.;
+        };
         commonArgs = {
           inherit src;
           pname = "selo-naming";
