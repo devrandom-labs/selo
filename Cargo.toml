@@ -52,7 +52,10 @@ mnesis = "0.3.1"
 # std consumers re-enable the `std` feature in their own manifest (thiserror's
 # std feature is empty on top of the core implementation, matching defaults).
 thiserror = { version = "2.0.18", default-features = false }
-# Property-test harness for the naming-plane laws (dev-dependency).
+# CESR stream primitives (attachment group framing) — consumed directly by
+# tests that build framed wire fixtures.
+cesr-stream = "0.6.0"
+# Property-test harness for the inception-slice laws (dev-dependency).
 proptest = "1"
 
 # The workspace lint policy is the ruthless tier adopted by the sibling repos:

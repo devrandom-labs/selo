@@ -837,8 +837,10 @@ name = "selo-core"
 version = "0.1.0"
 dependencies = [
  "cesr-rs",
+ "cesr-stream",
  "keri-codec",
  "keri-events",
+ "proptest",
 ]
 
 [[package]]

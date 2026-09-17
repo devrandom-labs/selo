@@ -20,5 +20,13 @@ cesr = { workspace = true }
 keri-codec = { workspace = true }
 keri-events = { workspace = true }
 
+[dev-dependencies]
+cesr = { workspace = true }
+cesr-stream = { workspace = true }
+keri-codec = { workspace = true }
+# The `internals` feature unlocks `InceptionEvent::new` for wire fixtures.
+keri-events = { workspace = true, features = ["internals"] }
+proptest = { workspace = true }
+
 [lints]
 workspace = true
