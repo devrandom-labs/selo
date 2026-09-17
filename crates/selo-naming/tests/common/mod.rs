@@ -1,5 +1,10 @@
 //! Shared fixtures: the golden vector constants from the naming spec (§7).
 //! Shape vectors — syntactically valid base64url, no cryptographic meaning.
+//!
+//! Compiled once per test binary, so not every item is used by every binary;
+//! the dead-code allowance is scoped to this fixture module.
+
+#![allow(dead_code)]
 
 use selo_naming::{Aid, Said};
 

@@ -26,6 +26,12 @@ impl Resource {
     /// The kind half of this resource.
     #[must_use]
     pub fn kind(&self) -> ResourceKind {
-        todo!("Resource::kind")
+        match self {
+            Self::Mailbox(_) => ResourceKind::Mailbox,
+            Self::Query(_) => ResourceKind::Query,
+            Self::Presence(_) => ResourceKind::Presence,
+            Self::Kel(_) => ResourceKind::Kel,
+            Self::State(_) => ResourceKind::State,
+        }
     }
 }

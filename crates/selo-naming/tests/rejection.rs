@@ -40,7 +40,7 @@ fn constructor_rejects_every_injection() {
 fn constructor_rejects_length_boundaries() {
     for bad in [
         String::new(),
-        "a".repeat(1),
+        "a".to_string(),
         "a".repeat(43),
         "a".repeat(45),
         "a".repeat(87),
@@ -79,7 +79,10 @@ fn protocol_word_rejects_unknown_and_case_variants() {
 fn kind_word_rejects_unknown_and_case_variants() {
     for bad in ["mailboxes", "KEL", "Kel", "kel ", " kel", ""] {
         assert!(
-            matches!(bad.parse::<ResourceKind>(), Err(NamingError::InvalidKind(_))),
+            matches!(
+                bad.parse::<ResourceKind>(),
+                Err(NamingError::InvalidKind(_))
+            ),
             "kind must reject {bad:?}"
         );
     }
@@ -114,8 +117,8 @@ fn parse_rejects_every_foreign_input() {
         format!("agents/{aid}"),              // plane root: a scope, not a key
         format!("agents/{aid}/**"),           // wildcard scope pattern, not a key
         format!("keri/{aid}/kel/{SAID_1}/more/chunks"), // too many chunks
-        format!("agents/{aid}/presence/{SAID_1}0"),     // 45-char SAID
-        format!("agents/{aid}%2F/mailbox/http"),        // pct-encoding in the AID chunk
+        format!("agents/{aid}/presence/{SAID_1}0"), // 45-char SAID
+        format!("agents/{aid}%2F/mailbox/http"), // pct-encoding in the AID chunk
         String::new(),
     ];
     for bad in bad_keys {

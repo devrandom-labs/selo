@@ -18,7 +18,10 @@ pub(crate) enum Plane {
 
 impl fmt::Display for Plane {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        todo!("Plane::fmt")
+        f.write_str(match self {
+            Self::Agents => "agents",
+            Self::Keri => "keri",
+        })
     }
 }
 
@@ -42,13 +45,31 @@ impl ResourceKind {
     /// The static plane root this kind's keys live under.
     #[must_use]
     pub(crate) fn plane(self) -> Plane {
-        todo!("ResourceKind::plane")
+        match self {
+            Self::Mailbox | Self::Query | Self::Presence => Plane::Agents,
+            Self::Kel | Self::State => Plane::Keri,
+        }
+    }
+
+    /// The lowercase kind word emitted in key expressions.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Mailbox => "mailbox",
+            Self::Query => "query",
+            Self::Presence => "presence",
+            Self::Kel => "kel",
+            Self::State => "state",
+        }
     }
 }
 
+const KIND_WORDS: &str =
+    "unknown resource kind: expected one of `mailbox`, `query`, `presence`, `kel`, `state`";
+
 impl fmt::Display for ResourceKind {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        todo!("ResourceKind::fmt")
+        f.write_str(self.as_str())
     }
 }
 
@@ -56,7 +77,13 @@ impl FromStr for ResourceKind {
     type Err = NamingError;
 
     fn from_str(s: &str) -> Result<Self, Self::Err> {
-        let _ = s;
-        todo!("ResourceKind::from_str")
+        match s {
+            "mailbox" => Ok(Self::Mailbox),
+            "query" => Ok(Self::Query),
+            "presence" => Ok(Self::Presence),
+            "kel" => Ok(Self::Kel),
+            "state" => Ok(Self::State),
+            _ => Err(NamingError::InvalidKind(KIND_WORDS)),
+        }
     }
 }

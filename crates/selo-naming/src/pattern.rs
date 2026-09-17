@@ -9,11 +9,11 @@ use crate::id::Aid;
 /// The agent-plane scope pattern: `agents/<aid>/**`.
 #[must_use]
 pub fn agent_scope(aid: &Aid) -> String {
-    todo!("agent_scope")
+    format!("agents/{aid}/**")
 }
 
 /// The keri-plane scope pattern: `keri/<aid>/**`.
 #[must_use]
 pub fn keri_scope(aid: &Aid) -> String {
-    todo!("keri_scope")
+    format!("keri/{aid}/**")
 }

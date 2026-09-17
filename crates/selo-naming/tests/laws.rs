@@ -10,8 +10,8 @@ mod common;
 use common::AID_A;
 use proptest::prelude::*;
 use selo_naming::{
-    Aid, Parsed, Protocol, Qualifier, Resource, ResourceKind, Said, agent_scope, bare_key, key,
-    keri_scope, parse, root,
+    Aid, Parsed, Protocol, Qualifier, Resource, ResourceKind, Said, agent_scope, bare_key,
+    keri_scope, key, parse, root,
 };
 
 // --- Strategies -------------------------------------------------------------
@@ -108,9 +108,10 @@ fn matches(pattern: &str, key_expr: &str) -> bool {
             Some((chunk, rest)) if *chunk == "**" => {
                 (0..=chunks.len()).any(|taken| go(rest, &chunks[taken..]))
             }
+            // `*` matches exactly one chunk, whatever it is.
+            Some((star, rest)) if *star == "*" => go(rest, &chunks[1..]),
             Some((chunk, rest)) => {
-                chunks.first().is_some_and(|first| first == chunk)
-                    && go(rest, &chunks[1..])
+                chunks.first().is_some_and(|first| first == chunk) && go(rest, &chunks[1..])
             }
         }
     }

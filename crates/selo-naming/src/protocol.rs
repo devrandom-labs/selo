@@ -16,9 +16,22 @@ pub enum Protocol {
     Tcp,
 }
 
+const PROTOCOL_WORDS: &str = "unknown protocol: expected `http` or `tcp`";
+
+impl Protocol {
+    /// The lowercase protocol word emitted in key expressions.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Http => "http",
+            Self::Tcp => "tcp",
+        }
+    }
+}
+
 impl fmt::Display for Protocol {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        todo!("Protocol::fmt")
+        f.write_str(self.as_str())
     }
 }
 
@@ -26,7 +39,10 @@ impl FromStr for Protocol {
     type Err = NamingError;
 
     fn from_str(s: &str) -> Result<Self, Self::Err> {
-        let _ = s;
-        todo!("Protocol::from_str")
+        match s {
+            "http" => Ok(Self::Http),
+            "tcp" => Ok(Self::Tcp),
+            _ => Err(NamingError::InvalidProtocol(PROTOCOL_WORDS)),
+        }
     }
 }

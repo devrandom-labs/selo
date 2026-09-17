@@ -5,9 +5,7 @@
 mod common;
 
 use common::{AID_A, AID_B, SAID_1, SAID_2, aid_a, aid_b, said_1, said_2};
-use selo_naming::{
-    Aid, Protocol, Qualifier, Resource, ResourceKind, bare_key, key, parse, root,
-};
+use selo_naming::{Aid, Protocol, Qualifier, Resource, ResourceKind, bare_key, key, parse, root};
 
 #[test]
 fn vector_1_mailbox_http() {

@@ -12,25 +12,25 @@ pub struct Root {
 /// Constructs the plane roots for `aid`.
 #[must_use]
 pub fn root(aid: &Aid) -> Root {
-    todo!("root")
+    Root { aid: aid.clone() }
 }
 
 impl Root {
     /// The AID this root was built from.
     #[must_use]
     pub fn aid(&self) -> &Aid {
-        todo!("Root::aid")
+        &self.aid
     }
 
     /// The agents-plane root: `agents/<aid>`.
     #[must_use]
     pub fn agents(&self) -> String {
-        todo!("Root::agents")
+        format!("agents/{}", self.aid)
     }
 
     /// The keri-plane root: `keri/<aid>`.
     #[must_use]
     pub fn keri(&self) -> String {
-        todo!("Root::keri")
+        format!("keri/{}", self.aid)
     }
 }

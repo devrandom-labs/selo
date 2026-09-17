@@ -9,6 +9,36 @@ use std::fmt;
 
 use crate::error::NamingError;
 
+/// CESR base64url selector-code shape: fixed width, no padding (spec §4).
+const ID_LEN: usize = 44;
+
+const ID_GRAMMAR: &str = "must be exactly 44 base64url characters [A-Za-z0-9_-]";
+
+/// Validates the selector-code shape on borrowed input. Shared with `parse`,
+/// which must return a borrowed chunk rather than an owned newtype.
+fn validate(s: &str, err: fn(&'static str) -> NamingError) -> Result<(), NamingError> {
+    // Byte-level check: all-ASCII bytes plus the exact byte length cannot
+    // diverge from the character count.
+    if s.len() == ID_LEN
+        && s.bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
+    {
+        Ok(())
+    } else {
+        Err(err(ID_GRAMMAR))
+    }
+}
+
+/// Crate-private borrowed-input validators for `parse`.
+pub(crate) fn validate_aid(s: &str) -> Result<(), NamingError> {
+    validate(s, NamingError::InvalidAid)
+}
+
+/// Crate-private borrowed-input validators for `parse`.
+pub(crate) fn validate_said(s: &str) -> Result<(), NamingError> {
+    validate(s, NamingError::InvalidSaid)
+}
+
 /// A KERI AID (Autonomic Identifier): the persistent identity root. Validated
 /// at construction; construction is the only way in.
 #[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord)]
@@ -27,19 +57,20 @@ impl Aid {
     /// characters.
     pub fn new(s: impl Into<String>) -> Result<Self, NamingError> {
         let s = s.into();
-        todo!("Aid::new")
+        validate(&s, NamingError::InvalidAid)?;
+        Ok(Self(s))
     }
 
     /// The validated underlying string.
     #[must_use]
     pub fn as_str(&self) -> &str {
-        todo!("Aid::as_str")
+        &self.0
     }
 }
 
 impl fmt::Display for Aid {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        todo!("Aid::fmt")
+        f.write_str(&self.0)
     }
 }
 
@@ -51,18 +82,19 @@ impl Said {
     /// characters.
     pub fn new(s: impl Into<String>) -> Result<Self, NamingError> {
         let s = s.into();
-        todo!("Said::new")
+        validate(&s, NamingError::InvalidSaid)?;
+        Ok(Self(s))
     }
 
     /// The validated underlying string.
     #[must_use]
     pub fn as_str(&self) -> &str {
-        todo!("Said::as_str")
+        &self.0
     }
 }
 
 impl fmt::Display for Said {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        todo!("Said::fmt")
+        f.write_str(&self.0)
     }
 }

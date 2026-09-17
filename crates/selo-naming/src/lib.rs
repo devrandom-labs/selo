@@ -56,7 +56,7 @@ pub use root::{Root, root};
 /// (laws L4, L5).
 #[must_use]
 pub fn bare_key(aid: &Aid, kind: ResourceKind) -> String {
-    todo!("bare_key")
+    format!("{}/{}/{}", kind.plane(), aid, kind)
 }
 
 /// Maps `(aid, resource)` to its canonical key expression.
@@ -67,5 +67,10 @@ pub fn bare_key(aid: &Aid, kind: ResourceKind) -> String {
 /// qualifier-less root of the same `(aid, kind)`.
 #[must_use]
 pub fn key(aid: &Aid, resource: &Resource) -> String {
-    todo!("key")
+    let kind = resource.kind();
+    let qualifier = match resource {
+        Resource::Mailbox(p) | Resource::Query(p) => p.as_str(),
+        Resource::Presence(s) | Resource::Kel(s) | Resource::State(s) => s.as_str(),
+    };
+    format!("{}/{}/{}/{}", kind.plane(), aid, kind, qualifier)
 }
