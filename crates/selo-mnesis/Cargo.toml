@@ -1,0 +1,15 @@
+[package]
+description = "Mnesis mapping plane for selo (bombay-keri): aggregates, commands, events, and replay"
+edition.workspace = true
+license.workspace = true
+name = "selo-mnesis"
+repository.workspace = true
+rust-version.workspace = true
+version = "0.1.0"
+
+[dependencies]
+mnesis = { workspace = true }
+selo-core = { path = "../selo-core", version = "0.1.0" }
+
+[lints]
+workspace = true

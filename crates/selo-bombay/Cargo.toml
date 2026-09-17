@@ -1,0 +1,28 @@
+[package]
+description = "Selo-specific runtime composition over Bombay for selo (bombay-keri)"
+edition.workspace = true
+license.workspace = true
+name = "selo-bombay"
+repository.workspace = true
+rust-version.workspace = true
+version = "0.1.0"
+
+[dependencies]
+selo-mnesis = { path = "../selo-mnesis", version = "0.1.0" }
+
+# Bombay is NOT wired by this scaffold. The implementation wave consumes
+# Bombay as an exact-revision git dependency:
+#
+#   entity and observation live in Bombay's current source at revision
+#   1881950e (`pub mod entity` at crates/bombay/src/lib.rs:39); standalone
+#   bombay-entity/bombay-observe are NOT integration targets. See
+#   docs/bombay-integration-status.md G-03/G-05.
+#
+# TODO(implementation-wave): declare, with the exact revision pinned:
+#   bombay       = { git = "https://github.com/devrandom-labs/bombay", rev = "..." }
+#   mnesis-bombay = { git = "https://github.com/devrandom-labs/mnesis-bombay", rev = "..." }
+# (execution APIs are HEAD-only; see docs/bombay-integration-status.md
+# G-01/G-02 before pinning.)
+
+[lints]
+workspace = true

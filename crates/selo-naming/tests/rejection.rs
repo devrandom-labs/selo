@@ -1,6 +1,11 @@
 //! Defensive boundary (spec §8): the collision/rejection matrix. Bug-probe
 //! style — every test here fails if its guard is missing.
 
+#![expect(
+    clippy::expect_used,
+    reason = "rejection fixtures parse golden inputs; a construction failure is a fixture bug the test must surface"
+)]
+
 mod common;
 
 use common::{AID_A, SAID_1};
@@ -15,9 +20,11 @@ const INJECTIONS: &[char] = &['/', '*', '$', '#', '?', '@', '.', '~', '%', ' ', 
 /// for multi-byte `c` — the grammar must reject that too). Tests may slice at
 /// byte 1: golden ids are ASCII.
 fn injected(base: &str, c: char) -> String {
-    let mut out = String::with_capacity(base.len() + 4);
+    let mut out = String::with_capacity(base.len().saturating_add(4));
     out.push(c);
-    out.push_str(&base[1..]);
+    if let Some(rest) = base.get(1..) {
+        out.push_str(rest);
+    }
     out
 }
 
@@ -40,7 +47,7 @@ fn constructor_rejects_every_injection() {
 fn constructor_rejects_length_boundaries() {
     for bad in [
         String::new(),
-        "a".to_string(),
+        "a".to_owned(),
         "a".repeat(43),
         "a".repeat(45),
         "a".repeat(87),
@@ -56,8 +63,16 @@ fn constructor_rejects_length_boundaries() {
         );
     }
     // The law holds at the boundary itself: exactly 44 is accepted.
-    assert!(Aid::new(AID_A).is_ok());
-    assert!(Said::new(SAID_1).is_ok());
+    assert_eq!(
+        Aid::new(AID_A).expect("golden AID must construct").as_str(),
+        AID_A
+    );
+    assert_eq!(
+        Said::new(SAID_1)
+            .expect("golden SAID must construct")
+            .as_str(),
+        SAID_1
+    );
 }
 
 #[test]
@@ -103,7 +118,7 @@ fn kind_word_rejects_unknown_and_case_variants() {
 fn parse_rejects_every_foreign_input() {
     let aid = AID_A;
     let bad_keys: Vec<String> = vec![
-        "agents//mailbox/http".to_string(),
+        "agents//mailbox/http".to_owned(),
         format!("agents/{aid}/mailbox/"),
         format!("/agents/{aid}/mailbox/http"),
         format!("agents/{aid}/mailbox/http/extra"),
@@ -223,12 +238,12 @@ fn kel_key_never_parses_as_state() {
 #[test]
 fn bare_roots_parse() {
     let bare_agents = format!("agents/{AID_A}/mailbox");
-    let parsed = parse(&bare_agents).expect("bare agents root");
-    assert_eq!(parsed.kind(), ResourceKind::Mailbox);
-    assert_eq!(parsed.qualifier(), &Qualifier::Bare);
+    let parsed_agents = parse(&bare_agents).expect("bare agents root");
+    assert_eq!(parsed_agents.kind(), ResourceKind::Mailbox);
+    assert_eq!(parsed_agents.qualifier(), &Qualifier::Bare);
 
     let bare_keri = format!("keri/{AID_A}/kel");
-    let parsed = parse(&bare_keri).expect("bare keri root");
-    assert_eq!(parsed.kind(), ResourceKind::Kel);
-    assert_eq!(parsed.qualifier(), &Qualifier::Bare);
+    let parsed_keri = parse(&bare_keri).expect("bare keri root");
+    assert_eq!(parsed_keri.kind(), ResourceKind::Kel);
+    assert_eq!(parsed_keri.qualifier(), &Qualifier::Bare);
 }

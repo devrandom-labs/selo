@@ -50,10 +50,11 @@ pub use protocol::Protocol;
 pub use resource::Resource;
 pub use root::{Root, root};
 
-/// The bare collection root of `(aid, kind)` — the qualifier-less key
-/// (`agents/<aid>/mailbox`, `keri/<aid>/kel`), a valid subscription/policy
-/// scope and a proper prefix of every qualified key of the same `(aid, kind)`
-/// (laws L4, L5).
+/// The bare collection root of `(aid, kind)` — the qualifier-less key.
+///
+/// Example keys: `agents/<aid>/mailbox`, `keri/<aid>/kel`. It is a valid
+/// subscription/policy scope and a proper prefix of every qualified key of
+/// the same `(aid, kind)` (laws L4, L5).
 #[must_use]
 pub fn bare_key(aid: &Aid, kind: ResourceKind) -> String {
     format!("{}/{}/{}", kind.plane(), aid, kind)

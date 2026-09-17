@@ -1,0 +1,5 @@
+# Selo rustfmt policy — stable-channel keys only, so `cargo fmt --check`
+# behaves identically under the Nix gate, editors, and CI.
+edition = "2024"
+max_width = 100
+use_small_heuristics = "Default"

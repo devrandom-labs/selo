@@ -1,7 +1,11 @@
-# Pinned STABLE toolchain, mirroring the sibling `bombay` repo so this research
-# crate builds identically under plain rustup and under Nix. Edition 2024
-# requires >= 1.85; 1.96.0 is bombay's pin.
+# Pinned STABLE toolchain, mirroring the sibling repos so the workspace builds
+# identically under plain rustup and under Nix. 1.98.1 is scaffold-time current
+# stable (the channel manifest hash is verified from the official Rust release
+# manifest and recorded in flake.nix); edition 2024 requires >= 1.85. The wasm
+# target is pinned here so the flake's selo-wasm check compiles without extra
+# tooling.
 [toolchain]
-channel = "1.96.0"
+channel = "1.98.1"
 components = ["rustfmt", "clippy", "llvm-tools-preview"]
 profile = "minimal"
+targets = ["wasm32-unknown-unknown"]

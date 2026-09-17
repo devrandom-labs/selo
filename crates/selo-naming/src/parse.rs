@@ -96,33 +96,44 @@ pub fn parse(s: &str) -> Result<Parsed<'_>, NamingError> {
             "forbidden characters: emitted keys use only [A-Za-z0-9_/]",
         ));
     }
-    let plane = match chunks[0] {
+    // Slice destructure instead of indexing: the arity check above makes the
+    // fallback arm unreachable, and no chunk access can panic.
+    let (plane_word, aid_word, kind_word, qualifier_word) = match chunks.as_slice() {
+        [plane_word, aid_word, kind_word] => (*plane_word, *aid_word, *kind_word, None),
+        [plane_word, aid_word, kind_word, qualifier_word] => {
+            (*plane_word, *aid_word, *kind_word, Some(*qualifier_word))
+        }
+        _ => {
+            return Err(NamingError::NonCanonical(
+                "expected plane/aid/kind[/qualifier]",
+            ));
+        }
+    };
+    let plane = match plane_word {
         "agents" => Plane::Agents,
         "keri" => Plane::Keri,
         _ => return Err(NamingError::NonCanonical("unknown plane root")),
     };
-    validate_aid(chunks[1])?;
-    let kind: ResourceKind = chunks[2].parse()?;
+    validate_aid(aid_word)?;
+    let kind: ResourceKind = kind_word.parse()?;
     if kind.plane() != plane {
         return Err(NamingError::NonCanonical(
             "kind does not belong to this plane",
         ));
     }
-    let qualifier = if chunks.len() == 3 {
-        Qualifier::Bare
-    } else {
-        match kind {
-            ResourceKind::Mailbox | ResourceKind::Query => {
-                Qualifier::Protocol(chunks[3].parse::<Protocol>()?)
-            }
-            ResourceKind::Presence | ResourceKind::Kel | ResourceKind::State => {
-                validate_said(chunks[3])?;
-                Qualifier::Said(chunks[3])
-            }
+    let qualifier = match (kind, qualifier_word) {
+        (ResourceKind::Mailbox | ResourceKind::Query, Some(qualifier)) => {
+            Qualifier::Protocol(qualifier.parse::<Protocol>()?)
         }
+        (ResourceKind::Presence | ResourceKind::Kel | ResourceKind::State, Some(qualifier)) => {
+            validate_said(qualifier)?;
+            Qualifier::Said(qualifier)
+        }
+        // Bare roots are exactly the keys without a qualifier chunk.
+        (_, None) => Qualifier::Bare,
     };
     Ok(Parsed {
-        aid: chunks[1],
+        aid: aid_word,
         kind,
         qualifier,
     })

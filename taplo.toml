@@ -1,0 +1,10 @@
+# Taplo TOML formatting policy, mirroring the sibling repos. The formatter
+# check in flake.nix runs `taplo format --check` over these rules.
+exclude = ["target/**", "crates/**/target/**"]
+include = ["**/*.toml"]
+
+[formatting]
+align_entries = false
+column_width = 100
+indent_string = "    "
+reorder_keys = true

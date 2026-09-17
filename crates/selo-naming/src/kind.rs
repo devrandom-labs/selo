@@ -5,9 +5,16 @@ use std::str::FromStr;
 
 use crate::error::NamingError;
 
+// clippy::redundant_pub_crate is a false positive here: it cannot see the
+// `use crate::kind::Plane` import in parse.rs, but plain `enum` is a compile
+// error. Crate-private — the plane is part of the key layout, not the public
+// vocabulary.
+#[expect(
+    clippy::redundant_pub_crate,
+    reason = "Plane is imported cross-module by parse.rs via the crate path"
+)]
 /// Which static plane a kind's keys live under: `agents` (presence and
-/// messaging) or `keri` (KERI evidence). Crate-private — the plane is part of
-/// the key layout, not the public vocabulary.
+/// messaging) or `keri` (KERI evidence).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub(crate) enum Plane {
     /// The `agents` plane root.
@@ -44,7 +51,7 @@ pub enum ResourceKind {
 impl ResourceKind {
     /// The static plane root this kind's keys live under.
     #[must_use]
-    pub(crate) fn plane(self) -> Plane {
+    pub(crate) const fn plane(self) -> Plane {
         match self {
             Self::Mailbox | Self::Query | Self::Presence => Plane::Agents,
             Self::Kel | Self::State => Plane::Keri,

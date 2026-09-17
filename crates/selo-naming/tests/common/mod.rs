@@ -4,7 +4,14 @@
 //! Compiled once per test binary, so not every item is used by every binary;
 //! the dead-code allowance is scoped to this fixture module.
 
-#![allow(dead_code)]
+#![allow(
+    dead_code,
+    reason = "fixture helpers are not all referenced by every test binary"
+)]
+#![expect(
+    clippy::expect_used,
+    reason = "golden fixture ids are compile-time constants; construction failure is a fixture bug, not a caller-visible path"
+)]
 
 use selo_naming::{Aid, Said};
 

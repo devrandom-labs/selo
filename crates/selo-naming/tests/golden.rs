@@ -2,6 +2,11 @@
 //! round-trips, and the deliberate SAID_1-under-two-kinds injectivity case.
 //! The sequence/protocol chains (spec §8) run over every vector.
 
+#![expect(
+    clippy::expect_used,
+    reason = "golden fixture keys are valid by construction; a construction failure is a fixture bug the test must surface"
+)]
+
 mod common;
 
 use common::{AID_A, AID_B, SAID_1, SAID_2, aid_a, aid_b, said_1, said_2};
@@ -80,18 +85,15 @@ fn every_golden_key_round_trips() {
         let parsed = parse(&k).expect("golden keys parse");
         assert_eq!(parsed.aid(), aid.as_str());
         assert_eq!(parsed.kind(), resource.kind());
-        match (resource, parsed.qualifier()) {
-            (Resource::Mailbox(p) | Resource::Query(p), Qualifier::Protocol(q)) => {
-                assert_eq!(p, q);
+        // The qualifier slot is fixed per kind (spec §3), so the expected
+        // qualifier is derivable from the emitted resource itself.
+        let expected_qualifier: Qualifier<'_> = match resource {
+            Resource::Mailbox(p) | Resource::Query(p) => Qualifier::Protocol(*p),
+            Resource::Presence(s) | Resource::Kel(s) | Resource::State(s) => {
+                Qualifier::Said(s.as_str())
             }
-            (
-                Resource::Presence(s) | Resource::Kel(s) | Resource::State(s),
-                Qualifier::Said(got),
-            ) => assert_eq!(s.as_str(), *got),
-            (resource, qualifier) => {
-                panic!("kind/qualifier mismatch for {resource:?} -> {qualifier:?} ({k})")
-            }
-        }
+        };
+        assert_eq!(parsed.qualifier(), &expected_qualifier, "{k}");
     }
 }
 

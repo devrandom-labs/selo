@@ -1,14 +1,17 @@
-# cargo-deny configuration. The full CI gate runs `cargo deny check advisories
-# licenses` (see .github/workflows/deny.yml): RustSec advisories for the locked
-# dependency tree, and a license allowlist for everything we ship.
+# cargo-deny configuration. The full gate runs `cargo deny check advisories
+# licenses bans` (flake selo-deny check): RustSec advisories for the locked
+# dependency tree, a license allowlist for everything we ship, and the
+# duplicate/ban registries.
 
 [advisories]
-# Ignored advisories go here, each with a reason. Keep this list empty unless a
-# vulnerable version is genuinely unavoidable — an unexplained ignore defeats
-# the gate.
+version = 2
+# Ignored advisories go here, each with a reason. Keep this list empty unless
+# a vulnerable version is genuinely unavoidable — an unexplained ignore
+# defeats the gate.
 ignore = []
 
 [licenses]
+version = 2
 # Standard permissive allowlist. Anything outside this set fails the license
 # check and must be either added deliberately (with a note in the PR) or
 # replaced.
@@ -31,3 +34,8 @@ confidence-threshold = 0.8
 # Workspace-local crates are unpublished so far; the license gate (which
 # exists for what we publish) skips them. Published crates keep full checks.
 ignore = true
+
+[bans]
+highlight = "all"
+multiple-versions = "warn"
+wildcards = "deny"

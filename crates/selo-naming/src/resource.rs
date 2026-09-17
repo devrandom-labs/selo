@@ -4,10 +4,11 @@ use crate::id::Said;
 use crate::kind::ResourceKind;
 use crate::protocol::Protocol;
 
-/// A fully qualified resource target: kind + kind-specific qualifier. The
-/// qualifier slot is fixed per kind (spec §3) — protocols for messaging and
-/// queries, SAIDs for presence and KERI evidence — so illegal combinations
-/// are unrepresentable.
+/// A fully qualified resource target: kind + kind-specific qualifier.
+///
+/// The qualifier slot is fixed per kind (spec §3) — protocols for messaging
+/// and queries, SAIDs for presence and KERI evidence — so illegal
+/// combinations are unrepresentable.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub enum Resource {
     /// Agent-plane mailbox, qualified by transport protocol.
@@ -25,7 +26,7 @@ pub enum Resource {
 impl Resource {
     /// The kind half of this resource.
     #[must_use]
-    pub fn kind(&self) -> ResourceKind {
+    pub const fn kind(&self) -> ResourceKind {
         match self {
             Self::Mailbox(_) => ResourceKind::Mailbox,
             Self::Query(_) => ResourceKind::Query,

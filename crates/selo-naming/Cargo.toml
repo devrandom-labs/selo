@@ -1,14 +1,17 @@
 [package]
-name = "selo-naming"
-version = "0.1.0"
-edition.workspace = true
-rust-version.workspace = true
-license.workspace = true
-repository.workspace = true
 description = "Canonical Zenoh key-expression naming for selo (bombay-keri) identities"
+edition.workspace = true
+license.workspace = true
+name = "selo-naming"
+repository.workspace = true
+rust-version.workspace = true
+version = "0.1.0"
 
 [dependencies]
-thiserror.workspace = true
+# Workspace thiserror is declared default-features = false for the no_std
+# plane; selo-naming is a std crate, so re-enable std explicitly (thiserror's
+# std feature is empty on top of the core, matching upstream defaults).
+thiserror = { workspace = true, features = ["std"] }
 
 [dev-dependencies]
 proptest.workspace = true

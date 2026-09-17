@@ -5,6 +5,11 @@
 //! this crate is pure functions over validated values — no state, nothing to
 //! linearize. Tests stay deterministic (fixed strategy shapes, no wall clock).
 
+#![allow(
+    clippy::expect_used,
+    reason = "property-test harness: generated ids and emitted keys are valid by construction; a construction failure is a harness bug the property must surface"
+)]
+
 mod common;
 
 use common::AID_A;
@@ -72,27 +77,30 @@ fn observe(aid: &Aid, resource: &Resource) -> Tuple {
     let qualifier = match resource {
         Resource::Mailbox(p) | Resource::Query(p) => Qual::Protocol(*p),
         Resource::Presence(s) | Resource::Kel(s) | Resource::State(s) => {
-            Qual::Said(s.as_str().to_string())
+            Qual::Said(s.as_str().to_owned())
         }
     };
     Tuple {
-        aid: aid.as_str().to_string(),
+        aid: aid.as_str().to_owned(),
         kind: resource.kind(),
         qualifier,
     }
 }
 
-fn observe_parsed(parsed: &Parsed<'_>) -> Tuple {
+/// The observed tuple, or `None` for the impossible bare qualifier —
+/// `parse(key(_))` is always qualified, so `None` fails the property without
+/// panicking.
+fn observe_parsed(parsed: &Parsed<'_>) -> Option<Tuple> {
     let qualifier = match parsed.qualifier() {
-        Qualifier::Bare => panic!("parse(key(_)) is always qualified"),
+        Qualifier::Bare => return None,
         Qualifier::Protocol(p) => Qual::Protocol(*p),
-        Qualifier::Said(s) => Qual::Said((*s).to_string()),
+        Qualifier::Said(s) => Qual::Said((*s).to_owned()),
     };
-    Tuple {
-        aid: parsed.aid().to_string(),
+    Some(Tuple {
+        aid: parsed.aid().to_owned(),
         kind: parsed.kind(),
         qualifier,
-    }
+    })
 }
 
 // --- Test-side matcher (RFC semantics), used only by the L6 property --------
@@ -105,14 +113,17 @@ fn matches(pattern: &str, key_expr: &str) -> bool {
     fn go(pattern: &[&str], chunks: &[&str]) -> bool {
         match pattern.split_first() {
             None => chunks.is_empty(),
-            Some((chunk, rest)) if *chunk == "**" => {
-                (0..=chunks.len()).any(|taken| go(rest, &chunks[taken..]))
-            }
-            // `*` matches exactly one chunk, whatever it is.
-            Some((star, rest)) if *star == "*" => go(rest, &chunks[1..]),
-            Some((chunk, rest)) => {
-                chunks.first().is_some_and(|first| first == chunk) && go(rest, &chunks[1..])
-            }
+            Some((chunk, rest)) if *chunk == "**" => (0..=chunks.len()).any(|taken| {
+                chunks
+                    .get(taken..)
+                    .is_some_and(|remaining| go(rest, remaining))
+            }),
+            Some((chunk, rest)) => match chunks.split_first() {
+                // `*` matches exactly one chunk, whatever it is.
+                Some((_, remaining)) if *chunk == "*" => go(rest, remaining),
+                Some((first, remaining)) => first == chunk && go(rest, remaining),
+                None => false,
+            },
         }
     }
     let pattern_chunks: Vec<&str> = pattern.split('/').collect();
@@ -160,8 +171,8 @@ proptest! {
     /// L1 + L7: every emitted key — qualified, bare, and the two plane roots —
     /// is canonical and charset-closed.
     #[test]
-    fn l1_l7_every_emitted_key_is_canonical(aid in arb_id(), resource in arb_resource()) {
-        let aid = mk_aid(&aid);
+    fn l1_l7_every_emitted_key_is_canonical(raw_aid in arb_id(), resource in arb_resource()) {
+        let aid = mk_aid(&raw_aid);
         assert_canonical(&key(&aid, &resource));
         assert_canonical(&bare_key(&aid, resource.kind()));
         assert_canonical(&root(&aid).agents());
@@ -203,17 +214,17 @@ proptest! {
 
     /// L3 (round-trip): `parse(key(t))` observes exactly `t`.
     #[test]
-    fn l3_round_trip(aid in arb_id(), resource in arb_resource()) {
-        let aid = mk_aid(&aid);
+    fn l3_round_trip(raw_aid in arb_id(), resource in arb_resource()) {
+        let aid = mk_aid(&raw_aid);
         let k = key(&aid, &resource);
         let parsed = parse(&k).expect("emitted keys parse");
-        prop_assert_eq!(observe(&aid, &resource), observe_parsed(&parsed));
+        prop_assert_eq!(Some(observe(&aid, &resource)), observe_parsed(&parsed));
     }
 
     /// L3 (bare round-trip): bare keys parse to `(aid, kind, Bare)`.
     #[test]
-    fn l3_bare_round_trip(aid in arb_id(), kind in arb_kind()) {
-        let aid = mk_aid(&aid);
+    fn l3_bare_round_trip(raw_aid in arb_id(), kind in arb_kind()) {
+        let aid = mk_aid(&raw_aid);
         let k = bare_key(&aid, kind);
         let parsed = parse(&k).expect("bare keys parse");
         prop_assert_eq!(parsed.kind(), kind);
@@ -222,11 +233,14 @@ proptest! {
 
     /// L3 (rejection): structural mutations of emitted keys are rejected.
     #[test]
-    fn l3_rejects_mutations(aid in arb_id(), resource in arb_resource()) {
-        let aid = mk_aid(&aid);
+    fn l3_rejects_mutations(raw_aid in arb_id(), resource in arb_resource()) {
+        let aid = mk_aid(&raw_aid);
         let k = key(&aid, &resource);
         // Truncated final qualifier chunk.
-        prop_assert!(parse(&k[..k.len() - 1]).is_err(), "truncated: {k}");
+        prop_assert!(
+            parse(k.get(..k.len().saturating_sub(1)).unwrap_or_default()).is_err(),
+            "truncated: {k}"
+        );
         // Extra trailing chunk.
         prop_assert!(parse(&format!("{k}/x")).is_err(), "trailing chunk: {k}");
         // Leading separator.
@@ -237,30 +251,35 @@ proptest! {
 
     /// Spec §8 sequence/protocol: build → parse → rebuild → re-emit chains.
     #[test]
-    fn l3_sequence_build_parse_rebuild(aid in arb_id(), resource in arb_resource()) {
-        let aid = mk_aid(&aid);
+    fn l3_sequence_build_parse_rebuild(raw_aid in arb_id(), resource in arb_resource()) {
+        let aid = mk_aid(&raw_aid);
         let k1 = key(&aid, &resource);
         let parsed = parse(&k1).expect("emitted keys parse");
 
         let rebuilt_aid = Aid::new(parsed.aid()).expect("parsed aid is valid");
         let kind = parsed.kind();
-        let rebuilt_resource = match parsed.qualifier() {
-            Qualifier::Bare => panic!("qualified key parsed as bare {kind}: {k1}"),
+        let rebuilt = match parsed.qualifier() {
+            Qualifier::Bare => None,
             Qualifier::Protocol(p) => match kind {
-                ResourceKind::Mailbox => Resource::Mailbox(*p),
-                ResourceKind::Query => Resource::Query(*p),
-                k => panic!("{k:?} cannot take a protocol qualifier: {k1}"),
+                ResourceKind::Mailbox => Some(Resource::Mailbox(*p)),
+                ResourceKind::Query => Some(Resource::Query(*p)),
+                _ => None,
             },
             Qualifier::Said(s) => {
                 let said = Said::new(*s).expect("parsed said is valid");
                 match kind {
-                    ResourceKind::Presence => Resource::Presence(said),
-                    ResourceKind::Kel => Resource::Kel(said),
-                    ResourceKind::State => Resource::State(said),
-                    k => panic!("{k:?} cannot take a SAID qualifier: {k1}"),
+                    ResourceKind::Presence => Some(Resource::Presence(said)),
+                    ResourceKind::Kel => Some(Resource::Kel(said)),
+                    ResourceKind::State => Some(Resource::State(said)),
+                    _ => None,
                 }
             }
         };
+        prop_assert!(
+            rebuilt.is_some(),
+            "kind {kind:?} cannot take the qualifier of {k1}"
+        );
+        let rebuilt_resource = rebuilt.expect("checked valid above");
         prop_assert_eq!(key(&rebuilt_aid, &rebuilt_resource), k1);
         prop_assert_eq!(
             observe(&rebuilt_aid, &rebuilt_resource),
@@ -271,22 +290,22 @@ proptest! {
     /// L4: the bare key is a proper prefix of every qualified key of the same
     /// `(aid, kind)`, and the two never coincide.
     #[test]
-    fn l4_bare_is_proper_prefix(aid in arb_id(), resource in arb_resource()) {
-        let aid = mk_aid(&aid);
+    fn l4_bare_is_proper_prefix(raw_aid in arb_id(), resource in arb_resource()) {
+        let aid = mk_aid(&raw_aid);
         let bare = bare_key(&aid, resource.kind());
         let full = key(&aid, &resource);
-        let rest = full
-            .strip_prefix(bare.as_str())
-            .unwrap_or_else(|| panic!("bare must prefix qualified: {full}"));
-        prop_assert!(rest.starts_with('/'), "{full}");
+        prop_assert!(
+            matches!(full.strip_prefix(bare.as_str()), Some(rest) if rest.starts_with('/')),
+            "bare must prefix qualified: {full}"
+        );
         prop_assert_ne!(bare, full);
     }
 
     /// L5: the root is a pure function of the AID, and every emitted key of
     /// that AID sits under its plane's root — and only there.
     #[test]
-    fn l5_root_stability(aid in arb_id(), resource in arb_resource()) {
-        let aid = mk_aid(&aid);
+    fn l5_root_stability(raw_aid in arb_id(), resource in arb_resource()) {
+        let aid = mk_aid(&raw_aid);
         let full = key(&aid, &resource);
         let (own_root, other_root) = if full.starts_with("agents/") {
             (root(&aid).agents(), root(&aid).keri())
@@ -322,8 +341,8 @@ proptest! {
     /// L8: bounded arity — qualified keys carry exactly one qualifier chunk,
     /// bare keys none.
     #[test]
-    fn l8_bounded_arity(aid in arb_id(), resource in arb_resource()) {
-        let aid = mk_aid(&aid);
+    fn l8_bounded_arity(raw_aid in arb_id(), resource in arb_resource()) {
+        let aid = mk_aid(&raw_aid);
         prop_assert_eq!(key(&aid, &resource).split('/').count(), 4);
         prop_assert_eq!(bare_key(&aid, resource.kind()).split('/').count(), 3);
     }
@@ -337,10 +356,9 @@ proptest! {
 fn charset_edges_flow_through() {
     for edge in ["A", "a", "0", "-", "_"] {
         let id = edge.repeat(44);
-        let aid =
-            Aid::new(id.clone()).unwrap_or_else(|e| panic!("{edge} edge must be valid: {e:?}"));
+        let aid = mk_aid(&id);
         assert_eq!(aid.as_str(), id);
-        let said = Said::new(id).unwrap_or_else(|e| panic!("{edge} edge must be valid: {e:?}"));
+        let said = Said::new(id).expect("edge id must be shape-valid");
         for resource in [
             Resource::Mailbox(Protocol::Http),
             Resource::Kel(said.clone()),
@@ -348,7 +366,7 @@ fn charset_edges_flow_through() {
             let k = key(&aid, &resource);
             assert_canonical(&k);
             let parsed = parse(&k).expect("edge keys parse");
-            assert_eq!(observe(&aid, &resource), observe_parsed(&parsed));
+            assert_eq!(Some(observe(&aid, &resource)), observe_parsed(&parsed));
         }
     }
     // The golden constant keeps the edge alphabet honest.

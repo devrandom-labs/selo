@@ -1,0 +1,3 @@
+# Clippy configuration. The lint policy itself lives in the root
+# Cargo.toml [workspace.lints]; this file only pins the tool's parameters.
+msrv = "1.98.1"

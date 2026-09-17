@@ -30,11 +30,21 @@ fn validate(s: &str, err: fn(&'static str) -> NamingError) -> Result<(), NamingE
 }
 
 /// Crate-private borrowed-input validators for `parse`.
+// clippy::redundant_pub_crate is a false positive here: it cannot see the
+// `use crate::id::…` import in parse.rs, but plain `fn` is a compile error.
+#[expect(
+    clippy::redundant_pub_crate,
+    reason = "validator is imported cross-module by parse.rs via the crate path"
+)]
 pub(crate) fn validate_aid(s: &str) -> Result<(), NamingError> {
     validate(s, NamingError::InvalidAid)
 }
 
 /// Crate-private borrowed-input validators for `parse`.
+#[expect(
+    clippy::redundant_pub_crate,
+    reason = "validator is imported cross-module by parse.rs via the crate path"
+)]
 pub(crate) fn validate_said(s: &str) -> Result<(), NamingError> {
     validate(s, NamingError::InvalidSaid)
 }
@@ -56,9 +66,9 @@ impl Aid {
     /// [`NamingError::InvalidAid`] unless `s` is exactly 44 base64url
     /// characters.
     pub fn new(s: impl Into<String>) -> Result<Self, NamingError> {
-        let s = s.into();
-        validate(&s, NamingError::InvalidAid)?;
-        Ok(Self(s))
+        let owned = s.into();
+        validate(&owned, NamingError::InvalidAid)?;
+        Ok(Self(owned))
     }
 
     /// The validated underlying string.
@@ -81,9 +91,9 @@ impl Said {
     /// [`NamingError::InvalidSaid`] unless `s` is exactly 44 base64url
     /// characters.
     pub fn new(s: impl Into<String>) -> Result<Self, NamingError> {
-        let s = s.into();
-        validate(&s, NamingError::InvalidSaid)?;
-        Ok(Self(s))
+        let owned = s.into();
+        validate(&owned, NamingError::InvalidSaid)?;
+        Ok(Self(owned))
     }
 
     /// The validated underlying string.

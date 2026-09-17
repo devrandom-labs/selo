@@ -18,7 +18,7 @@ pub fn root(aid: &Aid) -> Root {
 impl Root {
     /// The AID this root was built from.
     #[must_use]
-    pub fn aid(&self) -> &Aid {
+    pub const fn aid(&self) -> &Aid {
         &self.aid
     }
 

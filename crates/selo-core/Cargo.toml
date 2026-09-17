@@ -1,0 +1,24 @@
+[package]
+description = "Pure, runtime-independent KERI identity semantics for selo (bombay-keri)"
+edition.workspace = true
+license.workspace = true
+name = "selo-core"
+repository.workspace = true
+rust-version.workspace = true
+version = "0.1.0"
+
+[features]
+# The std feature is the default consumer mode (host builds); the alloc-only
+# mode is the no_std plane verified by the flake's selo-nostd check. Feature
+# forwarding keeps one CESR feature algebra across the workspace.
+alloc = ["cesr/alloc", "keri-codec/alloc", "keri-events/alloc"]
+default = ["std"]
+std = ["cesr/std", "keri-codec/std", "keri-events/std"]
+
+[dependencies]
+cesr = { workspace = true }
+keri-codec = { workspace = true }
+keri-events = { workspace = true }
+
+[lints]
+workspace = true

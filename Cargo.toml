@@ -1,20 +1,96 @@
 # selo (bombay-keri) — the KERI identity layer.
+#
+# Ownership boundaries (one semantic owner per invariant, no back-edges):
+#   selo-core    — pure KERI identity semantics over the published CESR/KERI
+#                  plane; no Bombay, no Mnesis, no Zenoh, no Tokio, no storage,
+#                  no networking, no device key stores.
+#   selo-mnesis  — maps selo aggregates, commands, and events onto Mnesis;
+#                  Mnesis owns persistence, replay, optimistic concurrency,
+#                  committed positions, and durability.
+#   selo-bombay  — Selo-specific runtime composition over Bombay; reuses
+#                  Bombay capabilities instead of recreating them.
+#   selo-naming  — canonical Zenoh key-expression naming for selo identities.
+
 [workspace]
+members = ["crates/selo-core", "crates/selo-mnesis", "crates/selo-bombay", "crates/selo-naming"]
 resolver = "3"
-members = ["crates/selo-naming"]
 
 [workspace.package]
 edition = "2024"
-rust-version = "1.96"
+# Scaffold-time stable. The pinned toolchain (rust-toolchain.toml) and every
+# Nix check gate build exactly this compiler; the MSRV is the floor we
+# actually verify, not an aspiration.
 license = "MIT OR Apache-2.0"
 repository = "https://github.com/devrandom-labs/selo"
+rust-version = "1.98.1"
 
+# Shared dependency declarations: every crate manifest consumes these via
+# `workspace = true` so versions and feature policy live in exactly one place.
 [workspace.dependencies]
-thiserror = "2"
+# The published CESR/KERI primitives crate. Published as `cesr-rs` because the
+# bare `cesr` name is squatted (THCLab, v0.0.0); the import name stays `cesr`
+# (the crate's [lib] name), so consumers still write `use cesr::...`.
+# Features mirror the no_std baseline cesr itself gates (alloc, core, b64).
+cesr = { package = "cesr-rs", version = "0.11.0", default-features = false, features = [
+    "alloc",
+    "core",
+    "b64",
+] }
+# KERI event vocabulary (published WebOfTrust plane): MessageType
+# Icp/Rot/Ixn/Dip/Drt/Rct; TEL/ACDC variants are HEAD-only upstream
+# (docs/bombay-integration-status.md G-08). The `alloc` feature forwards
+# cesr/alloc; keri-events' core-only mode is minimal.
+keri-events = { version = "0.4.0", default-features = false, features = ["alloc"] }
+# Canonical KERI event encoding + CESR message framing (published plane).
+# The `alloc` feature forwards to cesr-stream/alloc (cesr-stream does not
+# compile featureless — its core-only mode is broken upstream; alloc is its
+# minimum viable mode), keeping one no_std-compatible CESR plane.
+keri-codec = { version = "0.8.0", default-features = false, features = ["alloc"] }
+# Storage-neutral command/event persistence engine (published plane).
+mnesis = "0.3.1"
+# Error definitions. `default-features = false` keeps the no_std plane honest;
+# std consumers re-enable the `std` feature in their own manifest (thiserror's
+# std feature is empty on top of the core implementation, matching defaults).
+thiserror = { version = "2.0.18", default-features = false }
+# Property-test harness for the naming-plane laws (dev-dependency).
 proptest = "1"
 
-# The "god-level" clippy config, adopted verbatim from the sibling repos
-# (see CLAUDE.md engineering rules).
+# The workspace lint policy is the ruthless tier adopted by the sibling repos:
+# every clippy group (all, pedantic, nursery) is denied, plus the restriction
+# lints that guard debugging hygiene, ownership noise, and hidden panics.
+# Never relax a lint here to obtain green CI; fix the code or scope an
+# explicit, documented override in the owning crate's manifest.
+[workspace.lints.rust]
+unsafe_code = "deny"
+
 [workspace.lints.clippy]
 all = { level = "deny", priority = -1 }
-pedantic = { level = "warn", priority = -1 }
+nursery = { level = "deny", priority = -1 }
+pedantic = { level = "deny", priority = -1 }
+# Debugging and hidden-effect hygiene.
+dbg_macro = "deny"
+expect_used = "deny"
+panic = "deny"
+print_stderr = "deny"
+print_stdout = "deny"
+todo = "deny"
+unimplemented = "deny"
+unwrap_used = "deny"
+# Ownership and conversion noise.
+as_conversions = "deny"
+clone_on_ref_ptr = "deny"
+mutex_integer = "deny"
+rc_buffer = "deny"
+rc_mutex = "deny"
+str_to_string = "deny"
+# Shadowing hides provenance; variable hygiene stays explicit.
+shadow_reuse = "deny"
+shadow_same = "deny"
+shadow_unrelated = "deny"
+# Arithmetic, slicing, and state assumptions that hide domain law.
+arithmetic_side_effects = "deny"
+assertions_on_result_states = "deny"
+indexing_slicing = "deny"
+map_err_ignore = "deny"
+# Every lint suppression must state its reason at the suppression site.
+allow_attributes_without_reason = "deny"
