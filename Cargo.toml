@@ -1,0 +1,20 @@
+# selo (bombay-keri) — the KERI identity layer.
+[workspace]
+resolver = "3"
+members = ["crates/selo-naming"]
+
+[workspace.package]
+edition = "2024"
+rust-version = "1.96"
+license = "MIT OR Apache-2.0"
+repository = "https://github.com/devrandom-labs/selo"
+
+[workspace.dependencies]
+thiserror = "2"
+proptest = "1"
+
+# The "god-level" clippy config, adopted verbatim from the sibling repos
+# (see CLAUDE.md engineering rules).
+[workspace.lints.clippy]
+all = { level = "deny", priority = -1 }
+pedantic = { level = "warn", priority = -1 }
