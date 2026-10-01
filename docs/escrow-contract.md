@@ -209,7 +209,8 @@ Those remain A22/A29 work.
 
 These are cursor-driven committed-log pollers with optional atomic prior,
 proposal-source and work-consumer checkpoints, not a host-owned perpetual
-subscription. The witness index is not checkpointed yet.
+subscription. The proposal-source checkpoint includes bounded claimed witness
+positions; it cannot authenticate them or replace the historical witness check.
 `ProposalLogWorker::poll` returns wakes for `record_pending` to enqueue before
 `acknowledge`, so its checkpoint cannot hide them. The work consumer performs
 readiness and acceptance when a host polls it, but there is no perpetual
