@@ -6,18 +6,130 @@ use keri_codec::EventMessage;
 use keri_events::Identifier;
 use mnesis::Version;
 use mnesis_fjall::FjallStore;
-use mnesis_store::RawEventStore;
 use mnesis_store::envelope::{PendingBatch, pending_envelope};
+use mnesis_store::{RawEventStore, StreamKey};
 use selo_kel::{
-    CommandId, EscrowError, EscrowOutcome, PriorLogWorker, PriorWakeIndex, ReceiveError,
-    ReceiveOutcome, RedriveOutcome, ShareAssemblyError, accept_candidate, acceptance_streams,
-    assemble_controller_shares, assemble_event_evidence, observed_request_ids, pending_stream,
-    receive_or_park, record_candidate, recover_request, redrive_prior,
+    CommandId, EscrowError, EscrowOutcome, PriorLogWorker, PriorWakeIndex, ProposalIndexError,
+    ProposalWakeIndex, ReceiveError, ReceiveOutcome, RedriveOutcome, ShareAssemblyError,
+    accept_candidate, acceptance_streams, assemble_controller_shares, assemble_event_evidence,
+    observed_request_ids, pending_stream, receive_or_park, record_candidate, recover_request,
+    redrive_prior,
 };
 use selo_naming::Aid;
 
 fn issuer_aid() -> Result<Aid, Box<dyn std::error::Error>> {
     aid_from_wire(include_bytes!("corpus/issuer-icp.cesr"))
+}
+
+fn request_key(command: CommandId) -> StreamKey {
+    let mut key = b"selo/request/".to_vec();
+    key.extend_from_slice(command.as_bytes());
+    StreamKey::from_bytes(key)
+}
+
+async fn observe_rejected_candidate(
+    store: &FjallStore,
+    index: &mut ProposalWakeIndex,
+    aid: &Aid,
+    command: CommandId,
+    wire: &[u8],
+    indexed: bool,
+) -> Result<(), Box<dyn std::error::Error>> {
+    assert!(matches!(
+        accept_candidate(
+            store,
+            aid.clone(),
+            command,
+            wire.to_vec(),
+            b"observe".to_vec()
+        )
+        .await,
+        Err(ReceiveError::Decision(_))
+    ));
+    let key = request_key(command);
+    let row = store
+        .read_stream(&key, Version::INITIAL)
+        .await?
+        .try_next()
+        .await?
+        .unwrap();
+    assert_eq!(index.observe(store, &key, &row).await?, indexed);
+    assert!(!index.observe(store, &key, &row).await?);
+    Ok(())
+}
+
+#[test]
+fn committed_proposal_index_finds_exact_shares_after_restart()
+-> Result<(), Box<dyn std::error::Error>> {
+    block_on(async {
+        let directory = tempfile::tempdir()?;
+        let wire = include_bytes!("corpus/multisig-icp-share-0.cesr");
+        let (message, _) = EventMessage::parse(wire)?;
+        let body = message.body().to_vec();
+        let aid = aid_from_wire(wire)?;
+        let first = CommandId::new([0xD0; 16]);
+        let second = CommandId::new([0xD1; 16]);
+        let malformed = CommandId::new([0xD3; 16]);
+        let unsigned = CommandId::new([0xD4; 16]);
+        {
+            let store = FjallStore::builder(directory.path()).open()?;
+            let mut index = ProposalWakeIndex::new(2, 2);
+            for (command, source) in [
+                (first, wire.as_slice()),
+                (
+                    second,
+                    include_bytes!("corpus/multisig-icp-share-1.cesr").as_slice(),
+                ),
+            ] {
+                observe_rejected_candidate(&store, &mut index, &aid, command, source, true).await?;
+            }
+            assert_eq!(index.sources_for(&aid, &body), vec![first, second]);
+            assert!(index.sources_for(&aid, b"different event body").is_empty());
+            assert!(index.sources_for(&issuer_aid()?, &body).is_empty());
+            observe_rejected_candidate(
+                &store,
+                &mut index,
+                &aid,
+                malformed,
+                b"not a KERI event",
+                false,
+            )
+            .await?;
+            observe_rejected_candidate(&store, &mut index, &aid, unsigned, &body, false).await?;
+        }
+        {
+            let store = FjallStore::builder(directory.path()).open()?;
+            assert!(matches!(
+                ProposalWakeIndex::rebuild(&store, 1, 2, 2).await,
+                Err(ProposalIndexError::ScanLimit)
+            ));
+            assert!(matches!(
+                ProposalWakeIndex::rebuild(&store, 100, 1, 2).await,
+                Err(ProposalIndexError::Capacity)
+            ));
+            assert!(matches!(
+                ProposalWakeIndex::rebuild(&store, 100, 2, 1).await,
+                Err(ProposalIndexError::Capacity)
+            ));
+            let index = ProposalWakeIndex::rebuild(&store, 100, 2, 2).await?;
+            let sources = index.sources_for(&aid, &body);
+            assert_eq!(sources, vec![first, second]);
+            let full = assemble_event_evidence(&store, &aid, &sources).await?;
+            assert_eq!(full, include_bytes!("corpus/multisig-icp-full.cesr"));
+            assert!(matches!(
+                accept_candidate(
+                    &store,
+                    aid.clone(),
+                    CommandId::new([0xD2; 16]),
+                    full,
+                    b"publish".to_vec()
+                )
+                .await?,
+                ReceiveOutcome::Committed(_)
+            ));
+        }
+        Ok(())
+    })
 }
 
 #[test]

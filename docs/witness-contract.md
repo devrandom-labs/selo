@@ -59,11 +59,23 @@ authentication gate. It requires each source to have an atomic candidate and
 request observation. The controller-only entry point continues to reject
 witness material so it cannot silently drop evidence.
 
+`ProposalWakeIndex` now reads only committed candidate/request observations
+and indexes their AID plus serialized body digest. A live host may observe a
+committed request fact; bounded `$all` replay rebuilds the same source list
+after restart. Lookup returns stable command IDs for the exact body, which a
+host can pass to `assemble_event_evidence`; assembly rereads each source and
+the pure fold authenticates the merged result. Malformed or unsigned but durably
+retained ingress is skipped as non-proposal evidence, while a broken atomic fact pair
+fails closed. Global and per-AID source limits, plus a replay-row limit, fail
+closed without exposing a partial rebuilt index. This is a wake hint API;
+there is no host-owned subscription or automatic aggregate command yet.
+
 ## Remaining card #22 and A29 gate
 
-- Host-owned exact `(AID, event SAID, witness set, position)` receipt index and
-  wake trigger, durable checkpoint, per-tenant quotas, logical deadline and
-  bounded retry policy.
+- Host-owned subscription and exact `(AID, event SAID, witness set, position)`
+  receipt wake trigger, durable checkpoint, per-tenant quotas, logical deadline
+  and bounded retry policy. The current body-digest source index does not
+  distinguish valid witness positions or decide readiness.
 - Witness receipt generation and dissemination, other AIDs' KEL hosting,
   witness key rotation and historical-set re-evaluation.
 - Conflicting receipts/proposals, recovery and delegation after restart;

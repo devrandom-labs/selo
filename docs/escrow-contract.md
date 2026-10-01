@@ -127,9 +127,14 @@ needs its own indexed path.
 
 The call is explicit and bounded to 64 source frames and a one-mebibyte
 output. It is not an automatic signature escrow or agreement protocol:
-Selo does not yet index and wake an exact proposal when a new share arrives,
-retain signer identity as a separate durable fact, enforce per-tenant quotas
-or coordinate participant consent/dissemination. Those remain A22/A29 work.
+Selo now provides a bounded `ProposalWakeIndex` over committed atomic
+candidate/request observations. It identifies source command IDs by AID and
+exact body digest and rebuilds them after restart, skipping malformed retained
+wire. Assembly rereads each source and authentication remains in the KERI
+acceptance path. A host still must subscribe, decide which proposal to pursue,
+trigger assembly/acceptance, retain signer identity as a separate durable fact,
+enforce per-tenant quotas and coordinate participant consent/dissemination.
+Those remain A22/A29 work.
 
 This is a cursor-driven committed-log poller, not a host-owned perpetual
 subscription or durable cursor checkpoint. It does not yet automatically

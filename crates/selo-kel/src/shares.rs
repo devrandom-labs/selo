@@ -1,6 +1,6 @@
 //! Deterministic assembly of retained controller signature shares.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeSet, HashMap};
 use std::error::Error;
 
 use bytes::Bytes;
@@ -10,7 +10,8 @@ use cesr_stream::encode::EncodeCount;
 use futures::TryStreamExt;
 use keri_codec::{EventMessage, EventMessageError};
 use mnesis::Version;
-use mnesis_store::RawEventStore;
+use mnesis_store::envelope::PersistedEnvelope;
+use mnesis_store::{RawEventStore, StreamKey};
 use selo_naming::Aid;
 
 use crate::identifier_qb64;
@@ -18,6 +19,162 @@ use crate::transaction::{CommandId, candidate_stream, request_claim, request_str
 
 const MAX_SHARE_FRAMES: usize = 64;
 const MAX_ASSEMBLED_BYTES: usize = 1_048_576;
+
+/// Bounded, rebuildable hint index for immutable candidate/request facts.
+/// Each lookup is keyed by AID and the exact serialized event body; assembly
+/// and ordinary KERI acceptance still re-read and authenticate the sources.
+pub struct ProposalWakeIndex {
+    observed: HashMap<CommandId, (Aid, [u8; 32])>,
+    per_aid: HashMap<Aid, usize>,
+    max_sources: usize,
+    max_per_aid: usize,
+}
+
+/// A committed request could not be indexed without losing its identity or
+/// exceeding the host's configured evidence capacity.
+#[derive(Debug, thiserror::Error)]
+pub enum ProposalIndexError<E: Error + Send + Sync + 'static> {
+    /// Committed log or candidate read failed.
+    #[error("proposal evidence read failed: {0}")]
+    Read(#[source] E),
+    /// A committed candidate/request pair is malformed or mismatched.
+    #[error("committed proposal evidence is corrupt")]
+    Corrupt,
+    /// Startup replay exceeded its row bound.
+    #[error("proposal index startup scan exceeded its row bound")]
+    ScanLimit,
+    /// Source or per-AID capacity was reached.
+    #[error("proposal evidence index capacity exceeded")]
+    Capacity,
+}
+
+impl ProposalWakeIndex {
+    /// Create an empty live index with explicit global and per-AID bounds.
+    #[must_use]
+    pub fn new(max_sources: usize, max_per_aid: usize) -> Self {
+        Self {
+            observed: HashMap::new(),
+            per_aid: HashMap::new(),
+            max_sources,
+            max_per_aid,
+        }
+    }
+
+    /// Rebuild from a bounded committed `$all` replay after restart.
+    ///
+    /// # Errors
+    /// Fails closed on store errors, corrupt observations or configured bounds.
+    pub async fn rebuild<S: RawEventStore>(
+        store: &S,
+        max_rows: usize,
+        max_sources: usize,
+        max_per_aid: usize,
+    ) -> Result<Self, ProposalIndexError<S::Error>> {
+        let mut index = Self::new(max_sources, max_per_aid);
+        let stream = store
+            .read_all(None)
+            .await
+            .map_err(ProposalIndexError::Read)?;
+        futures::pin_mut!(stream);
+        let mut rows = 0usize;
+        while let Some((_, key, row)) = stream.try_next().await.map_err(ProposalIndexError::Read)? {
+            rows = rows.checked_add(1).ok_or(ProposalIndexError::ScanLimit)?;
+            if rows > max_rows {
+                return Err(ProposalIndexError::ScanLimit);
+            }
+            index.observe(store, &key, &row).await?;
+        }
+        Ok(index)
+    }
+
+    /// Index one committed request fact after its atomic candidate/request
+    /// append. Returns whether it named a newly observed source. Notifications
+    /// alone must never call this method.
+    ///
+    /// # Errors
+    /// Fails closed on corrupt observations, store errors or quota overflow.
+    pub async fn observe<S: RawEventStore>(
+        &mut self,
+        store: &S,
+        key: &StreamKey,
+        row: &PersistedEnvelope,
+    ) -> Result<bool, ProposalIndexError<S::Error>> {
+        let Some(suffix) = key.as_bytes().strip_prefix(b"selo/request/") else {
+            return Ok(false);
+        };
+        let command_bytes: [u8; 16] = suffix.try_into().map_err(|_| ProposalIndexError::Corrupt)?;
+        let command = CommandId::new(command_bytes);
+        if row.version() != Version::INITIAL
+            || row.schema_version() != 1
+            || row.event_type() != "selo.request.observed"
+        {
+            return Err(ProposalIndexError::Corrupt);
+        }
+        let delimiter = row
+            .payload()
+            .iter()
+            .position(|byte| *byte == 0)
+            .ok_or(ProposalIndexError::Corrupt)?;
+        if row.payload().len() < delimiter + 33 {
+            return Err(ProposalIndexError::Corrupt);
+        }
+        let aid_text = std::str::from_utf8(&row.payload()[..delimiter])
+            .map_err(|_| ProposalIndexError::Corrupt)?;
+        let aid = Aid::new(aid_text).map_err(|_| ProposalIndexError::Corrupt)?;
+        let wire = load_observed_wire(store, &aid, command)
+            .await
+            .map_err(|error| match error {
+                ShareAssemblyError::Read(source) => ProposalIndexError::Read(source),
+                _ => ProposalIndexError::Corrupt,
+            })?;
+        // Rejected ingress is intentionally retained as raw evidence. It is
+        // not a wakeable proposal, but it must not poison startup replay.
+        if wire.is_empty() || wire.len() > MAX_ASSEMBLED_BYTES {
+            return Ok(false);
+        }
+        let Ok((message, remainder)) = EventMessage::parse(&wire) else {
+            return Ok(false);
+        };
+        if !remainder.is_empty()
+            || identifier_qb64(message.event().prefix()) != aid.as_str()
+            || (message.sigs().is_empty() && message.wigs().is_empty())
+        {
+            return Ok(false);
+        }
+        let digest = *blake3::hash(message.body()).as_bytes();
+        if let Some(existing) = self.observed.get(&command) {
+            return if existing == &(aid, digest) {
+                Ok(false)
+            } else {
+                Err(ProposalIndexError::Corrupt)
+            };
+        }
+        let aid_count = self.per_aid.get(&aid).copied().unwrap_or(0);
+        if self.observed.len() >= self.max_sources || aid_count >= self.max_per_aid {
+            return Err(ProposalIndexError::Capacity);
+        }
+        self.observed.insert(command, (aid.clone(), digest));
+        self.per_aid.insert(aid, aid_count + 1);
+        Ok(true)
+    }
+
+    /// Deterministic source commands for this AID and exact serialized body.
+    /// The digest is a wake hint, not authentication: assembly rechecks every
+    /// retained body and the pure fold verifies each signature and threshold.
+    #[must_use]
+    pub fn sources_for(&self, aid: &Aid, body: &[u8]) -> Vec<CommandId> {
+        let digest = *blake3::hash(body).as_bytes();
+        let mut matches: Vec<_> = self
+            .observed
+            .iter()
+            .filter_map(|(command, (owner, candidate))| {
+                (owner == aid && *candidate == digest).then_some(*command)
+            })
+            .collect();
+        matches.sort_unstable_by_key(|command| *command.as_bytes());
+        matches
+    }
+}
 
 /// Read, framing, body-binding and output-bound failures while assembling
 /// previously observed controller signature shares.
@@ -102,6 +259,9 @@ async fn assemble<S: RawEventStore>(
     let mut witnesses = BTreeSet::new();
     for command in commands {
         let wire = load_observed_wire(store, aid, *command).await?;
+        if wire.is_empty() || wire.len() > MAX_ASSEMBLED_BYTES {
+            return Err(ShareAssemblyError::CorruptCandidate);
+        }
         let (message, remainder) = EventMessage::parse(&wire)?;
         if !remainder.is_empty() {
             return Err(ShareAssemblyError::CorruptCandidate);
@@ -178,8 +338,6 @@ async fn load_observed_wire<S: RawEventStore>(
         || first.version() != Version::INITIAL
         || first.schema_version() != 1
         || first.event_type() != "selo.candidate.observed"
-        || first.payload().is_empty()
-        || first.payload().len() > MAX_ASSEMBLED_BYTES
     {
         return Err(ShareAssemblyError::CorruptCandidate);
     }

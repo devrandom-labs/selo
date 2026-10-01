@@ -45,7 +45,10 @@ groups over the same signed body; the KERI decision checks the governing
 historical witness set and threshold when the merged frame is submitted.
 Pinned restart scenarios cover TOAD 1, a sparse two-of-three witness
 quorum, duplicate-receipt rejection and a rotation that replaces its witness.
-Remaining witness-hosting work
+`ProposalWakeIndex` rebuilds a bounded body-specific source list from committed
+candidate/request facts after restart; it skips terminal malformed wire and
+requires assembly and acceptance to recheck every candidate. Remaining
+witness-hosting work
 are in [`docs/witness-contract.md`](docs/witness-contract.md).
 
 The selected KEL path currently accepts ordinary inception, rotation and
