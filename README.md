@@ -69,6 +69,9 @@ return an awaiting disposition. The pure `KelAggregate::decide` API is for
 applications that supply their own transaction; `accept_candidate` composes
 the current direct storage path. Actor hosting, witness/escrow scheduling and
 remote transport belong to later Selo adapters.
+`audit_kel` shares the `load_kel` validation loop and returns the exact first
+rejected accepted row plus its prior verified coordinate for read-only
+operator inspection; it does not repair or delete stored facts.
 
 Security gate: the published `keri-rs` 0.0.15 dependency still accepts a
 signed inception whose basic AID belongs to a different key. The pinned

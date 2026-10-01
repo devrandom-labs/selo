@@ -3,6 +3,7 @@
 use futures::TryStreamExt;
 use mnesis::{AggregateRoot, KernelError, Version};
 use mnesis_store::RawEventStore;
+use mnesis_store::envelope::PersistedEnvelope;
 use selo_naming::Aid;
 
 use crate::transaction::kel_stream;
@@ -34,6 +35,89 @@ pub enum LoadKelError<E: std::error::Error + Send + Sync + 'static> {
     CorruptState,
 }
 
+/// Read-only inspection result for one accepted KEL stream. A rejected fact
+/// remains in storage; this result never changes the stream or any effect.
+pub enum KelReplayAudit<E: std::error::Error + Send + Sync + 'static> {
+    /// Every accepted fact revalidated and folded.
+    Accepted(AggregateRoot<KelAggregate>),
+    /// The first fact that cannot be trusted under the current decision.
+    Quarantined(RejectedKelFact<E>),
+}
+
+/// Exact persisted row and verified coordinate immediately before failure.
+/// The preceding coordinate is saved before replay because a corrupt trusted
+/// fold can consume a row while entering `KelState::Corrupt`.
+pub struct RejectedKelFact<E: std::error::Error + Send + Sync + 'static> {
+    /// Original persisted envelope, including version, schema and payload.
+    pub row: PersistedEnvelope,
+    /// Why this row could not enter the authenticated canonical history.
+    pub reason: LoadKelError<E>,
+    /// Last successfully replayed Mnesis version, if any.
+    pub prior_storage_version: Option<Version>,
+    /// Last successfully replayed KERI sequence, if any.
+    pub prior_protocol_sn: Option<u128>,
+    /// Last successfully replayed event SAID, if any.
+    pub prior_said: Option<String>,
+}
+
+/// Inspect one accepted stream without mutating it, stopping at the first
+/// unauthenticated, malformed, unsupported-schema or noncontiguous fact.
+/// Store read errors remain errors; a readable but rejected fact is returned
+/// with its exact envelope for an operator-controlled export/quarantine flow.
+///
+/// # Errors
+/// Returns a store read failure; no partial result is claimed after one.
+pub async fn audit_kel<S: RawEventStore>(
+    store: &S,
+    aid: Aid,
+) -> Result<KelReplayAudit<S::Error>, LoadKelError<S::Error>> {
+    let key = kel_stream(&aid);
+    let stream = store
+        .read_stream(&key, Version::INITIAL)
+        .await
+        .map_err(LoadKelError::Store)?;
+    futures::pin_mut!(stream);
+    let mut root = AggregateRoot::<KelAggregate>::new(aid);
+    while let Some(row) = stream.try_next().await.map_err(LoadKelError::Store)? {
+        let prior_storage_version = root.version();
+        let (prior_protocol_sn, prior_said) = match root.state() {
+            KelState::Live(history) => (
+                Some(history.view().sn().value()),
+                Some(history.view().latest_said().to_qb64()),
+            ),
+            KelState::Empty | KelState::Corrupt => (None, None),
+        };
+        let verdict: Result<(), LoadKelError<S::Error>> = (|| {
+            if row.event_type() != "selo.kel.accepted" {
+                return Err(LoadKelError::WrongEventType);
+            }
+            if row.schema_version() != 1 {
+                return Err(LoadKelError::UnsupportedSchemaVersion(row.schema_version()));
+            }
+            let decided = KelAggregate::decide(&root, row.payload().to_vec())?;
+            let accepted = decided
+                .into_iter()
+                .next()
+                .ok_or(LoadKelError::EmptyDecision)?;
+            root.replay(row.version(), &accepted)?;
+            if matches!(root.state(), KelState::Corrupt) {
+                return Err(LoadKelError::CorruptState);
+            }
+            Ok(())
+        })();
+        if let Err(reason) = verdict {
+            return Ok(KelReplayAudit::Quarantined(RejectedKelFact {
+                row,
+                reason,
+                prior_storage_version,
+                prior_protocol_sn,
+                prior_said,
+            }));
+        }
+    }
+    Ok(KelReplayAudit::Accepted(root))
+}
+
 /// Load one AID's accepted stream and revalidate each exact signed fact in
 /// order before applying the trusted snapshot fold. Competing raw candidate
 /// streams are retained separately and never silently replace this head.
@@ -44,29 +128,8 @@ pub async fn load_kel<S: RawEventStore>(
     store: &S,
     aid: Aid,
 ) -> Result<AggregateRoot<KelAggregate>, LoadKelError<S::Error>> {
-    let key = kel_stream(&aid);
-    let stream = store
-        .read_stream(&key, Version::INITIAL)
-        .await
-        .map_err(LoadKelError::Store)?;
-    futures::pin_mut!(stream);
-    let mut root = AggregateRoot::<KelAggregate>::new(aid);
-    while let Some(row) = stream.try_next().await.map_err(LoadKelError::Store)? {
-        if row.event_type() != "selo.kel.accepted" {
-            return Err(LoadKelError::WrongEventType);
-        }
-        if row.schema_version() != 1 {
-            return Err(LoadKelError::UnsupportedSchemaVersion(row.schema_version()));
-        }
-        let decided = KelAggregate::decide(&root, row.payload().to_vec())?;
-        let accepted = decided
-            .into_iter()
-            .next()
-            .ok_or(LoadKelError::EmptyDecision)?;
-        root.replay(row.version(), &accepted)?;
-        if matches!(root.state(), KelState::Corrupt) {
-            return Err(LoadKelError::CorruptState);
-        }
+    match audit_kel(store, aid).await? {
+        KelReplayAudit::Accepted(root) => Ok(root),
+        KelReplayAudit::Quarantined(rejected) => Err(rejected.reason),
     }
-    Ok(root)
 }
