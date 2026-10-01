@@ -1,4 +1,5 @@
 use std::sync::Mutex;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
 use bytes::Bytes;
 use futures::TryStreamExt;
@@ -281,6 +282,102 @@ impl PromotionSink for Device {
         }
         Ok(b"device-promoted".to_vec())
     }
+}
+
+struct LostAcknowledgementDevice {
+    inner: Device,
+    lose_first_reply: AtomicBool,
+    calls: AtomicUsize,
+}
+
+impl PromotionSink for LostAcknowledgementDevice {
+    type Error = Denied;
+
+    async fn promote(
+        &self,
+        command: CommandId,
+        intent: PromotionIntent,
+    ) -> Result<Vec<u8>, Self::Error> {
+        self.calls.fetch_add(1, Ordering::SeqCst);
+        let acknowledgement = self.inner.promote(command, intent).await?;
+        if self.lose_first_reply.swap(false, Ordering::SeqCst) {
+            return Err(Denied);
+        }
+        Ok(acknowledgement)
+    }
+}
+
+#[test]
+fn lost_device_acknowledgement_retries_one_promotion_after_store_restart()
+-> Result<(), Box<dyn std::error::Error>> {
+    block_on(async {
+        let directory = tempfile::tempdir()?;
+        let aid = issuer_aid()?;
+        let command = CommandId::new([0xF8; 16]);
+        let device = LostAcknowledgementDevice {
+            inner: Device::new(true),
+            lose_first_reply: AtomicBool::new(true),
+            calls: AtomicUsize::new(0),
+        };
+        {
+            let store = FjallStore::builder(directory.path()).open()?;
+            accept_candidate(
+                &store,
+                aid.clone(),
+                CommandId::new([0xF9; 16]),
+                include_bytes!("corpus/issuer-icp.cesr").to_vec(),
+                b"inception".to_vec(),
+            )
+            .await?;
+            let prepared = PreparedRotation::new(
+                include_bytes!("corpus/issuer-rot.cesr").to_vec(),
+                vec![0x77; 16],
+            )?;
+            submit_rotation(&store, aid, command, prepared).await?;
+            let lost = promote_rotation(&store, command, &device).await;
+            assert!(matches!(
+                lost,
+                Err(DeliveryError::Sink(PromotionFailure::Device(_)))
+            ));
+            assert_eq!(device.inner.promotions()?, vec![command]);
+            let receipts: Vec<_> = store
+                .read_stream(&receipt_stream(command), Version::INITIAL)
+                .await?
+                .try_collect()
+                .await?;
+            assert!(receipts.is_empty());
+        }
+        {
+            let store = FjallStore::builder(directory.path()).open()?;
+            assert!(matches!(
+                promote_rotation(&store, command, &device).await?,
+                DeliveryOutcome::Recorded(_)
+            ));
+            assert!(matches!(
+                promote_rotation(&store, command, &device).await?,
+                DeliveryOutcome::PreviouslyRecorded
+            ));
+            assert_eq!(device.inner.promotions()?, vec![command]);
+            assert_eq!(device.calls.load(Ordering::SeqCst), 2);
+            let receipts: Vec<_> = store
+                .read_stream(&receipt_stream(command), Version::INITIAL)
+                .await?
+                .try_collect()
+                .await?;
+            assert_eq!(receipts.len(), 1);
+            let (_, _, outbox) = acceptance_streams(&issuer_aid()?, command);
+            let intents: Vec<_> = store
+                .read_stream(&outbox, Version::INITIAL)
+                .await?
+                .try_collect()
+                .await?;
+            assert_eq!(intents.len(), 1);
+            let mut expected_receipt = blake3::hash(intents[0].payload()).as_bytes().to_vec();
+            expected_receipt.extend_from_slice(b"device-promoted");
+            assert_eq!(receipts[0].payload(), expected_receipt);
+        }
+        Ok(())
+    })
 }
 
 #[test]

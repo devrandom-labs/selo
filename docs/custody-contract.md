@@ -61,12 +61,16 @@ refuse stale predecessor requests, and Selo rechecks the signed frame at
 submission. Selo's current tests cover rejection, unauthorized preparation,
 exact-head preparation, committed-only promotion, device denial, restart and
 idempotent receipt. A forged outbox plus receipt cannot bypass the accepted
-command-marker check. These tests do not yet prove a real hardware/remote signer,
-encrypted backup/recovery, or ambiguous device acknowledgement. Those remain
-card #24 acceptance work.
+command-marker check. A Fjall restart test simulates a device that promotes
+once but loses its first acknowledgement: Selo leaves the receipt absent,
+retries the same command after restart, records exactly one receipt, and does
+not call the device after that receipt exists. The device double keeps its
+idempotency state only in memory; a real device's durable pending and promoted
+state, hardware/remote signer, and encrypted backup/recovery remain card #24
+acceptance work.
 
 The fault harness also injects a rotation acceptance failure before commit and
 a committed acceptance whose reply is lost. Neither case calls the device
 during submission. The former has no promotion intent and cannot advance the
 device; the latter reconciles the command marker and permits one later
-promotion. Device acknowledgement loss remains a separate open case.
+promotion.
