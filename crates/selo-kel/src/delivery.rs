@@ -9,8 +9,11 @@ use mnesis::Version;
 use mnesis_store::envelope::{EnvelopeError, pending_envelope};
 use mnesis_store::import::{AtomicAppend, AtomicAppendError, PlannedAppend};
 use mnesis_store::{RawEventStore, StreamKey};
+use selo_naming::{Aid, Said};
 
-use crate::transaction::{CommandId, intent_stream};
+use crate::LoadKelError;
+use crate::load::load_kel_matching;
+use crate::transaction::{CommandId, command_stream, intent_stream};
 
 /// The immutable acknowledgement stream for one outgoing command.
 #[must_use]
@@ -45,6 +48,18 @@ where
     /// An existing receipt has the wrong schema, intent hash or multiplicity.
     #[error("effect receipt does not bind the committed intent")]
     InvalidReceipt,
+    /// A committed outbox has no matching accepted-command marker.
+    #[error("outgoing intent has no accepted-command marker")]
+    MissingMarker,
+    /// The marker does not bind an exact valid AID, SAID and intent digest.
+    #[error("outgoing intent has an invalid accepted-command marker")]
+    InvalidMarker,
+    /// The claimed exact accepted wire is absent from the revalidated KEL.
+    #[error("accepted-command marker has no matching accepted KEL fact")]
+    UnboundMarker,
+    /// Revalidating the accepted KEL failed; no external effect was invoked.
+    #[error("accepted KEL cannot authorize effect delivery: {0}")]
+    UntrustedKel(#[source] LoadKelError<StoreError>),
     /// An external sink returned no acknowledgement payload.
     #[error("external sink acknowledgement is empty")]
     EmptyAcknowledgement,
@@ -79,8 +94,9 @@ where
 
 /// Deliver one committed outgoing intent, then persist the sink's receipt.
 /// The sink receives the stable command ID as its idempotency key and an owned
-/// view of the exact committed payload. Only the outbox stream authorizes the
-/// call. A crash after sink acknowledgement but before receipt append can
+/// view of the exact committed payload. The outbox and its exact command
+/// marker must bind to a KEL that still replays under the current validator.
+/// A crash after sink acknowledgement but before receipt append can
 /// invoke the sink again; the sink must deduplicate by command ID. A `$all`
 /// consumer can call this function for each `selo.intent.pending` event and
 /// checkpoint after this function returns a durable outcome.
@@ -100,6 +116,13 @@ where
 {
     let intent = read_intent(store, command).await?;
     let digest = blake3::hash(&intent);
+    let claim = read_marker(store, command, digest.as_bytes()).await?;
+    let matched = load_kel_matching(store, claim.aid, &claim.wire_digest, claim.said.as_str())
+        .await
+        .map_err(DeliveryError::UntrustedKel)?;
+    if !matched {
+        return Err(DeliveryError::UnboundMarker);
+    }
     if read_receipt(store, command, digest.as_bytes()).await? {
         return Ok(DeliveryOutcome::PreviouslyRecorded);
     }
@@ -142,6 +165,71 @@ where
             }
         }
     }
+}
+
+struct AcceptedClaim {
+    aid: Aid,
+    said: Said,
+    wire_digest: [u8; 32],
+}
+
+async fn read_marker<S: RawEventStore, SinkError: Error + Send + Sync + 'static>(
+    store: &S,
+    command: CommandId,
+    intent_digest: &[u8; 32],
+) -> Result<AcceptedClaim, DeliveryError<S::Error, SinkError>> {
+    let stream = store
+        .read_stream(&command_stream(command), Version::INITIAL)
+        .await
+        .map_err(DeliveryError::Read)?;
+    futures::pin_mut!(stream);
+    let Some(first) = stream.try_next().await.map_err(DeliveryError::Read)? else {
+        return Err(DeliveryError::MissingMarker);
+    };
+    let second = stream.try_next().await.map_err(DeliveryError::Read)?;
+    if second.is_some()
+        || first.version() != Version::INITIAL
+        || first.schema_version() != 1
+        || first.event_type() != "selo.command.accepted"
+        || first.metadata().is_some()
+    {
+        return Err(DeliveryError::InvalidMarker);
+    }
+    let claim = first.payload();
+    let Some((aid_raw, rest)) = claim.split_at_checked(44) else {
+        return Err(DeliveryError::InvalidMarker);
+    };
+    let Some((aid_separator, rest)) = rest.split_first() else {
+        return Err(DeliveryError::InvalidMarker);
+    };
+    let Some((said_raw, rest)) = rest.split_at_checked(44) else {
+        return Err(DeliveryError::InvalidMarker);
+    };
+    let Some((said_separator, digests)) = rest.split_first() else {
+        return Err(DeliveryError::InvalidMarker);
+    };
+    let Some((wire_digest, saved_intent_digest)) = digests.split_at_checked(32) else {
+        return Err(DeliveryError::InvalidMarker);
+    };
+    if *aid_separator != 0
+        || *said_separator != 0
+        || saved_intent_digest != intent_digest
+        || digests.len() != 64
+    {
+        return Err(DeliveryError::InvalidMarker);
+    }
+    let aid = Aid::new(std::str::from_utf8(aid_raw).map_err(|_| DeliveryError::InvalidMarker)?)
+        .map_err(|_| DeliveryError::InvalidMarker)?;
+    let said = Said::new(std::str::from_utf8(said_raw).map_err(|_| DeliveryError::InvalidMarker)?)
+        .map_err(|_| DeliveryError::InvalidMarker)?;
+    let wire_digest = wire_digest
+        .try_into()
+        .map_err(|_| DeliveryError::InvalidMarker)?;
+    Ok(AcceptedClaim {
+        aid,
+        said,
+        wire_digest,
+    })
 }
 
 async fn read_intent<S: RawEventStore, SinkError: Error + Send + Sync + 'static>(

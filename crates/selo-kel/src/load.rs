@@ -71,6 +71,14 @@ pub async fn audit_kel<S: RawEventStore>(
     store: &S,
     aid: Aid,
 ) -> Result<KelReplayAudit<S::Error>, LoadKelError<S::Error>> {
+    Ok(audit_kel_with_match(store, aid, None).await?.0)
+}
+
+async fn audit_kel_with_match<S: RawEventStore>(
+    store: &S,
+    aid: Aid,
+    expected: Option<(&[u8; 32], &str)>,
+) -> Result<(KelReplayAudit<S::Error>, bool), LoadKelError<S::Error>> {
     let key = kel_stream(&aid);
     let stream = store
         .read_stream(&key, Version::INITIAL)
@@ -78,6 +86,7 @@ pub async fn audit_kel<S: RawEventStore>(
         .map_err(LoadKelError::Store)?;
     futures::pin_mut!(stream);
     let mut root = AggregateRoot::<KelAggregate>::new(aid);
+    let mut matched = false;
     while let Some(row) = stream.try_next().await.map_err(LoadKelError::Store)? {
         let prior_storage_version = root.version();
         let (prior_protocol_sn, prior_said) = match root.state() {
@@ -103,19 +112,26 @@ pub async fn audit_kel<S: RawEventStore>(
             if matches!(root.state(), KelState::Corrupt) {
                 return Err(LoadKelError::CorruptState);
             }
+            if !matched && let Some((wire_digest, said)) = expected {
+                matched = blake3::hash(accepted.wire()).as_bytes() == wire_digest
+                    && accepted.event().said().to_qb64() == said;
+            }
             Ok(())
         })();
         if let Err(reason) = verdict {
-            return Ok(KelReplayAudit::Quarantined(RejectedKelFact {
-                row,
-                reason,
-                prior_storage_version,
-                prior_protocol_sn,
-                prior_said,
-            }));
+            return Ok((
+                KelReplayAudit::Quarantined(RejectedKelFact {
+                    row,
+                    reason,
+                    prior_storage_version,
+                    prior_protocol_sn,
+                    prior_said,
+                }),
+                matched,
+            ));
         }
     }
-    Ok(KelReplayAudit::Accepted(root))
+    Ok((KelReplayAudit::Accepted(root), matched))
 }
 
 /// Load one AID's accepted stream and revalidate each exact signed fact in
@@ -130,6 +146,22 @@ pub async fn load_kel<S: RawEventStore>(
 ) -> Result<AggregateRoot<KelAggregate>, LoadKelError<S::Error>> {
     match audit_kel(store, aid).await? {
         KelReplayAudit::Accepted(root) => Ok(root),
+        KelReplayAudit::Quarantined(rejected) => Err(rejected.reason),
+    }
+}
+
+/// Revalidate the complete accepted stream and find one exact command claim
+/// in the same replay. The matching fact may have been displaced by a valid
+/// recovery rotation, but it must remain among the immutable accepted facts.
+pub(crate) async fn load_kel_matching<S: RawEventStore>(
+    store: &S,
+    aid: Aid,
+    wire_digest: &[u8; 32],
+    said: &str,
+) -> Result<bool, LoadKelError<S::Error>> {
+    let (audit, matched) = audit_kel_with_match(store, aid, Some((wire_digest, said))).await?;
+    match audit {
+        KelReplayAudit::Accepted(_) => Ok(matched),
         KelReplayAudit::Quarantined(rejected) => Err(rejected.reason),
     }
 }

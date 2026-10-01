@@ -45,3 +45,14 @@ retain its raw competing evidence and outgoing intent history. A reviewed
 migration must specify how to quarantine the bad row, reconstruct trusted
 state, preserve command and effect identities, and prove rollback without
 redelivery. That migration has not yet been implemented or approved.
+
+The draft `deliver_intent` now refuses an outbox without its exact command
+marker, a marker naming no accepted wire fact, or an AID whose accepted KEL
+fails replay under the validator in the running binary. It performs the
+complete KEL replay before each sink call, so its cost grows with that AID's
+accepted history; a bounded startup audit and checkpointed delivery gate are
+still needed for constrained hosts. This per-call check is not a coherent
+snapshot with concurrent ingress. Keep writers stopped during migration and
+do not treat it as a quarantine or repair operation. The currently published
+CESR graph still accepts the known wrong-controller inception; only adoption
+of corrected published crates makes that particular row fail replay.

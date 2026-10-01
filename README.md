@@ -14,7 +14,9 @@ losing the accepted-head compare-and-swap. The marker binds the AID, event
 SAID, exact wire and intent hash so a caller can reconcile an uncertain
 append. A repeated delivery of the same command returns
 `ReceiveOutcome::PreviouslyCommitted` without another accepted fact or intent.
-`deliver_intent` reads the committed outbox before invoking an external sink,
+`deliver_intent` reads the committed outbox and its exact accepted-command
+marker, revalidates the AID's complete accepted KEL and checks that the
+marker names an accepted wire fact before invoking an external sink. It
 passes the stable command ID as its idempotency key, and appends a named
 `selo.intent.delivered` receipt only after the sink acknowledges. A lost sink
 reply can cause another invocation, so the sink must deduplicate that key.

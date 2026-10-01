@@ -34,13 +34,17 @@ impl CommandId {
 /// A store adapter may use these keys for recovery and committed-log routing.
 #[must_use]
 pub fn acceptance_streams(aid: &Aid, command: CommandId) -> (StreamKey, StreamKey, StreamKey) {
-    let mut marker = b"selo/command/".to_vec();
-    marker.extend_from_slice(command.as_bytes());
     (
         kel_stream(aid),
-        StreamKey::from_bytes(marker),
+        command_stream(command),
         intent_stream(command),
     )
+}
+
+pub(crate) fn command_stream(command: CommandId) -> StreamKey {
+    let mut marker = b"selo/command/".to_vec();
+    marker.extend_from_slice(command.as_bytes());
+    StreamKey::from_bytes(marker)
 }
 
 pub(crate) fn intent_stream(command: CommandId) -> StreamKey {

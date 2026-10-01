@@ -2,6 +2,7 @@ use std::collections::HashSet;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
+use bytes::Bytes;
 use futures::TryStreamExt;
 use futures::executor::block_on;
 use keri_codec::EventMessage;
@@ -9,9 +10,11 @@ use keri_events::Identifier;
 use mnesis::Version;
 use mnesis_fjall::FjallStore;
 use mnesis_store::RawEventStore;
+use mnesis_store::envelope::pending_envelope;
+use mnesis_store::import::{AtomicAppend, PlannedAppend};
 use selo_kel::{
-    CommandId, DeliveryOutcome, accept_candidate, acceptance_streams, deliver_intent,
-    receipt_stream,
+    CommandId, DeliveryError, DeliveryOutcome, KelError, LoadKelError, accept_candidate,
+    acceptance_streams, deliver_intent, receipt_stream,
 };
 use selo_naming::Aid;
 
@@ -133,6 +136,154 @@ fn sink_ack_loss_replays_idempotently_before_receipt_is_recorded()
             assert!(matches!(recovered, DeliveryOutcome::Recorded(_)));
             assert_eq!(effects.lock().expect("effect set lock").len(), 1);
         }
+        Ok(())
+    })
+}
+
+#[test]
+fn invalid_accepted_kel_blocks_committed_intent_before_sink_after_restart()
+-> Result<(), Box<dyn std::error::Error>> {
+    block_on(async {
+        let directory = tempfile::tempdir()?;
+        let aid = issuer_aid()?;
+        let command = CommandId::new([0xD3; 16]);
+        {
+            let store = FjallStore::builder(directory.path()).open()?;
+            accept_candidate(
+                &store,
+                aid.clone(),
+                command,
+                include_bytes!("corpus/issuer-icp.cesr").to_vec(),
+                b"publish".to_vec(),
+            )
+            .await?;
+            let (kel, _, _) = acceptance_streams(&aid, command);
+            let corrupt = PlannedAppend {
+                target: kel,
+                expected_version: Some(Version::INITIAL),
+                head: pending_envelope(mnesis::version!(2))
+                    .event_type("selo.kel.accepted")
+                    .payload(Bytes::from_static(b"invalid accepted frame"))
+                    .build()?,
+                tail: Vec::new(),
+            };
+            assert!(store.atomic_append_many(&[corrupt]).await?.is_some());
+        }
+        let store = FjallStore::builder(directory.path()).open()?;
+        let calls = Arc::new(AtomicUsize::new(0));
+        let counted = Arc::clone(&calls);
+        let result = deliver_intent(&store, command, move |_, _| async move {
+            counted.fetch_add(1, Ordering::SeqCst);
+            Ok::<_, std::io::Error>(b"sink-ack".to_vec())
+        })
+        .await;
+        assert!(matches!(
+            result,
+            Err(DeliveryError::UntrustedKel(LoadKelError::Decision(
+                KelError::Wire(_)
+            )))
+        ));
+        assert_eq!(calls.load(Ordering::SeqCst), 0);
+        let receipts: Vec<_> = store
+            .read_stream(&receipt_stream(command), Version::INITIAL)
+            .await?
+            .try_collect()
+            .await?;
+        assert!(receipts.is_empty());
+        Ok(())
+    })
+}
+
+#[test]
+fn orphan_outbox_without_command_marker_never_calls_sink() -> Result<(), Box<dyn std::error::Error>>
+{
+    block_on(async {
+        let directory = tempfile::tempdir()?;
+        let store = FjallStore::builder(directory.path()).open()?;
+        let command = CommandId::new([0xD4; 16]);
+        let aid = issuer_aid()?;
+        let (_, _, outbox) = acceptance_streams(&aid, command);
+        let forged = PlannedAppend {
+            target: outbox,
+            expected_version: None,
+            head: pending_envelope(Version::INITIAL)
+                .event_type("selo.intent.pending")
+                .payload(Bytes::from_static(b"publish"))
+                .build()?,
+            tail: Vec::new(),
+        };
+        assert!(store.atomic_append_many(&[forged]).await?.is_some());
+        let calls = Arc::new(AtomicUsize::new(0));
+        let counted = Arc::clone(&calls);
+        let result = deliver_intent(&store, command, move |_, _| async move {
+            counted.fetch_add(1, Ordering::SeqCst);
+            Ok::<_, std::io::Error>(b"sink-ack".to_vec())
+        })
+        .await;
+        assert!(matches!(result, Err(DeliveryError::MissingMarker)));
+        assert_eq!(calls.load(Ordering::SeqCst), 0);
+        Ok(())
+    })
+}
+
+#[test]
+fn marker_with_valid_aid_but_unrelated_accepted_wire_cannot_deliver()
+-> Result<(), Box<dyn std::error::Error>> {
+    block_on(async {
+        let directory = tempfile::tempdir()?;
+        let store = FjallStore::builder(directory.path()).open()?;
+        let aid = issuer_aid()?;
+        let accepted_command = CommandId::new([0xD5; 16]);
+        let forged_command = CommandId::new([0xD6; 16]);
+        let wire = include_bytes!("corpus/issuer-icp.cesr");
+        accept_candidate(
+            &store,
+            aid.clone(),
+            accepted_command,
+            wire.to_vec(),
+            b"original".to_vec(),
+        )
+        .await?;
+        let (message, _) = EventMessage::parse(wire)?;
+        let intent = b"publish";
+        let mut claim = Vec::new();
+        claim.extend_from_slice(aid.as_ref());
+        claim.push(0);
+        claim.extend_from_slice(message.event().said().to_qb64().as_bytes());
+        claim.push(0);
+        claim.extend_from_slice(&[0x7F; 32]);
+        claim.extend_from_slice(blake3::hash(intent).as_bytes());
+        let (_, marker, outbox) = acceptance_streams(&aid, forged_command);
+        let forged = [
+            PlannedAppend {
+                target: marker,
+                expected_version: None,
+                head: pending_envelope(Version::INITIAL)
+                    .event_type("selo.command.accepted")
+                    .payload(Bytes::from(claim))
+                    .build()?,
+                tail: Vec::new(),
+            },
+            PlannedAppend {
+                target: outbox,
+                expected_version: None,
+                head: pending_envelope(Version::INITIAL)
+                    .event_type("selo.intent.pending")
+                    .payload(Bytes::from_static(intent))
+                    .build()?,
+                tail: Vec::new(),
+            },
+        ];
+        assert!(store.atomic_append_many(&forged).await?.is_some());
+        let calls = Arc::new(AtomicUsize::new(0));
+        let counted = Arc::clone(&calls);
+        let result = deliver_intent(&store, forged_command, move |_, _| async move {
+            counted.fetch_add(1, Ordering::SeqCst);
+            Ok::<_, std::io::Error>(b"sink-ack".to_vec())
+        })
+        .await;
+        assert!(matches!(result, Err(DeliveryError::UnboundMarker)));
+        assert_eq!(calls.load(Ordering::SeqCst), 0);
         Ok(())
     })
 }
