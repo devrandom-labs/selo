@@ -27,8 +27,8 @@ pub use load::{KelReplayAudit, LoadKelError, RejectedKelFact, audit_kel, load_ke
 pub use service::{ReceiveError, ReceiveOutcome, accept_candidate};
 pub use shares::{
     ProposalCheckpointError, ProposalCheckpointStatus, ProposalIndexError, ProposalLogWorker,
-    ProposalWake, ProposalWakeIndex, ShareAssemblyError, assemble_controller_shares,
-    assemble_event_evidence,
+    ProposalWake, ProposalWakeIndex, ProposalWorkError, ShareAssemblyError,
+    assemble_controller_shares, assemble_event_evidence,
 };
 pub use transaction::{
     AppendAcceptanceError, CommandId, CommandResolution, acceptance_streams, append_acceptance,
