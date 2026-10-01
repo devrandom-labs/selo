@@ -183,7 +183,19 @@ processes one fact per poll and checkpoints its cursor only after processing.
 Absent/stale cursor snapshots replay the log; corrupt current-schema state
 fails closed. A crash after acceptance but before checkpoint repeats the same
 command and finds its marker.
-The Fjall test observes one share, replays after restart, then wakes the same
+For a terminal pure KEL decision without a matching prior work command, the
+consumer now atomically records one `selo.proposal.resolved` fact before it
+advances. Its stream is keyed by the committed work key and wake index; the
+schema-1 payload binds that work hash, index and body digest to the terminal
+classification. A repeated work poll reconciles the exact fact after an
+ambiguous append; conflicting or unreadable facts hold the cursor. This is a
+durable observation of a pure decision against the head read by the worker,
+not an atomic snapshot of concurrent ingress. It records neither a complete
+typed rejection reason nor an operator policy for contested work.
+The Fjall tests include a previously accepted candidate that produces a
+terminal duplicate from a later queued work fact. They verify one durable
+resolution through a retry before cursor checkpoint and after restart. Another
+test observes one share, replays after restart, then wakes the same
 body with two source commands when the second share commits. It also executes
 the work reader across a Fjall restart, including replay after an accepted
 command but before its cursor checkpoint. A second Fjall transcript uses a
@@ -201,7 +213,7 @@ subscription. The witness index is not checkpointed yet.
 `ProposalLogWorker::poll` returns wakes for `record_pending` to enqueue before
 `acknowledge`, so its checkpoint cannot hide them. The work consumer performs
 readiness and acceptance when a host polls it, but there is no perpetual
-subscriber, durable terminal-resolution fact or retry scheduler. The host does not yet
+subscriber, full terminal-resolution policy or retry scheduler. The host does not yet
 automatically merge partial signatures or receipts, enforce per-tenant pending
 quotas or logical deadlines, or cover delegation, TEL, credential, IPEX and
 discovery evidence. Those remain card #21/A22 work. The

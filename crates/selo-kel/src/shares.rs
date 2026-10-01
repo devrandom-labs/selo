@@ -358,6 +358,100 @@ pub enum ProposalConsumeError<E: Error + Send + Sync + 'static> {
     /// The stable aggregate command failed or its write remains ambiguous.
     #[error(transparent)]
     Accept(#[from] ReceiveError<E>),
+    /// A terminal decision could not be durably recorded.
+    #[error(transparent)]
+    Resolution(#[from] ProposalResolutionError<E>),
+}
+
+/// Failure to retain the work-specific terminal decision before advancing
+/// the work cursor.
+#[derive(Debug, thiserror::Error)]
+pub enum ProposalResolutionError<E: Error + Send + Sync + 'static> {
+    /// The wake index cannot fit the version-1 resolution coordinate.
+    #[error("proposal resolution wake index exceeds its encoding")]
+    TooManyWakes,
+    /// The resolution envelope could not be built.
+    #[error(transparent)]
+    Envelope(#[from] EnvelopeError),
+    /// No resolution fact was confirmed after an append failure.
+    #[error("proposal resolution append failed: {0}")]
+    Atomic(#[source] AtomicAppendError<E>),
+    /// The append may have committed, but its exact fact could not be read.
+    #[error("proposal resolution outcome unresolved: append {append}; read {read}")]
+    Unresolved {
+        /// Original append failure.
+        append: AtomicAppendError<E>,
+        /// Reconciliation read failure.
+        read: E,
+    },
+    /// A fact at the same work coordinate has a different claim.
+    #[error("proposal resolution conflicts with the committed fact")]
+    Conflict,
+    /// A nonempty append returned no global position.
+    #[error("proposal resolution append returned no position")]
+    NoPosition,
+}
+
+async fn record_terminal_proposal<S: AtomicAppend>(
+    store: &S,
+    key: &StreamKey,
+    index: usize,
+    wake: &ProposalWake,
+) -> Result<(), ProposalResolutionError<S::Error>> {
+    let index = u32::try_from(index).map_err(|_| ProposalResolutionError::TooManyWakes)?;
+    let work_hash = blake3::hash(key.as_bytes());
+    let mut stream = b"selo/proposal/resolved/".to_vec();
+    stream.extend_from_slice(work_hash.as_bytes());
+    stream.extend_from_slice(&index.to_be_bytes());
+    let stream = StreamKey::from_bytes(stream);
+    let mut payload = Vec::with_capacity(69);
+    payload.extend_from_slice(work_hash.as_bytes());
+    payload.extend_from_slice(&index.to_be_bytes());
+    payload.extend_from_slice(&wake.body_digest);
+    payload.push(1); // Terminal KEL decision under the observed accepted head.
+    let head = pending_envelope(Version::INITIAL)
+        .event_type("selo.proposal.resolved")
+        .payload(Bytes::from(payload.clone()))
+        .schema_version(SchemaVersion::new(NonZeroU32::MIN))
+        .build()?;
+    let write = PlannedAppend {
+        target: stream.clone(),
+        expected_version: None,
+        head,
+        tail: Vec::new(),
+    };
+    match store.atomic_append_many(&[write]).await {
+        Ok(Some(_)) => Ok(()),
+        Ok(None) => Err(ProposalResolutionError::NoPosition),
+        Err(append) => {
+            let read_result = async {
+                let rows = store.read_stream(&stream, Version::INITIAL).await?;
+                futures::pin_mut!(rows);
+                let first = rows.try_next().await?;
+                let second = rows.try_next().await?;
+                Ok::<_, S::Error>((first, second))
+            }
+            .await;
+            let (first, second) = match read_result {
+                Ok(rows) => rows,
+                Err(read) => return Err(ProposalResolutionError::Unresolved { append, read }),
+            };
+            match first {
+                Some(row)
+                    if row.version() == Version::INITIAL
+                        && row.schema_version() == 1
+                        && row.event_type() == "selo.proposal.resolved"
+                        && row.metadata().is_none()
+                        && row.payload() == payload
+                        && second.is_none() =>
+                {
+                    Ok(())
+                }
+                Some(_) => Err(ProposalResolutionError::Conflict),
+                None => Err(ProposalResolutionError::Atomic(append)),
+            }
+        }
+    }
 }
 
 fn proposal_command(key: &StreamKey, index: usize) -> CommandId {
@@ -434,6 +528,9 @@ pub async fn consume_proposal_work<S: AtomicAppend>(
                         }
                         CommandResolution::Missing => {}
                     }
+                }
+                if matches!(disposition, Disposition::Terminal) {
+                    record_terminal_proposal(store, key, index, wake).await?;
                 }
                 ProposalWorkOutcome::Deferred {
                     disposition,

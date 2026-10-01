@@ -443,6 +443,130 @@ fn content_addressed_proposal_work_still_rejects_truncated_payload()
 }
 
 #[test]
+fn terminal_proposal_work_has_a_durable_resolution_after_restart()
+-> Result<(), Box<dyn std::error::Error>> {
+    block_on(async {
+        let directory = tempfile::tempdir()?;
+        let wire = include_bytes!("corpus/issuer-icp.cesr");
+        let aid = aid_from_wire(wire)?;
+        {
+            let store = FjallStore::builder(directory.path()).open()?;
+            assert!(matches!(
+                accept_candidate(
+                    &store,
+                    aid.clone(),
+                    CommandId::new([0xF0; 16]),
+                    wire.to_vec(),
+                    b"original".to_vec(),
+                )
+                .await?,
+                ReceiveOutcome::Committed(_)
+            ));
+            let mut source = ProposalLogWorker::<GlobalSeq>::new(1, 1);
+            assert_eq!(source.poll(&store, 32).await?.len(), 1);
+            assert!(source.record_pending(&store).await?);
+            assert!(source.acknowledge());
+
+            let mut consumer = ProposalWorkLogWorker::<GlobalSeq>::new();
+            assert!(matches!(
+                consumer.poll(&store, 32, 1, 1, b"publish").await?,
+                Some(outcomes) if matches!(outcomes.as_slice(), [ProposalWorkOutcome::Deferred {
+                    disposition: Disposition::Terminal,
+                    reason: selo_kel::KelError::Duplicate,
+                }])
+            ));
+            // A lost cursor checkpoint repeats the same terminal work fact.
+            let mut retry = ProposalWorkLogWorker::<GlobalSeq>::new();
+            assert!(matches!(
+                retry.poll(&store, 32, 1, 1, b"publish").await?,
+                Some(outcomes) if matches!(outcomes.as_slice(), [ProposalWorkOutcome::Deferred {
+                    disposition: Disposition::Terminal,
+                    reason: selo_kel::KelError::Duplicate,
+                }])
+            ));
+            consumer.checkpoint(&store).await?;
+            let rows: Vec<_> = store.read_all(None).await?.try_collect().await?;
+            assert_eq!(
+                rows.iter()
+                    .filter(|(_, _, row)| row.event_type() == "selo.proposal.resolved")
+                    .count(),
+                1
+            );
+        }
+        {
+            let store = FjallStore::builder(directory.path()).open()?;
+            let (mut consumer, status) =
+                ProposalWorkLogWorker::<GlobalSeq>::restore_checkpoint(&store).await?;
+            assert_eq!(status, ProposalCheckpointStatus::Restored);
+            assert!(consumer.poll(&store, 32, 1, 1, b"publish").await?.is_none());
+            let rows: Vec<_> = store.read_all(None).await?.try_collect().await?;
+            assert_eq!(
+                rows.iter()
+                    .filter(|(_, _, row)| row.event_type() == "selo.proposal.resolved")
+                    .count(),
+                1
+            );
+        }
+        Ok(())
+    })
+}
+
+#[test]
+fn conflicting_terminal_resolution_holds_the_work_cursor() -> Result<(), Box<dyn std::error::Error>>
+{
+    block_on(async {
+        let directory = tempfile::tempdir()?;
+        let store = FjallStore::builder(directory.path()).open()?;
+        let wire = include_bytes!("corpus/issuer-icp.cesr");
+        let aid = aid_from_wire(wire)?;
+        assert!(matches!(
+            accept_candidate(
+                &store,
+                aid,
+                CommandId::new([0xF1; 16]),
+                wire.to_vec(),
+                b"original".to_vec(),
+            )
+            .await?,
+            ReceiveOutcome::Committed(_)
+        ));
+        let mut source = ProposalLogWorker::<GlobalSeq>::new(1, 1);
+        assert_eq!(source.poll(&store, 32).await?.len(), 1);
+        assert!(source.record_pending(&store).await?);
+        let rows: Vec<_> = store.read_all(None).await?.try_collect().await?;
+        let (work_position, work_key, _) = rows
+            .iter()
+            .find(|(_, _, row)| row.event_type() == "selo.proposal.work")
+            .ok_or("missing queued proposal work")?;
+        let mut resolution_key = b"selo/proposal/resolved/".to_vec();
+        resolution_key.extend_from_slice(blake3::hash(work_key.as_bytes()).as_bytes());
+        resolution_key.extend_from_slice(&0u32.to_be_bytes());
+        let bad = pending_envelope(Version::INITIAL)
+            .event_type("selo.proposal.resolved")
+            .payload(Bytes::from_static(b"wrong-work-claim"))
+            .schema_version(SchemaVersion::new(NonZeroU32::MIN))
+            .build()?;
+        store
+            .append(
+                &StreamKey::from_bytes(resolution_key),
+                None,
+                PendingBatch::of(&bad),
+            )
+            .await?;
+
+        let mut consumer = ProposalWorkLogWorker::<GlobalSeq>::new();
+        assert!(matches!(
+            consumer.poll(&store, 32, 1, 1, b"publish").await,
+            Err(ProposalWorkLogError::Consume(
+                ProposalConsumeError::Resolution(selo_kel::ProposalResolutionError::Conflict)
+            ))
+        ));
+        assert_ne!(consumer.cursor(), Some(*work_position));
+        Ok(())
+    })
+}
+
+#[test]
 fn proposal_batch_keeps_earlier_wake_when_later_row_is_corrupt()
 -> Result<(), Box<dyn std::error::Error>> {
     block_on(async {
