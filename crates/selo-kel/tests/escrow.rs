@@ -11,10 +11,11 @@ use mnesis_store::state::SnapshotStore;
 use mnesis_store::{RawEventStore, SchemaVersion, StreamKey};
 use selo_kel::{
     CommandId, EscrowError, EscrowOutcome, PriorCheckpointError, PriorCheckpointStatus,
-    PriorLogWorker, PriorWakeIndex, ProposalCheckpointError, ProposalCheckpointStatus,
-    ProposalIndexError, ProposalLogWorker, ProposalWake, ProposalWakeIndex,
-    ProposalWorkDecodeError, ReceiveError, ReceiveOutcome, RedriveOutcome, ShareAssemblyError,
-    accept_candidate, acceptance_streams, assemble_controller_shares, assemble_event_evidence,
+    PriorLogWorker, PriorWakeIndex, ProposalAssessmentError, ProposalCheckpointError,
+    ProposalCheckpointStatus, ProposalIndexError, ProposalLogWorker, ProposalReadiness,
+    ProposalWake, ProposalWakeIndex, ProposalWorkDecodeError, ReceiveError, ReceiveOutcome,
+    RedriveOutcome, ShareAssemblyError, accept_candidate, acceptance_streams,
+    assemble_controller_shares, assemble_event_evidence, assess_proposal_wake,
     decode_proposal_work, observed_request_ids, pending_stream, receive_or_park, record_candidate,
     recover_request, redrive_prior,
 };
@@ -130,6 +131,40 @@ async fn assert_recorded_proposal_work(
     Ok(())
 }
 
+async fn assert_partial_proposal_awaits_signatures(
+    store: &FjallStore,
+    wake: &ProposalWake,
+) -> Result<(), Box<dyn std::error::Error>> {
+    assert!(matches!(
+        assess_proposal_wake(store, wake).await?,
+        ProposalReadiness::Rejected {
+            disposition: Disposition::Awaiting(EvidenceKind::Signatures),
+            ..
+        }
+    ));
+    let mut wrong_body = wake.clone();
+    wrong_body.body_digest[0] ^= 1;
+    assert!(matches!(
+        assess_proposal_wake(store, &wrong_body).await,
+        Err(ProposalAssessmentError::WrongBodyDigest)
+    ));
+    Ok(())
+}
+
+async fn assert_accepted_proposal_is_no_longer_ready(
+    store: &FjallStore,
+    wake: &ProposalWake,
+) -> Result<(), Box<dyn std::error::Error>> {
+    assert!(matches!(
+        assess_proposal_wake(store, wake).await?,
+        ProposalReadiness::Rejected {
+            disposition: Disposition::Terminal,
+            reason: selo_kel::KelError::Duplicate,
+        }
+    ));
+    Ok(())
+}
+
 #[test]
 fn proposal_log_worker_wakes_exact_body_when_second_share_arrives_after_restart()
 -> Result<(), Box<dyn std::error::Error>> {
@@ -178,6 +213,7 @@ fn proposal_log_worker_wakes_exact_body_when_second_share_arrives_after_restart(
             assert_eq!(wakes[0].aid, aid);
             assert_eq!(wakes[0].body_digest, digest);
             assert_eq!(wakes[0].sources, vec![first]);
+            assert_partial_proposal_awaits_signatures(&store, &wakes[0]).await?;
             assert_eq!(worker.poll(&store, 32).await?, wakes);
             checkpoint_recorded_proposal_batch(&mut worker, &store, &wakes).await?;
         }
@@ -206,7 +242,10 @@ fn proposal_log_worker_wakes_exact_body_when_second_share_arrives_after_restart(
             assert_eq!(wakes.len(), 1);
             assert_eq!(wakes[0].body_digest, digest);
             assert_eq!(wakes[0].sources, vec![first, second]);
-            let full = assemble_event_evidence(&store, &aid, &wakes[0].sources).await?;
+            let ProposalReadiness::Ready(full) = assess_proposal_wake(&store, &wakes[0]).await?
+            else {
+                return Err("complete proposal was not ready".into());
+            };
             assert_eq!(full, include_bytes!("corpus/multisig-icp-full.cesr"));
             assert!(matches!(
                 accept_candidate(
@@ -219,6 +258,7 @@ fn proposal_log_worker_wakes_exact_body_when_second_share_arrives_after_restart(
                 .await?,
                 ReceiveOutcome::Committed(_)
             ));
+            assert_accepted_proposal_is_no_longer_ready(&store, &wakes[0]).await?;
             assert!(worker.record_pending(&store).await?);
             assert!(worker.acknowledge());
             worker.checkpoint(&store).await?;

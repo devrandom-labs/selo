@@ -9,6 +9,7 @@ use cesr::core::counter::CounterCodeV1;
 use cesr_stream::ParseError;
 use cesr_stream::encode::EncodeCount;
 use futures::TryStreamExt;
+use keri::Disposition;
 use keri_codec::{EventMessage, EventMessageError};
 use mnesis::Version;
 use mnesis_store::envelope::{EnvelopeError, PersistedEnvelope, pending_envelope};
@@ -17,8 +18,8 @@ use mnesis_store::state::{Hydrated, SnapshotStore};
 use mnesis_store::{RawEventStore, SchemaVersion, StreamKey};
 use selo_naming::Aid;
 
-use crate::identifier_qb64;
 use crate::transaction::{CommandId, candidate_stream, request_claim, request_stream};
+use crate::{KelAggregate, KelError, LoadKelError, identifier_qb64, load_kel};
 
 const MAX_SHARE_FRAMES: usize = 64;
 const MAX_ASSEMBLED_BYTES: usize = 1_048_576;
@@ -255,6 +256,73 @@ pub fn decode_proposal_work(
         return Err(ProposalWorkDecodeError::Corrupt);
     }
     Ok(wakes)
+}
+
+/// Read-only assessment of a body-specific proposal against the current
+/// accepted KEL. A ready frame must still pass through `accept_candidate`
+/// under a distinct command ID, which rechecks the head and commits it.
+pub enum ProposalReadiness {
+    /// Exact assembled frame was accepted by the current pure decision.
+    Ready(Vec<u8>),
+    /// The current pure decision did not accept the assembled frame.
+    Rejected {
+        /// Awaiting, contested or terminal action class.
+        disposition: Disposition,
+        /// Exact KEL decision failure.
+        reason: KelError,
+    },
+}
+
+/// A work hint could not be safely assessed against current accepted facts.
+#[derive(Debug, thiserror::Error)]
+pub enum ProposalAssessmentError<E: Error + Send + Sync + 'static> {
+    /// A retained source could not be assembled into one exact frame.
+    #[error(transparent)]
+    Assembly(#[from] ShareAssemblyError<E>),
+    /// Assembled frame could not be reparsed for its body digest.
+    #[error(transparent)]
+    Wire(#[from] EventMessageError),
+    /// The work fact named another serialized event body.
+    #[error("proposal work body digest differs from retained sources")]
+    WrongBodyDigest,
+    /// Accepted KEL replay failed; no readiness decision is claimed.
+    #[error(transparent)]
+    Load(#[from] LoadKelError<E>),
+    /// A nonempty pure decision emitted no accepted fact.
+    #[error("proposal decision emitted no accepted fact")]
+    EmptyDecision,
+}
+
+/// Reread a work hint's exact source commands, assemble their V1 evidence,
+/// bind its body digest, and run the current pure KEL decision. This performs
+/// no append or external effect; a later acceptance command must recheck the
+/// head and reconcile conflicts and ambiguous writes.
+///
+/// # Errors
+/// Returns assembly, work/body-binding, accepted-log or empty-decision errors.
+pub async fn assess_proposal_wake<S: RawEventStore>(
+    store: &S,
+    wake: &ProposalWake,
+) -> Result<ProposalReadiness, ProposalAssessmentError<S::Error>> {
+    let wire = assemble_event_evidence(store, &wake.aid, &wake.sources).await?;
+    let (message, remainder) = EventMessage::parse(&wire)?;
+    if !remainder.is_empty() || blake3::hash(message.body()).as_bytes() != &wake.body_digest {
+        return Err(ProposalAssessmentError::WrongBodyDigest);
+    }
+    let root = load_kel(store, wake.aid.clone()).await?;
+    match KelAggregate::decide(&root, wire.clone()) {
+        Ok(decided) => {
+            if decided.into_iter().next().is_some() {
+                Ok(ProposalReadiness::Ready(wire))
+            } else {
+                Err(ProposalAssessmentError::EmptyDecision)
+            }
+        }
+        Err(reason) => Ok(ProposalReadiness::Rejected {
+            disposition: reason.disposition(),
+            reason,
+        }),
+    }
 }
 
 impl ProposalWakeIndex {
