@@ -1,9 +1,42 @@
 # selo
 
-Canonical Zenoh key-expression naming for bombay-keri identities.
+KERI identity domain and canonical Zenoh naming for Selo.
 
 `selo-naming` maps KERI identities and their resources to stable, canonical
 Zenoh key expressions — as pure, typed Rust with no Zenoh dependency.
+
+`selo-kel` is the direct runtime-neutral KEL acceptance path. It stores each
+raw signed candidate under its command ID, rehydrates the accepted KEL from
+Mnesis, checks the candidate against the current KERI key state, and commits
+the accepted event, command marker and outgoing intent in one Mnesis atomic
+multi-stream append. A competing signed event remains as raw evidence after
+losing the accepted-head compare-and-swap. The marker binds the AID, event
+SAID, exact wire and intent hash so a caller can reconcile an uncertain
+append. A repeated delivery of the same command returns
+`ReceiveOutcome::PreviouslyCommitted` without another accepted fact or intent.
+`deliver_intent` reads the committed outbox before invoking an external sink,
+passes the stable command ID as its idempotency key, and appends a named
+`selo.intent.delivered` receipt only after the sink acknowledges. A lost sink
+reply can cause another invocation, so the sink must deduplicate that key.
+Neither a mailbox send nor an accepted actor turn is a durable effect receipt.
+
+The selected KEL path currently accepts ordinary inception, rotation and
+interaction events. Delegated events await accepted delegator evidence and
+return an awaiting disposition. The pure `KelAggregate::decide` API is for
+applications that supply their own transaction; `accept_candidate` composes
+the current direct storage path. Actor hosting, witness/escrow scheduling and
+remote transport belong to later Selo adapters.
+
+Security gate: the published `keri-rs` 0.0.15 dependency still accepts a
+signed inception whose basic AID belongs to a different key. The pinned
+keripy attack fixture and an ignored red regression in `selo-kel` record the
+failure. Do not deploy this acceptance path for untrusted KELs until Selo
+consumes a published CESR version with the A01 identity fix and the regression
+passes unignored. The current transaction tests prove storage behavior only.
+An isolated local-dependency check confirms the corrected CESR worktree
+rejects the attack; that check does not change Selo's published dependencies.
+The exact migration and release gate are in
+[`docs/next-cesr-migration.md`](docs/next-cesr-migration.md).
 
 ## The mapping
 

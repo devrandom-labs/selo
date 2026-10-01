@@ -74,6 +74,12 @@ impl fmt::Display for Aid {
     }
 }
 
+impl AsRef<[u8]> for Aid {
+    fn as_ref(&self) -> &[u8] {
+        self.0.as_bytes()
+    }
+}
+
 impl Said {
     /// Validates the SAID shape at the crate boundary.
     ///

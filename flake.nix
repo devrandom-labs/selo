@@ -1,5 +1,5 @@
 {
-  description = "selo — canonical Zenoh key-expression naming for bombay-keri identities";
+  description = "selo — KERI identity domain and canonical Zenoh naming";
 
   inputs = {
     nixpkgs.url = "github:nixos/nixpkgs/nixos-unstable";
@@ -37,7 +37,10 @@
         # materializes it as the path crane's derivations require.
         src = pkgs.lib.fileset.toSource {
           root = ./.;
-          fileset = craneLib.fileset.commonCargoSources ./.;
+          fileset = pkgs.lib.fileset.unions [
+            (craneLib.fileset.commonCargoSources ./.)
+            ./crates/selo-kel/tests/corpus
+          ];
         };
         commonArgs = {
           inherit src;
