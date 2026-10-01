@@ -18,6 +18,10 @@ allow = [
     "Apache-2.0 WITH LLVM-exception",
     "BSD-2-Clause",
     "BSD-3-Clause",
+    # Fjall's transitive varint-rs and xxhash-rust crates use these OSI-approved
+    # permissive licenses; retain explicit review instead of ignoring them.
+    "0BSD",
+    "BSL-1.0",
     "ISC",
     "Unicode-3.0",
     "CDLA-Permissive-2.0",
