@@ -12,10 +12,14 @@ use mnesis_store::envelope::PendingBatch;
 use mnesis_store::import::{AtomicAppend, AtomicAppendError, PlannedAppend};
 use mnesis_store::{AppendError, RawEventStore, StreamKey};
 use selo_kel::{CommandId, ReceiveError, ReceiveOutcome, accept_candidate, acceptance_streams};
+use selo_kel::{EscrowOutcome, RedriveOutcome, pending_stream, receive_or_park, redrive_prior};
 use selo_naming::Aid;
 
 #[derive(Clone, Copy)]
 enum Fault {
+    CandidateBeforeCommit,
+    CandidateAfterCommitBeforeReply,
+    PendingResolutionAfterCommitBeforeReply,
     BeforeCommit,
     AfterCommitBeforeReply,
     AfterCommitAndReconcileReadFails,
@@ -86,6 +90,31 @@ impl AtomicAppend for FaultStore {
         writes: &[PlannedAppend],
     ) -> Result<Option<Self::AllPosition>, AtomicAppendError<Self::Error>> {
         if writes.len() == 1
+            && writes[0].target.as_bytes().starts_with(b"selo/pending/")
+            && writes[0].expected_version == Some(Version::INITIAL)
+            && matches!(self.fault, Fault::PendingResolutionAfterCommitBeforeReply)
+            && !self.fired.swap(true, Ordering::SeqCst)
+        {
+            self.inner.atomic_append_many(writes).await?;
+            return Err(AtomicAppendError::Store(
+                InMemoryStoreError::VersionOverflow,
+            ));
+        }
+        if writes.len() == 2
+            && matches!(
+                self.fault,
+                Fault::CandidateBeforeCommit | Fault::CandidateAfterCommitBeforeReply
+            )
+            && !self.fired.swap(true, Ordering::SeqCst)
+        {
+            if matches!(self.fault, Fault::CandidateAfterCommitBeforeReply) {
+                self.inner.atomic_append_many(writes).await?;
+            }
+            return Err(AtomicAppendError::Store(
+                InMemoryStoreError::VersionOverflow,
+            ));
+        }
+        if writes.len() == 1
             && writes[0].target.as_bytes().starts_with(b"selo/receipt/")
             && matches!(self.fault, Fault::ReceiptAfterCommitBeforeReply)
             && !self.fired.swap(true, Ordering::SeqCst)
@@ -139,6 +168,7 @@ impl AtomicAppend for FaultStore {
                 Fault::ReceiptAfterCommitBeforeReply
                     | Fault::CompetingKelCommit
                     | Fault::AcceptanceCancelledAfterCommit
+                    | Fault::PendingResolutionAfterCommitBeforeReply
             )
             && !self.fired.swap(true, Ordering::SeqCst)
         {
@@ -154,6 +184,102 @@ impl AtomicAppend for FaultStore {
         }
         self.inner.atomic_append_many(writes).await
     }
+}
+
+#[test]
+fn candidate_request_append_ambiguity_reconciles_both_streams()
+-> Result<(), Box<dyn std::error::Error>> {
+    block_on(async {
+        let aid = issuer_aid()?;
+        let wire = include_bytes!("corpus/issuer-icp.cesr").to_vec();
+        let committed = FaultStore::new(Fault::CandidateAfterCommitBeforeReply);
+        let committed_id = CommandId::new([0xB8; 16]);
+        let result = accept_candidate(
+            &committed,
+            aid.clone(),
+            committed_id,
+            wire.clone(),
+            b"intent".to_vec(),
+        )
+        .await?;
+        assert!(matches!(result, ReceiveOutcome::Committed(_)));
+        let (_, marker, _) = acceptance_streams(&aid, committed_id);
+        let rows: Vec<_> = committed
+            .read_stream(&marker, Version::INITIAL)
+            .await?
+            .try_collect()
+            .await?;
+        assert_eq!(rows.len(), 1);
+
+        let uncommitted = FaultStore::new(Fault::CandidateBeforeCommit);
+        let pending_id = CommandId::new([0xB9; 16]);
+        let uncertain = accept_candidate(
+            &uncommitted,
+            aid.clone(),
+            pending_id,
+            wire.clone(),
+            b"intent".to_vec(),
+        )
+        .await;
+        assert!(matches!(
+            uncertain,
+            Err(ReceiveError::AmbiguousCandidate(_))
+        ));
+        let candidate = selo_kel::candidate_stream(&aid, pending_id);
+        let absent: Vec<_> = uncommitted
+            .read_stream(&candidate, Version::INITIAL)
+            .await?
+            .try_collect()
+            .await?;
+        assert!(absent.is_empty());
+        let retried =
+            accept_candidate(&uncommitted, aid, pending_id, wire, b"intent".to_vec()).await?;
+        assert!(matches!(retried, ReceiveOutcome::Committed(_)));
+        Ok(())
+    })
+}
+
+#[test]
+fn pending_resolution_with_lost_reply_is_recovered_from_its_committed_fact()
+-> Result<(), Box<dyn std::error::Error>> {
+    block_on(async {
+        let store = FaultStore::new(Fault::PendingResolutionAfterCommitBeforeReply);
+        let aid = issuer_aid()?;
+        let later = CommandId::new([0xBA; 16]);
+        let first = CommandId::new([0xBB; 16]);
+        let parked = receive_or_park(
+            &store,
+            aid.clone(),
+            later,
+            include_bytes!("corpus/issuer-ixn.cesr").to_vec(),
+            b"later".to_vec(),
+        )
+        .await?;
+        assert!(matches!(parked, EscrowOutcome::Parked { expected_sn: 0 }));
+        let inception = accept_candidate(
+            &store,
+            aid.clone(),
+            first,
+            include_bytes!("corpus/issuer-icp.cesr").to_vec(),
+            b"first".to_vec(),
+        )
+        .await?;
+        assert!(matches!(inception, ReceiveOutcome::Committed(_)));
+        let result = redrive_prior(&store, aid.clone(), later).await?;
+        assert!(matches!(
+            result,
+            RedriveOutcome::Accepted(ReceiveOutcome::Committed(_))
+        ));
+        let repeated = redrive_prior(&store, aid, later).await?;
+        assert!(matches!(repeated, RedriveOutcome::AlreadyResolved));
+        let rows: Vec<_> = store
+            .read_stream(&pending_stream(later), Version::INITIAL)
+            .await?
+            .try_collect()
+            .await?;
+        assert_eq!(rows.len(), 2);
+        Ok(())
+    })
 }
 
 fn issuer_aid() -> Result<Aid, Box<dyn std::error::Error>> {

@@ -49,6 +49,22 @@ pub(crate) fn intent_stream(command: CommandId) -> StreamKey {
     StreamKey::from_bytes(outbox)
 }
 
+pub(crate) fn request_stream(command: CommandId) -> StreamKey {
+    let mut key = b"selo/request/".to_vec();
+    key.extend_from_slice(command.as_bytes());
+    StreamKey::from_bytes(key)
+}
+
+pub(crate) fn request_claim(aid: &Aid, wire: &[u8], intent: &[u8]) -> Vec<u8> {
+    let digest = blake3::hash(wire);
+    let mut claim = Vec::with_capacity(aid.as_ref().len() + 33 + intent.len());
+    claim.extend_from_slice(aid.as_ref());
+    claim.push(0);
+    claim.extend_from_slice(digest.as_bytes());
+    claim.extend_from_slice(intent);
+    claim
+}
+
 pub(crate) fn kel_stream(aid: &Aid) -> StreamKey {
     let mut key = b"selo/kel/".to_vec();
     key.extend_from_slice(aid.as_ref());
@@ -118,6 +134,47 @@ pub async fn record_candidate<S: AtomicAppend>(
     };
     store
         .atomic_append_many(&[write])
+        .await?
+        .ok_or(AppendAcceptanceError::MissingPosition)
+}
+
+/// Atomically retain a service request's raw wire and outgoing intent before
+/// deciding it. The global command stream prevents a rejected command ID
+/// from being reused with a different AID, wire or intent. The raw candidate
+/// remains in its own immutable evidence stream.
+pub(crate) async fn record_candidate_request<S: AtomicAppend>(
+    store: &S,
+    aid: &Aid,
+    command: CommandId,
+    wire: &[u8],
+    intent: &[u8],
+) -> Result<S::AllPosition, AppendAcceptanceError<S::Error>> {
+    if wire.is_empty() || wire.len() > 1_048_576 {
+        return Err(AppendAcceptanceError::CandidateLength);
+    }
+    if intent.len() > 1_048_576 {
+        return Err(AppendAcceptanceError::IntentTooLarge);
+    }
+    let writes = [
+        PlannedAppend {
+            target: candidate_stream(aid, command),
+            expected_version: None,
+            head: envelope(Version::INITIAL, "selo.candidate.observed", wire)?,
+            tail: Vec::new(),
+        },
+        PlannedAppend {
+            target: request_stream(command),
+            expected_version: None,
+            head: envelope(
+                Version::INITIAL,
+                "selo.request.observed",
+                &request_claim(aid, wire, intent),
+            )?,
+            tail: Vec::new(),
+        },
+    ];
+    store
+        .atomic_append_many(&writes)
         .await?
         .ok_or(AppendAcceptanceError::MissingPosition)
 }

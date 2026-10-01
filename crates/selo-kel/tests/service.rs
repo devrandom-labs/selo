@@ -106,6 +106,101 @@ fn invalid_outgoing_intent_is_a_terminal_input_error_not_an_ambiguous_commit()
 }
 
 #[test]
+fn rejected_command_cannot_reuse_its_id_with_a_different_intent()
+-> Result<(), Box<dyn std::error::Error>> {
+    block_on(async {
+        let store = InMemoryStore::new();
+        let aid = issuer_aid()?;
+        let command = CommandId::new([0x62; 16]);
+        let wire = include_bytes!("corpus/issuer-icp.cesr").to_vec();
+        let first = accept_candidate(&store, aid.clone(), command, wire.clone(), Vec::new()).await;
+        assert!(matches!(
+            first,
+            Err(ReceiveError::Append(
+                selo_kel::AppendAcceptanceError::EmptyIntent
+            ))
+        ));
+        let second =
+            accept_candidate(&store, aid.clone(), command, wire, b"changed".to_vec()).await;
+        assert!(matches!(second, Err(ReceiveError::CommandIdCollision)));
+        let (kel, marker, outbox) = acceptance_streams(&aid, command);
+        for key in [kel, marker, outbox] {
+            let rows: Vec<_> = store
+                .read_stream(&key, Version::INITIAL)
+                .await?
+                .try_collect()
+                .await?;
+            assert!(rows.is_empty());
+        }
+        Ok(())
+    })
+}
+
+#[test]
+fn rejected_command_claim_survives_fjall_restart() -> Result<(), Box<dyn std::error::Error>> {
+    block_on(async {
+        let directory = tempfile::tempdir()?;
+        let aid = issuer_aid()?;
+        let command = CommandId::new([0x63; 16]);
+        let wire = include_bytes!("corpus/issuer-icp.cesr").to_vec();
+        {
+            let store = FjallStore::builder(directory.path()).open()?;
+            let first =
+                accept_candidate(&store, aid.clone(), command, wire.clone(), Vec::new()).await;
+            assert!(matches!(
+                first,
+                Err(ReceiveError::Append(
+                    selo_kel::AppendAcceptanceError::EmptyIntent
+                ))
+            ));
+        }
+        {
+            let store = FjallStore::builder(directory.path()).open()?;
+            let repeated =
+                accept_candidate(&store, aid.clone(), command, wire.clone(), Vec::new()).await;
+            assert!(matches!(
+                repeated,
+                Err(ReceiveError::Append(
+                    selo_kel::AppendAcceptanceError::EmptyIntent
+                ))
+            ));
+            let changed = accept_candidate(&store, aid, command, wire, b"different".to_vec()).await;
+            assert!(matches!(changed, Err(ReceiveError::CommandIdCollision)));
+        }
+        Ok(())
+    })
+}
+
+#[test]
+fn rejected_command_id_cannot_be_rebound_to_another_aid() -> Result<(), Box<dyn std::error::Error>>
+{
+    block_on(async {
+        let store = InMemoryStore::new();
+        let issuer = issuer_aid()?;
+        let (holder_message, _) = EventMessage::parse(include_bytes!("corpus/holder-icp.cesr"))?;
+        let holder = Aid::new(match holder_message.event().prefix() {
+            Identifier::Basic(prefix) => prefix.to_qb64(),
+            Identifier::SelfAddressing(said) => said.to_qb64(),
+        })?;
+        let command = CommandId::new([0x64; 16]);
+        let wire = include_bytes!("corpus/issuer-ixn.cesr").to_vec();
+        let first =
+            accept_candidate(&store, issuer, command, wire.clone(), b"intent".to_vec()).await;
+        assert!(matches!(first, Err(ReceiveError::Decision(_))));
+        let second =
+            accept_candidate(&store, holder.clone(), command, wire, b"intent".to_vec()).await;
+        assert!(matches!(second, Err(ReceiveError::CommandIdCollision)));
+        let rows: Vec<_> = store
+            .read_stream(&candidate_stream(&holder, command), Version::INITIAL)
+            .await?
+            .try_collect()
+            .await?;
+        assert!(rows.is_empty());
+        Ok(())
+    })
+}
+
+#[test]
 fn restart_after_commit_before_delivery_recovers_exact_outbox()
 -> Result<(), Box<dyn std::error::Error>> {
     block_on(async {

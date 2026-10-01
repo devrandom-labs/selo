@@ -9,7 +9,7 @@ use selo_naming::Aid;
 
 use crate::transaction::{
     AppendAcceptanceError, CommandId, CommandResolution, append_acceptance, candidate_stream,
-    reconcile_wire, record_candidate,
+    reconcile_wire, record_candidate_request, request_claim, request_stream,
 };
 use crate::{KelAggregate, KelError, LoadKelError, load_kel};
 
@@ -90,10 +90,11 @@ pub async fn accept_candidate<S: AtomicAppend>(
     wire: Vec<u8>,
     intent: Vec<u8>,
 ) -> Result<ReceiveOutcome<S::AllPosition>, ReceiveError<S::Error>> {
-    match record_candidate(store, &aid, command, &wire).await {
+    match record_candidate_request(store, &aid, command, &wire, &intent).await {
         Ok(_) => {}
         Err(error) => {
-            let resolution = match candidate_resolution(store, &aid, command, &wire).await {
+            let resolution = match candidate_resolution(store, &aid, command, &wire, &intent).await
+            {
                 Ok(resolution) => resolution,
                 Err(read) => {
                     return Err(ReceiveError::ReconcileCandidate {
@@ -188,19 +189,34 @@ async fn candidate_resolution<S: RawEventStore>(
     aid: &Aid,
     command: CommandId,
     wire: &[u8],
+    intent: &[u8],
 ) -> Result<CommandResolution, S::Error> {
     let key = candidate_stream(aid, command);
     let stream = store.read_stream(&key, Version::INITIAL).await?;
     futures::pin_mut!(stream);
-    let Some(first) = stream.try_next().await? else {
-        return Ok(CommandResolution::Missing);
-    };
+    let first = stream.try_next().await?;
     let second = stream.try_next().await?;
+    let request = store
+        .read_stream(&request_stream(command), Version::INITIAL)
+        .await?;
+    futures::pin_mut!(request);
+    let saved = request.try_next().await?;
+    let extra = request.try_next().await?;
+    let (first, saved) = match (first, saved) {
+        (Some(first), Some(saved)) => (first, saved),
+        (None, None) => return Ok(CommandResolution::Missing),
+        _ => return Ok(CommandResolution::Different),
+    };
     if second.is_some()
         || first.version() != Version::INITIAL
         || first.schema_version() != 1
         || first.event_type() != "selo.candidate.observed"
         || first.payload() != wire
+        || extra.is_some()
+        || saved.version() != Version::INITIAL
+        || saved.schema_version() != 1
+        || saved.event_type() != "selo.request.observed"
+        || saved.payload() != request_claim(aid, wire, intent)
     {
         Ok(CommandResolution::Different)
     } else {
