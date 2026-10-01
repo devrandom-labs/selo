@@ -5,17 +5,19 @@ use keri::{Disposition, EvidenceKind};
 use keri_codec::EventMessage;
 use keri_events::Identifier;
 use mnesis::Version;
-use mnesis_fjall::FjallStore;
+use mnesis_fjall::{FjallStore, GlobalSeq};
 use mnesis_store::envelope::{PendingBatch, pending_envelope};
+use mnesis_store::state::SnapshotStore;
 use mnesis_store::{RawEventStore, StreamKey};
 use selo_kel::{
-    CommandId, EscrowError, EscrowOutcome, PriorLogWorker, PriorWakeIndex, ProposalIndexError,
-    ProposalWakeIndex, ReceiveError, ReceiveOutcome, RedriveOutcome, ShareAssemblyError,
-    accept_candidate, acceptance_streams, assemble_controller_shares, assemble_event_evidence,
-    observed_request_ids, pending_stream, receive_or_park, record_candidate, recover_request,
-    redrive_prior,
+    CommandId, EscrowError, EscrowOutcome, PriorCheckpointError, PriorCheckpointStatus,
+    PriorLogWorker, PriorWakeIndex, ProposalIndexError, ProposalWakeIndex, ReceiveError,
+    ReceiveOutcome, RedriveOutcome, ShareAssemblyError, accept_candidate, acceptance_streams,
+    assemble_controller_shares, assemble_event_evidence, observed_request_ids, pending_stream,
+    receive_or_park, record_candidate, recover_request, redrive_prior,
 };
 use selo_naming::Aid;
+use std::num::NonZeroU32;
 
 fn issuer_aid() -> Result<Aid, Box<dyn std::error::Error>> {
     aid_from_wire(include_bytes!("corpus/issuer-icp.cesr"))
@@ -561,6 +563,133 @@ fn controller_share_assembly_rejects_cross_body_substitution_and_duplicate_quoru
             .await,
             Err(ReceiveError::Decision(ref error))
                 if error.disposition() == Disposition::Awaiting(EvidenceKind::Signatures)
+        ));
+        Ok(())
+    })
+}
+
+#[test]
+fn prior_checkpoint_restores_pending_index_and_cursor_after_restart()
+-> Result<(), Box<dyn std::error::Error>> {
+    block_on(async {
+        let directory = tempfile::tempdir()?;
+        let aid = issuer_aid()?;
+        let later = CommandId::new([0xEA; 16]);
+        let saved_cursor;
+        {
+            let store = FjallStore::builder(directory.path()).open()?;
+            let mut worker = PriorLogWorker::new(8);
+            assert!(matches!(
+                worker.checkpoint(&store).await,
+                Err(PriorCheckpointError::NoCursor)
+            ));
+            assert!(matches!(
+                receive_or_park(
+                    &store,
+                    aid.clone(),
+                    later,
+                    include_bytes!("corpus/issuer-ixn.cesr").to_vec(),
+                    b"later".to_vec(),
+                )
+                .await?,
+                EscrowOutcome::Parked { expected_sn: 0 }
+            ));
+            worker.poll(&store, 32).await?;
+            assert_eq!(worker.index().waiting_for(&aid, 0), vec![later]);
+            saved_cursor = worker.cursor();
+            worker.checkpoint(&store).await?;
+        }
+        {
+            let store = FjallStore::builder(directory.path()).open()?;
+            assert!(matches!(
+                PriorLogWorker::restore_checkpoint(&store, 0).await,
+                Err(PriorCheckpointError::Corrupt)
+            ));
+            let (mut worker, status) = PriorLogWorker::restore_checkpoint(&store, 8).await?;
+            assert_eq!(status, PriorCheckpointStatus::Restored);
+            assert_eq!(worker.cursor(), saved_cursor);
+            assert_eq!(worker.index().waiting_for(&aid, 0), vec![later]);
+            accept_candidate(
+                &store,
+                aid.clone(),
+                CommandId::new([0xEB; 16]),
+                include_bytes!("corpus/issuer-icp.cesr").to_vec(),
+                b"first".to_vec(),
+            )
+            .await?;
+            worker.poll(&store, 64).await?;
+            worker.poll(&store, 64).await?;
+            assert!(worker.index().waiting_for(&aid, 0).is_empty());
+            worker.checkpoint(&store).await?;
+        }
+        {
+            let store = FjallStore::builder(directory.path()).open()?;
+            let (mut worker, status) = PriorLogWorker::restore_checkpoint(&store, 8).await?;
+            assert_eq!(status, PriorCheckpointStatus::Restored);
+            assert!(worker.index().waiting_for(&aid, 0).is_empty());
+            assert_eq!(worker.poll(&store, 64).await?, 0);
+            let (kel, _, _) = acceptance_streams(&aid, later);
+            let accepted: Vec<_> = store
+                .read_stream(&kel, Version::INITIAL)
+                .await?
+                .try_collect()
+                .await?;
+            assert_eq!(accepted.len(), 2);
+        }
+        Ok(())
+    })
+}
+
+#[test]
+fn stale_checkpoint_replays_but_corrupt_same_schema_fails_closed()
+-> Result<(), Box<dyn std::error::Error>> {
+    block_on(async {
+        let directory = tempfile::tempdir()?;
+        let store = FjallStore::builder(directory.path()).open()?;
+        let id = StreamKey::from_slice(b"selo/checkpoint/prior-v1");
+        let aid = issuer_aid()?;
+        let command = CommandId::new([0xEC; 16]);
+        receive_or_park(
+            &store,
+            aid.clone(),
+            command,
+            include_bytes!("corpus/issuer-ixn.cesr").to_vec(),
+            b"later".to_vec(),
+        )
+        .await?;
+        let (worker, status) = PriorLogWorker::<GlobalSeq>::restore_checkpoint(&store, 2).await?;
+        assert_eq!(status, PriorCheckpointStatus::Absent);
+        assert_eq!(worker.cursor(), None);
+        SnapshotStore::<Vec<u8>, GlobalSeq>::commit(
+            &store,
+            &id,
+            NonZeroU32::new(2).unwrap(),
+            GlobalSeq::INITIAL,
+            &vec![0xff],
+        )
+        .await?;
+        let (mut worker, status) =
+            PriorLogWorker::<GlobalSeq>::restore_checkpoint(&store, 2).await?;
+        assert_eq!(
+            status,
+            PriorCheckpointStatus::Stale {
+                stored_schema: NonZeroU32::new(2).unwrap()
+            }
+        );
+        assert_eq!(worker.cursor(), None);
+        worker.poll(&store, 32).await?;
+        assert_eq!(worker.index().waiting_for(&aid, 0), vec![command]);
+        SnapshotStore::<Vec<u8>, GlobalSeq>::commit(
+            &store,
+            &id,
+            NonZeroU32::MIN,
+            GlobalSeq::INITIAL,
+            &vec![0xff],
+        )
+        .await?;
+        assert!(matches!(
+            PriorLogWorker::<GlobalSeq>::restore_checkpoint(&store, 2).await,
+            Err(PriorCheckpointError::Corrupt)
         ));
         Ok(())
     })

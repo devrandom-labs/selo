@@ -15,7 +15,7 @@ keri-codec.workspace = true
 keri-events.workspace = true
 cesr-rs.workspace = true
 cesr-stream.workspace = true
-mnesis-store.workspace = true
+mnesis-store = { workspace = true, features = ["snapshot"] }
 bytes.workspace = true
 futures.workspace = true
 blake3.workspace = true
@@ -23,7 +23,7 @@ selo-naming = { path = "../selo-naming" }
 
 [dev-dependencies]
 mnesis-inmemory.workspace = true
-mnesis-fjall.workspace = true
+mnesis-fjall = { workspace = true, features = ["projection"] }
 tempfile.workspace = true
 
 [lints]

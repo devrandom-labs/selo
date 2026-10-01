@@ -24,7 +24,9 @@ Neither a mailbox send nor an accepted actor turn is a durable effect receipt.
 predecessor. `PriorLogWorker::poll` reads bounded committed `$all` batches,
 rebuilds its exact missing-prior index after restart, and re-drives only the
 command whose AID and KERI sequence gained accepted evidence. Its cursor is
-in memory; a new worker replays the committed log. The selected evidence
+in memory between polls; an optional Mnesis projection checkpoint saves it
+atomically with the active prior index. Absent or stale checkpoints cause a
+new worker to replay the committed log. The selected evidence
 contract and remaining evidence families are in
 [`docs/escrow-contract.md`](docs/escrow-contract.md).
 

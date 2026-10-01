@@ -109,6 +109,20 @@ arrived. A transient re-drive read leaves the cursor before the failed row and
 rolls back its in-memory index entry, so the next poll can retry. Tests cover
 Fjall restart, repeat replay and that transient failure.
 
+The worker can now commit its active prior index and processed `$all` position
+together through Mnesis `SnapshotStore<Vec<u8>, AllPosition>`. Fjall's
+`projection` feature stores that pair atomically. A same-schema checkpoint is
+validated and resumes from the saved position; an absent or stale schema
+returns a fresh worker for full committed-log replay. Corrupt same-schema
+payloads and a checkpoint whose active set exceeds the host's new bound fail
+closed. Resolved-command tombstones are omitted from the derived snapshot:
+their versioned immutable pending streams and facts before the cursor remain
+the authority. A restart test restores a live pending dependency, consumes a
+later accepted predecessor exactly once, checkpoints its resolution and
+restores an empty live index. Saving before the first processed row is refused.
+The host owns one checkpoint writer and decides when to call `poll` and
+`checkpoint`; replay remains available when no checkpoint can be used.
+
 ## First controller-share assembly slice
 
 `scripts/keripy_a22_partial_fixture.py` at CESR's pinned Keripy revision
@@ -136,9 +150,10 @@ trigger assembly/acceptance, retain signer identity as a separate durable fact,
 enforce per-tenant quotas and coordinate participant consent/dissemination.
 Those remain A22/A29 work.
 
-This is a cursor-driven committed-log poller, not a host-owned perpetual
-subscription or durable cursor checkpoint. It does not yet automatically
-merge partial signatures or receipts, enforce per-tenant pending quotas or logical deadlines,
-or cover delegation, TEL,
-credential, IPEX and discovery evidence. Those remain card #21/A22 work. The
+This is a cursor-driven committed-log poller with an optional atomic
+prior-index checkpoint, not a host-owned perpetual subscription. The proposal
+source and witness indexes are not checkpointed yet. The host does not yet
+automatically merge partial signatures or receipts, enforce per-tenant pending
+quotas or logical deadlines, or cover delegation, TEL, credential, IPEX and
+discovery evidence. Those remain card #21/A22 work. The
 published CESR migration and A21 host are prerequisites to a release claim.

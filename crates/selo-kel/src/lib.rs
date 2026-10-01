@@ -17,8 +17,9 @@ mod transaction;
 
 pub use delivery::{DeliveryError, DeliveryOutcome, deliver_intent, receipt_stream};
 pub use escrow::{
-    EscrowError, EscrowOutcome, PriorIndexError, PriorLogWorker, PriorWakeIndex, RedriveOutcome,
-    observed_request_ids, pending_stream, receive_or_park, recover_request, redrive_prior,
+    EscrowError, EscrowOutcome, PriorCheckpointError, PriorCheckpointStatus, PriorIndexError,
+    PriorLogWorker, PriorWakeIndex, RedriveOutcome, observed_request_ids, pending_stream,
+    receive_or_park, recover_request, redrive_prior,
 };
 pub use load::{LoadKelError, load_kel};
 pub use service::{ReceiveError, ReceiveOutcome, accept_candidate};
