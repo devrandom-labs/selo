@@ -157,7 +157,11 @@ The worker now holds a batch with wakes until the caller invokes
 batch; a later corrupt/read-failed row also leaves earlier wakes available
 for handling before that row is retried. Rows with no wakes advance without
 acknowledgement. This removes the in-process lost-wake window between a
-successful poll return and host action; it is not a durable checkpoint.
+successful poll return and host action. A version-1 proposal checkpoint now
+atomically pairs the bounded source index with the acknowledged `$all` cursor.
+It refuses a pending wake batch; absent/stale snapshots replay the log and a
+corrupt current-schema snapshot fails closed. The host must commit handling
+before `acknowledge` or checkpointing can still hide unhandled work.
 The Fjall test observes one share, replays after restart, then wakes the same
 body with two source commands when the second share commits. A host still must
 subscribe, decide which proposal to pursue, trigger assembly/acceptance,
@@ -165,14 +169,13 @@ retain signer identity as a separate durable fact,
 enforce per-tenant quotas and coordinate participant consent/dissemination.
 Those remain A22/A29 work.
 
-These are cursor-driven committed-log pollers with an optional atomic
-prior-index checkpoint, not a host-owned perpetual subscription. The proposal
-source and witness indexes are not checkpointed yet: `ProposalLogWorker::poll`
-returns wakes for later host action, and `acknowledge` records only an
-in-memory caller assertion. Checkpointing its cursor before a committed
-handling/acknowledgement fact could lose a wake after a crash. A safe
-proposal checkpoint must include unresolved work or follow a committed action
-boundary. The host does not yet
+These are cursor-driven committed-log pollers with optional atomic prior and
+proposal checkpoints, not a host-owned perpetual subscription. The witness
+index is not checkpointed yet. `ProposalLogWorker::poll` returns wakes for
+later host action, and `acknowledge` remains an in-memory caller assertion.
+The proposal checkpoint is safe only when the host has durably recorded
+handling for every acknowledged wake. An automatic host-owned handling fact
+and action/re-drive boundary are still missing. The host does not yet
 automatically merge partial signatures or receipts, enforce per-tenant pending
 quotas or logical deadlines, or cover delegation, TEL, credential, IPEX and
 discovery evidence. Those remain card #21/A22 work. The
