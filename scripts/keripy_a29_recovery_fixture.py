@@ -56,6 +56,21 @@ rotation = eventing.rotate(
     version=Vrsn_1_0,
     kind=Kinds.json,
 )
+alternate_rotation = eventing.rotate(
+    pre=icp.pre,
+    keys=[new_controller.verfer.qb64],
+    dig=icp.said,
+    sn=1,
+    ndigs=[Diger(ser=later_controller.verfer.qb64b).qb64],
+    wits=[old_witness.verfer.qb64],
+    cuts=[old_witness.verfer.qb64],
+    adds=[new_witness.verfer.qb64],
+    toad=1,
+    data=[{"alternate": True}],
+    version=Vrsn_1_0,
+    kind=Kinds.json,
+)
+assert alternate_rotation.said != rotation.said
 assert rotation.ked["k"] == [new_controller.verfer.qb64]
 assert rotation.ked["ba"] == [new_witness.verfer.qb64]
 assert rotation.ked["br"] == [old_witness.verfer.qb64]
@@ -73,6 +88,7 @@ for name, event, controller, witness in (
     ("recovery-ixn-1.cesr", first, old_controller, old_witness),
     ("recovery-ixn-2.cesr", second, old_controller, old_witness),
     ("recovery-rot-full.cesr", rotation, new_controller, new_witness),
+    ("recovery-rot-alternate.cesr", alternate_rotation, new_controller, new_witness),
     ("recovery-new-ixn-2.cesr", new_second, new_controller, new_witness),
 ):
     wire = sign(event, controller, witness)

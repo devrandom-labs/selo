@@ -62,7 +62,10 @@ append order. After Fjall restart, loading the stream reconstructs the
 recovered head at sequence 1; an interaction signed by the new controller and
 receipted by the new witness advances it to sequence 2. Reoffering the old
 sequence-2 interaction cannot enter that canonical branch. The fixture script
-is `scripts/keripy_a29_recovery_fixture.py`.
+is `scripts/keripy_a29_recovery_fixture.py`. A second, independently valid
+signed rotation over the same prior but a different SAID is retained as raw
+candidate evidence and receives a typed duplicity result after restart; it
+does not append a fifth accepted fact before the new-branch interaction.
 
 The assembler is bounded to 64 source frames and one mebibyte of output. It
 does not verify receipt signatures itself; `accept_candidate` is the
@@ -92,7 +95,7 @@ proposal cursor checkpoint or automatic aggregate command yet.
   distinguish valid witness positions or decide readiness.
 - Witness receipt generation and dissemination, other AIDs' KEL hosting,
   witness key rotation and historical-set re-evaluation.
-- Conflicting receipts/proposals and delegated recovery after restart; broader
+- Broader conflicting receipts/proposals and delegated recovery after restart; broader
   witness-set changes and receipt re-evaluation after recovery.
 - KAACE agreement and independent oracle/fault review, plus corrected
   published CESR adoption and the unignored wrong-key regression.

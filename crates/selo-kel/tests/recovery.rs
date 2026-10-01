@@ -1,26 +1,40 @@
 use futures::TryStreamExt;
 use futures::executor::block_on;
+use keri::{KeyState, Signed};
 use keri_codec::EventMessage;
 use keri_events::Identifier;
 use mnesis::Version;
 use mnesis_fjall::FjallStore;
 use mnesis_store::RawEventStore;
 use selo_kel::{
-    CommandId, KelState, ReceiveError, ReceiveOutcome, accept_candidate, acceptance_streams,
-    load_kel,
+    CommandId, KelError, KelState, ReceiveError, ReceiveOutcome, accept_candidate,
+    acceptance_streams, candidate_stream, load_kel,
 };
 use selo_naming::Aid;
+
+fn assert_alternate_valid(icp: &[u8], alternate: &[u8]) -> Result<(), Box<dyn std::error::Error>> {
+    let (inception, _) = EventMessage::parse(icp)?;
+    let (rotation, _) = EventMessage::parse(alternate)?;
+    KeyState::incept(&Signed::from(&inception))?.ingest(&Signed::from(&rotation))?;
+    Ok(())
+}
+
+fn aid_from_wire(wire: &[u8]) -> Result<Aid, Box<dyn std::error::Error>> {
+    let (message, _) = EventMessage::parse(wire)?;
+    Ok(Aid::new(match message.event().prefix() {
+        Identifier::Basic(prefix) => prefix.to_qb64(),
+        Identifier::SelfAddressing(said) => said.to_qb64(),
+    })?)
+}
 
 #[test]
 fn witnessed_rotation_recovers_interactions_without_erasing_the_accepted_log()
 -> Result<(), Box<dyn std::error::Error>> {
     block_on(async {
         let icp = include_bytes!("corpus/witness-change-icp.cesr");
-        let (message, _) = EventMessage::parse(icp)?;
-        let aid = Aid::new(match message.event().prefix() {
-            Identifier::Basic(prefix) => prefix.to_qb64(),
-            Identifier::SelfAddressing(said) => said.to_qb64(),
-        })?;
+        let alternate = include_bytes!("corpus/recovery-rot-alternate.cesr");
+        assert_alternate_valid(icp, alternate)?;
+        let aid = aid_from_wire(icp)?;
         let directory = tempfile::tempdir()?;
         let wires: [&[u8]; 5] = [
             icp,
@@ -61,6 +75,25 @@ fn witnessed_rotation_recovers_interactions_without_erasing_the_accepted_log()
         }
         {
             let store = FjallStore::builder(directory.path()).open()?;
+            let conflicting = CommandId::new([6; 16]);
+            assert!(matches!(
+                accept_candidate(
+                    &store,
+                    aid.clone(),
+                    conflicting,
+                    alternate.to_vec(),
+                    b"publish".to_vec(),
+                )
+                .await,
+                Err(ReceiveError::Decision(KelError::Duplicitous))
+            ));
+            let competing: Vec<_> = store
+                .read_stream(&candidate_stream(&aid, conflicting), Version::INITIAL)
+                .await?
+                .try_collect()
+                .await?;
+            assert_eq!(competing.len(), 1);
+            assert_eq!(competing[0].payload(), alternate);
             assert!(matches!(
                 accept_candidate(
                     &store,
