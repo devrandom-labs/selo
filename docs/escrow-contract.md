@@ -145,12 +145,18 @@ Selo now provides a bounded `ProposalWakeIndex` over committed atomic
 candidate/request observations. It identifies source command IDs by AID and
 exact body digest and rebuilds them after restart, skipping malformed retained
 wire. Assembly rereads each source and authentication remains in the KERI
-acceptance path. A host still must subscribe, decide which proposal to pursue,
-trigger assembly/acceptance, retain signer identity as a separate durable fact,
+acceptance path. `ProposalLogWorker::poll` now follows committed `$all` rows
+with an exclusive in-memory cursor and returns newly touched body-specific
+source lists in log order. A bounded batch returns its collected wakes before
+advancing to the next batch; a zero-row limit fails without cursor progress.
+The Fjall test observes one share, replays after restart, then wakes the same
+body with two source commands when the second share commits. A host still must
+subscribe, decide which proposal to pursue, trigger assembly/acceptance,
+retain signer identity as a separate durable fact,
 enforce per-tenant quotas and coordinate participant consent/dissemination.
 Those remain A22/A29 work.
 
-This is a cursor-driven committed-log poller with an optional atomic
+These are cursor-driven committed-log pollers with an optional atomic
 prior-index checkpoint, not a host-owned perpetual subscription. The proposal
 source and witness indexes are not checkpointed yet. The host does not yet
 automatically merge partial signatures or receipts, enforce per-tenant pending

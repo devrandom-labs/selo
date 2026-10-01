@@ -68,7 +68,10 @@ the pure fold authenticates the merged result. Malformed or unsigned but durably
 retained ingress is skipped as non-proposal evidence, while a broken atomic fact pair
 fails closed. Global and per-AID source limits, plus a replay-row limit, fail
 closed without exposing a partial rebuilt index. This is a wake hint API;
-there is no host-owned subscription or automatic aggregate command yet.
+`ProposalLogWorker::poll` now emits body-specific source lists from bounded
+committed-log batches. Restart replays the source observations and a later
+share wakes the exact body again. There is no host-owned subscription, durable
+proposal cursor checkpoint or automatic aggregate command yet.
 
 ## Remaining card #22 and A29 gate
 

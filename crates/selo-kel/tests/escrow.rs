@@ -11,10 +11,10 @@ use mnesis_store::state::SnapshotStore;
 use mnesis_store::{RawEventStore, StreamKey};
 use selo_kel::{
     CommandId, EscrowError, EscrowOutcome, PriorCheckpointError, PriorCheckpointStatus,
-    PriorLogWorker, PriorWakeIndex, ProposalIndexError, ProposalWakeIndex, ReceiveError,
-    ReceiveOutcome, RedriveOutcome, ShareAssemblyError, accept_candidate, acceptance_streams,
-    assemble_controller_shares, assemble_event_evidence, observed_request_ids, pending_stream,
-    receive_or_park, record_candidate, recover_request, redrive_prior,
+    PriorLogWorker, PriorWakeIndex, ProposalIndexError, ProposalLogWorker, ProposalWakeIndex,
+    ReceiveError, ReceiveOutcome, RedriveOutcome, ShareAssemblyError, accept_candidate,
+    acceptance_streams, assemble_controller_shares, assemble_event_evidence, observed_request_ids,
+    pending_stream, receive_or_park, record_candidate, recover_request, redrive_prior,
 };
 use selo_naming::Aid;
 use std::num::NonZeroU32;
@@ -58,6 +58,91 @@ async fn observe_rejected_candidate(
     assert_eq!(index.observe(store, &key, &row).await?, indexed);
     assert!(!index.observe(store, &key, &row).await?);
     Ok(())
+}
+
+#[test]
+fn proposal_log_worker_wakes_exact_body_when_second_share_arrives_after_restart()
+-> Result<(), Box<dyn std::error::Error>> {
+    block_on(async {
+        let directory = tempfile::tempdir()?;
+        let first_wire = include_bytes!("corpus/multisig-icp-share-0.cesr");
+        let (message, _) = EventMessage::parse(first_wire)?;
+        let digest = *blake3::hash(message.body()).as_bytes();
+        let aid = aid_from_wire(first_wire)?;
+        let first = CommandId::new([0xD5; 16]);
+        let second = CommandId::new([0xD6; 16]);
+        {
+            let store = FjallStore::builder(directory.path()).open()?;
+            assert!(matches!(
+                accept_candidate(
+                    &store,
+                    aid.clone(),
+                    first,
+                    first_wire.to_vec(),
+                    b"first".to_vec()
+                )
+                .await,
+                Err(ReceiveError::Decision(_))
+            ));
+            assert!(matches!(
+                accept_candidate(
+                    &store,
+                    aid.clone(),
+                    CommandId::new([0xD8; 16]),
+                    b"malformed".to_vec(),
+                    b"rejected".to_vec(),
+                )
+                .await,
+                Err(ReceiveError::Decision(_))
+            ));
+            let mut worker = ProposalLogWorker::new(2, 2);
+            assert!(matches!(
+                worker.poll(&store, 0).await,
+                Err(ProposalIndexError::ScanLimit)
+            ));
+            assert!(worker.poll(&store, 1).await?.is_empty());
+            let wakes = worker.poll(&store, 1).await?;
+            assert_eq!(wakes.len(), 1);
+            assert_eq!(wakes[0].aid, aid);
+            assert_eq!(wakes[0].body_digest, digest);
+            assert_eq!(wakes[0].sources, vec![first]);
+            assert!(worker.poll(&store, 32).await?.is_empty());
+        }
+        {
+            let store = FjallStore::builder(directory.path()).open()?;
+            let mut worker = ProposalLogWorker::new(2, 2);
+            assert_eq!(worker.poll(&store, 32).await?[0].sources, vec![first]);
+            assert!(matches!(
+                accept_candidate(
+                    &store,
+                    aid.clone(),
+                    second,
+                    include_bytes!("corpus/multisig-icp-share-1.cesr").to_vec(),
+                    b"second".to_vec(),
+                )
+                .await,
+                Err(ReceiveError::Decision(_))
+            ));
+            let wakes = worker.poll(&store, 32).await?;
+            assert_eq!(wakes.len(), 1);
+            assert_eq!(wakes[0].body_digest, digest);
+            assert_eq!(wakes[0].sources, vec![first, second]);
+            let full = assemble_event_evidence(&store, &aid, &wakes[0].sources).await?;
+            assert_eq!(full, include_bytes!("corpus/multisig-icp-full.cesr"));
+            assert!(matches!(
+                accept_candidate(
+                    &store,
+                    aid,
+                    CommandId::new([0xD7; 16]),
+                    full,
+                    b"publish".to_vec()
+                )
+                .await?,
+                ReceiveOutcome::Committed(_)
+            ));
+        }
+        Ok(())
+    })
 }
 
 #[test]

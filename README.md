@@ -49,7 +49,9 @@ Pinned restart scenarios cover TOAD 1, a sparse two-of-three witness
 quorum, duplicate-receipt rejection and a rotation that replaces its witness.
 `ProposalWakeIndex` rebuilds a bounded body-specific source list from committed
 candidate/request facts after restart; it skips terminal malformed wire and
-requires assembly and acceptance to recheck every candidate. Remaining
+requires assembly and acceptance to recheck every candidate. A cursor-driven
+`ProposalLogWorker` emits newly touched source lists from committed `$all`
+batches; the host still chooses when to assemble and accept. Remaining
 witness-hosting work
 are in [`docs/witness-contract.md`](docs/witness-contract.md).
 

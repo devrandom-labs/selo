@@ -164,6 +164,10 @@ impl ProposalWakeIndex {
     #[must_use]
     pub fn sources_for(&self, aid: &Aid, body: &[u8]) -> Vec<CommandId> {
         let digest = *blake3::hash(body).as_bytes();
+        self.sources_for_digest(aid, digest)
+    }
+
+    fn sources_for_digest(&self, aid: &Aid, digest: [u8; 32]) -> Vec<CommandId> {
         let mut matches: Vec<_> = self
             .observed
             .iter()
@@ -173,6 +177,106 @@ impl ProposalWakeIndex {
             .collect();
         matches.sort_unstable_by_key(|command| *command.as_bytes());
         matches
+    }
+}
+
+/// Newly committed evidence for one body-specific proposal. Source IDs are
+/// hints: the assembler rereads their exact bytes and KERI decides authority.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ProposalWake {
+    /// Candidate AID from the committed request.
+    pub aid: Aid,
+    /// BLAKE3 digest of the exact serialized event body.
+    pub body_digest: [u8; 32],
+    /// Deterministic command IDs currently naming that body.
+    pub sources: Vec<CommandId>,
+}
+
+/// Cursor-driven committed-log observer for proposal share/receipt arrivals.
+/// The host calls `poll` on a schedule or after a wake. Notifications never
+/// enter the index; a fresh worker replays the immutable log after restart.
+pub struct ProposalLogWorker<P> {
+    cursor: Option<P>,
+    index: ProposalWakeIndex,
+}
+
+impl<P: Copy> ProposalLogWorker<P> {
+    /// Create a worker with global and per-AID source bounds.
+    #[must_use]
+    pub fn new(max_sources: usize, max_per_aid: usize) -> Self {
+        Self {
+            cursor: None,
+            index: ProposalWakeIndex::new(max_sources, max_per_aid),
+        }
+    }
+
+    /// Last fully observed committed-log position.
+    #[must_use]
+    pub const fn cursor(&self) -> Option<P> {
+        self.cursor
+    }
+
+    /// Current derived source index.
+    #[must_use]
+    pub const fn index(&self) -> &ProposalWakeIndex {
+        &self.index
+    }
+}
+
+impl<P: mnesis_store::AllPosition> ProposalLogWorker<P> {
+    /// Observe a bounded committed `$all` batch and return newly touched
+    /// proposal coordinates in log order. The row limit returns the completed
+    /// batch with its wakes, so advancing the cursor never discards a wake.
+    /// A failed row leaves the cursor before it for retry.
+    ///
+    /// # Errors
+    /// Returns store, corrupt-fact, capacity or zero-row-bound failures.
+    pub async fn poll<S: RawEventStore<AllPosition = P>>(
+        &mut self,
+        store: &S,
+        max_rows: usize,
+    ) -> Result<Vec<ProposalWake>, ProposalIndexError<S::Error>> {
+        let stream = store
+            .read_all(self.cursor)
+            .await
+            .map_err(ProposalIndexError::Read)?;
+        futures::pin_mut!(stream);
+        let mut processed = 0usize;
+        let mut wakes = Vec::new();
+        while let Some((position, key, row)) =
+            stream.try_next().await.map_err(ProposalIndexError::Read)?
+        {
+            if processed >= max_rows {
+                return if max_rows == 0 {
+                    Err(ProposalIndexError::ScanLimit)
+                } else {
+                    Ok(wakes)
+                };
+            }
+            if self.index.observe(store, &key, &row).await? {
+                let suffix = key
+                    .as_bytes()
+                    .strip_prefix(b"selo/request/")
+                    .ok_or(ProposalIndexError::Corrupt)?;
+                let command: [u8; 16] =
+                    suffix.try_into().map_err(|_| ProposalIndexError::Corrupt)?;
+                let (aid, digest) = self
+                    .index
+                    .observed
+                    .get(&CommandId::new(command))
+                    .ok_or(ProposalIndexError::Corrupt)?;
+                wakes.push(ProposalWake {
+                    aid: aid.clone(),
+                    body_digest: *digest,
+                    sources: self.index.sources_for_digest(aid, *digest),
+                });
+            }
+            self.cursor = Some(position);
+            processed = processed
+                .checked_add(1)
+                .ok_or(ProposalIndexError::ScanLimit)?;
+        }
+        Ok(wakes)
     }
 }
 
