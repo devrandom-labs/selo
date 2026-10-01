@@ -8,7 +8,7 @@ use mnesis::Version;
 use mnesis_fjall::{FjallStore, GlobalSeq};
 use mnesis_store::envelope::{PendingBatch, pending_envelope};
 use mnesis_store::state::SnapshotStore;
-use mnesis_store::{RawEventStore, StreamKey};
+use mnesis_store::{RawEventStore, SchemaVersion, StreamKey};
 use selo_kel::{
     CommandId, EscrowError, EscrowOutcome, PriorCheckpointError, PriorCheckpointStatus,
     PriorLogWorker, PriorWakeIndex, ProposalIndexError, ProposalLogWorker, ProposalWakeIndex,
@@ -118,12 +118,15 @@ fn proposal_log_worker_wakes_exact_body_when_second_share_arrives_after_restart(
             assert_eq!(wakes[0].aid, aid);
             assert_eq!(wakes[0].body_digest, digest);
             assert_eq!(wakes[0].sources, vec![first]);
+            assert_eq!(worker.poll(&store, 32).await?, wakes);
+            assert!(worker.acknowledge());
             assert!(worker.poll(&store, 32).await?.is_empty());
         }
         {
             let store = FjallStore::builder(directory.path()).open()?;
             let mut worker = ProposalLogWorker::new(2, 2);
             assert_eq!(worker.poll(&store, 32).await?[0].sources, vec![first]);
+            assert!(worker.acknowledge());
             assert!(matches!(
                 accept_candidate(
                     &store,
@@ -152,7 +155,52 @@ fn proposal_log_worker_wakes_exact_body_when_second_share_arrives_after_restart(
                 .await?,
                 ReceiveOutcome::Committed(_)
             ));
+            assert!(worker.acknowledge());
+            assert!(!worker.acknowledge());
         }
+        Ok(())
+    })
+}
+
+#[test]
+fn proposal_batch_keeps_earlier_wake_when_later_row_is_corrupt()
+-> Result<(), Box<dyn std::error::Error>> {
+    block_on(async {
+        let directory = tempfile::tempdir()?;
+        let store = FjallStore::builder(directory.path()).open()?;
+        let wire = include_bytes!("corpus/multisig-icp-share-0.cesr");
+        let aid = aid_from_wire(wire)?;
+        let first = CommandId::new([0xE0; 16]);
+        assert!(matches!(
+            accept_candidate(&store, aid.clone(), first, wire.to_vec(), b"share".to_vec()).await,
+            Err(ReceiveError::Decision(_))
+        ));
+        let broken = pending_envelope(Version::INITIAL)
+            .event_type("selo.request.observed")
+            .payload(Bytes::from_static(b"broken"))
+            .schema_version(SchemaVersion::new(NonZeroU32::MIN))
+            .build()?;
+        store
+            .append(
+                &request_key(CommandId::new([0xE1; 16])),
+                None,
+                PendingBatch::of(&broken),
+            )
+            .await?;
+        let mut worker = ProposalLogWorker::new(2, 2);
+        assert!(matches!(
+            worker.poll(&store, 32).await,
+            Err(ProposalIndexError::Corrupt)
+        ));
+        let repeated = worker.poll(&store, 32).await?;
+        assert_eq!(repeated.len(), 1);
+        assert_eq!(repeated[0].sources, vec![first]);
+        assert_eq!(worker.poll(&store, 32).await?, repeated);
+        assert!(worker.acknowledge());
+        assert!(matches!(
+            worker.poll(&store, 32).await,
+            Err(ProposalIndexError::Corrupt)
+        ));
         Ok(())
     })
 }

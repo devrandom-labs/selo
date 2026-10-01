@@ -152,6 +152,12 @@ acceptance path. `ProposalLogWorker::poll` now follows committed `$all` rows
 with an exclusive in-memory cursor and returns newly touched body-specific
 source lists in log order. A bounded batch returns its collected wakes before
 advancing to the next batch; a zero-row limit fails without cursor progress.
+The worker now holds a batch with wakes until the caller invokes
+`acknowledge` after durable handling. Repeated `poll` calls return the same
+batch; a later corrupt/read-failed row also leaves earlier wakes available
+for handling before that row is retried. Rows with no wakes advance without
+acknowledgement. This removes the in-process lost-wake window between a
+successful poll return and host action; it is not a durable checkpoint.
 The Fjall test observes one share, replays after restart, then wakes the same
 body with two source commands when the second share commits. A host still must
 subscribe, decide which proposal to pursue, trigger assembly/acceptance,
@@ -162,8 +168,9 @@ Those remain A22/A29 work.
 These are cursor-driven committed-log pollers with an optional atomic
 prior-index checkpoint, not a host-owned perpetual subscription. The proposal
 source and witness indexes are not checkpointed yet: `ProposalLogWorker::poll`
-returns wakes for later host action, so checkpointing its cursor before a
-durable handling/acknowledgement fact could lose a wake after a crash. A safe
+returns wakes for later host action, and `acknowledge` records only an
+in-memory caller assertion. Checkpointing its cursor before a committed
+handling/acknowledgement fact could lose a wake after a crash. A safe
 proposal checkpoint must include unresolved work or follow a committed action
 boundary. The host does not yet
 automatically merge partial signatures or receipts, enforce per-tenant pending

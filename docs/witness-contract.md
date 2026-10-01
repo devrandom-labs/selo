@@ -98,7 +98,9 @@ fails closed. Global and per-AID source limits, plus a replay-row limit, fail
 closed without exposing a partial rebuilt index. This is a wake hint API;
 `ProposalLogWorker::poll` now emits body-specific source lists from bounded
 committed-log batches. Restart replays the source observations and a later
-share wakes the exact body again. There is no host-owned subscription, durable
+share wakes the exact body again. A returned batch repeats on later polls
+until the host acknowledges durable handling; a corrupt later row cannot
+conceal an earlier wake. There is no host-owned subscription, durable
 proposal cursor checkpoint or automatic aggregate command yet.
 
 ## Remaining card #22 and A29 gate

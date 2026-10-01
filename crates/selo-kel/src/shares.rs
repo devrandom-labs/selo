@@ -198,6 +198,12 @@ pub struct ProposalWake {
 pub struct ProposalLogWorker<P> {
     cursor: Option<P>,
     index: ProposalWakeIndex,
+    pending: Option<PendingProposalBatch<P>>,
+}
+
+struct PendingProposalBatch<P> {
+    end: P,
+    wakes: Vec<ProposalWake>,
 }
 
 impl<P: Copy> ProposalLogWorker<P> {
@@ -207,10 +213,12 @@ impl<P: Copy> ProposalLogWorker<P> {
         Self {
             cursor: None,
             index: ProposalWakeIndex::new(max_sources, max_per_aid),
+            pending: None,
         }
     }
 
-    /// Last fully observed committed-log position.
+    /// Last acknowledged committed-log position. A returned wake batch does
+    /// not advance this cursor until `acknowledge` is called.
     #[must_use]
     pub const fn cursor(&self) -> Option<P> {
         self.cursor
@@ -221,13 +229,42 @@ impl<P: Copy> ProposalLogWorker<P> {
     pub const fn index(&self) -> &ProposalWakeIndex {
         &self.index
     }
+
+    /// Mark the current wake batch handled. The host must first commit the
+    /// action or pending-work fact for every wake in the batch. If handling
+    /// fails, call `poll` again to receive the same batch. A crash before
+    /// acknowledgement replays committed source facts from the start.
+    ///
+    /// Returns whether an unacknowledged batch existed.
+    #[must_use]
+    pub fn acknowledge(&mut self) -> bool {
+        if let Some(batch) = self.pending.take() {
+            self.cursor = Some(batch.end);
+            true
+        } else {
+            false
+        }
+    }
+
+    fn stage(&mut self, end: Option<P>, wakes: Vec<ProposalWake>) -> Vec<ProposalWake> {
+        if wakes.is_empty() {
+            self.cursor = end;
+        } else {
+            self.pending = Some(PendingProposalBatch {
+                end: end.expect("a wake comes from a committed row"),
+                wakes: wakes.clone(),
+            });
+        }
+        wakes
+    }
 }
 
 impl<P: mnesis_store::AllPosition> ProposalLogWorker<P> {
     /// Observe a bounded committed `$all` batch and return newly touched
-    /// proposal coordinates in log order. The row limit returns the completed
-    /// batch with its wakes, so advancing the cursor never discards a wake.
-    /// A failed row leaves the cursor before it for retry.
+    /// proposal coordinates in log order. A batch with wakes remains pending
+    /// and is returned again until `acknowledge` is called after durable host
+    /// handling. Rows with no wakes advance automatically. A failed row stays
+    /// after the last completed row; earlier wakes remain pending for retry.
     ///
     /// # Errors
     /// Returns store, corrupt-fact, capacity or zero-row-bound failures.
@@ -236,6 +273,12 @@ impl<P: mnesis_store::AllPosition> ProposalLogWorker<P> {
         store: &S,
         max_rows: usize,
     ) -> Result<Vec<ProposalWake>, ProposalIndexError<S::Error>> {
+        if let Some(batch) = &self.pending {
+            return Ok(batch.wakes.clone());
+        }
+        if max_rows == 0 {
+            return Err(ProposalIndexError::ScanLimit);
+        }
         let stream = store
             .read_all(self.cursor)
             .await
@@ -243,17 +286,29 @@ impl<P: mnesis_store::AllPosition> ProposalLogWorker<P> {
         futures::pin_mut!(stream);
         let mut processed = 0usize;
         let mut wakes = Vec::new();
-        while let Some((position, key, row)) =
-            stream.try_next().await.map_err(ProposalIndexError::Read)?
-        {
+        let mut end = self.cursor;
+        loop {
+            let next = match stream.try_next().await {
+                Ok(next) => next,
+                Err(error) => {
+                    self.stage(end, wakes);
+                    return Err(ProposalIndexError::Read(error));
+                }
+            };
+            let Some((position, key, row)) = next else {
+                return Ok(self.stage(end, wakes));
+            };
             if processed >= max_rows {
-                return if max_rows == 0 {
-                    Err(ProposalIndexError::ScanLimit)
-                } else {
-                    Ok(wakes)
-                };
+                return Ok(self.stage(end, wakes));
             }
-            if self.index.observe(store, &key, &row).await? {
+            let observed = match self.index.observe(store, &key, &row).await {
+                Ok(observed) => observed,
+                Err(error) => {
+                    self.stage(end, wakes);
+                    return Err(error);
+                }
+            };
+            if observed {
                 let suffix = key
                     .as_bytes()
                     .strip_prefix(b"selo/request/")
@@ -271,12 +326,11 @@ impl<P: mnesis_store::AllPosition> ProposalLogWorker<P> {
                     sources: self.index.sources_for_digest(aid, *digest),
                 });
             }
-            self.cursor = Some(position);
+            end = Some(position);
             processed = processed
                 .checked_add(1)
                 .ok_or(ProposalIndexError::ScanLimit)?;
         }
-        Ok(wakes)
     }
 }
 
