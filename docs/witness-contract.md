@@ -1,0 +1,56 @@
+# Witness receipt and hosting contract (card #22, first slice)
+
+Status: manual late-receipt assembly for one pinned V1 inception is implemented.
+Receipt generation, automatic collection, witness KEL hosting, witness rotation
+and KAACE are open. The published `keri-rs` wrong-controller-key regression
+remains ignored, so this is not an untrusted ingress release gate.
+
+## Authority and evidence
+
+A witness is a key in the event's governing historical witness set, distinct
+from a controller signer. The KERI decision checks each indexed witness
+receipt over the exact serialized event body and counts distinct valid witness
+positions toward the historical `bt`/TOAD. A controller signature cannot
+replace a witness receipt. A late receipt must address the same AID, event
+SAID/body and governing witness position. The host retains the raw receipt
+frame under a separate stable command ID; it is evidence, not acceptance.
+
+The host must not advance an accepted KEL head or deliver a resulting intent
+until the pure KERI decision validates both controller authority and witness
+threshold. A conflicting same-sequence body is competing evidence. A
+notification or witness claim without a committed raw fact cannot authorize
+re-drive.
+
+## Executable first slice
+
+`scripts/keripy_a29_witness_fixture.py` at CESR's pinned Keripy revision
+generates one basic controller inception with one basic witness and TOAD 1.
+It writes controller-only, receipt-only, full and unrelated-key receipt
+frames over the exact same body. The controller-only frame receives
+`Awaiting(WitnessReceipts)` and commits no accepted KEL fact. After Fjall
+restart, `assemble_event_evidence` reads the separately committed
+candidate/request observations, binds AID and exact body bytes, deduplicates
+controller and witness indexed signatures independently, and writes one
+deterministic V1 `-A` then `-B` attachment sequence. A distinct aggregate
+command submits that frame through A21's atomic acceptance path. The merged
+bytes match the pinned full frame. A correctly signed receipt from an
+unrelated key at witness index 0 still leaves the decision awaiting a valid
+receipt; its raw candidate remains available for audit.
+
+The assembler is bounded to 64 source frames and one mebibyte of output. It
+does not verify receipt signatures itself; `accept_candidate` is the
+authentication gate. It requires each source to have an atomic candidate and
+request observation. The controller-only entry point continues to reject
+witness material so it cannot silently drop evidence.
+
+## Remaining card #22 and A29 gate
+
+- Host-owned exact `(AID, event SAID, witness set, position)` receipt index and
+  wake trigger, durable checkpoint, per-tenant quotas, logical deadline and
+  bounded retry policy.
+- Witness receipt generation and dissemination, other AIDs' KEL hosting,
+  witness key rotation and historical-set re-evaluation.
+- Threshold greater than one, duplicate/noncontiguous witness positions,
+  delayed and conflicting receipts, recovery and delegation after restart.
+- KAACE agreement and independent oracle/fault review, plus corrected
+  published CESR adoption and the unignored wrong-key regression.

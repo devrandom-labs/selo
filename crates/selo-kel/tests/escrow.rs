@@ -11,13 +11,102 @@ use mnesis_store::envelope::{PendingBatch, pending_envelope};
 use selo_kel::{
     CommandId, EscrowError, EscrowOutcome, PriorLogWorker, PriorWakeIndex, ReceiveError,
     ReceiveOutcome, RedriveOutcome, ShareAssemblyError, accept_candidate, acceptance_streams,
-    assemble_controller_shares, observed_request_ids, pending_stream, receive_or_park,
-    record_candidate, recover_request, redrive_prior,
+    assemble_controller_shares, assemble_event_evidence, observed_request_ids, pending_stream,
+    receive_or_park, record_candidate, recover_request, redrive_prior,
 };
 use selo_naming::Aid;
 
 fn issuer_aid() -> Result<Aid, Box<dyn std::error::Error>> {
     aid_from_wire(include_bytes!("corpus/issuer-icp.cesr"))
+}
+
+#[test]
+fn delayed_witness_receipt_assembles_after_restart_before_acceptance()
+-> Result<(), Box<dyn std::error::Error>> {
+    block_on(async {
+        let directory = tempfile::tempdir()?;
+        let aid = aid_from_wire(include_bytes!("corpus/witness-icp-full.cesr"))?;
+        let controller = CommandId::new([0xB0; 16]);
+        let witness = CommandId::new([0xB1; 16]);
+        let aggregate = CommandId::new([0xB2; 16]);
+        let forged_witness = CommandId::new([0xB3; 16]);
+        let forged_aggregate = CommandId::new([0xB4; 16]);
+        {
+            let store = FjallStore::builder(directory.path()).open()?;
+            let partial = accept_candidate(
+                &store,
+                aid.clone(),
+                controller,
+                include_bytes!("corpus/witness-icp-controller.cesr").to_vec(),
+                b"controller-share".to_vec(),
+            )
+            .await;
+            assert!(matches!(
+                partial,
+                Err(ReceiveError::Decision(ref error))
+                    if matches!(error.disposition(), Disposition::Awaiting(EvidenceKind::WitnessReceipts { .. }))
+            ));
+            let (kel, _, _) = acceptance_streams(&aid, aggregate);
+            assert!(
+                store
+                    .read_stream(&kel, Version::INITIAL)
+                    .await?
+                    .try_next()
+                    .await?
+                    .is_none()
+            );
+        }
+        {
+            let store = FjallStore::builder(directory.path()).open()?;
+            let forged_receipt = accept_candidate(
+                &store,
+                aid.clone(),
+                forged_witness,
+                include_bytes!("corpus/witness-icp-forged-receipt.cesr").to_vec(),
+                b"forged-witness".to_vec(),
+            )
+            .await;
+            assert!(matches!(forged_receipt, Err(ReceiveError::Decision(_))));
+            let forged_frame =
+                assemble_event_evidence(&store, &aid, &[controller, forged_witness]).await?;
+            let rejected = accept_candidate(
+                &store,
+                aid.clone(),
+                forged_aggregate,
+                forged_frame,
+                b"publish-forged".to_vec(),
+            )
+            .await;
+            assert!(matches!(
+                rejected,
+                Err(ReceiveError::Decision(ref error))
+                    if matches!(error.disposition(), Disposition::Awaiting(EvidenceKind::WitnessReceipts { .. }))
+            ));
+            let receipt = accept_candidate(
+                &store,
+                aid.clone(),
+                witness,
+                include_bytes!("corpus/witness-icp-receipt.cesr").to_vec(),
+                b"witness-receipt".to_vec(),
+            )
+            .await;
+            assert!(matches!(receipt, Err(ReceiveError::Decision(_))));
+            let full = assemble_event_evidence(&store, &aid, &[controller, witness]).await?;
+            assert_eq!(full, include_bytes!("corpus/witness-icp-full.cesr"));
+            assert!(matches!(
+                accept_candidate(&store, aid.clone(), aggregate, full, b"publish".to_vec()).await?,
+                ReceiveOutcome::Committed(_)
+            ));
+            let (kel, _, _) = acceptance_streams(&aid, aggregate);
+            let accepted: Vec<_> = store
+                .read_stream(&kel, Version::INITIAL)
+                .await?
+                .try_collect()
+                .await?;
+            assert_eq!(accepted.len(), 1);
+        }
+        Ok(())
+    })
 }
 
 #[test]

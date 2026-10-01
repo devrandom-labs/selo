@@ -36,8 +36,15 @@ The caller submits that merged frame under a distinct aggregate command ID;
 the ordinary KEL decision still verifies the threshold and the atomic
 acceptance transaction still owns the effect. A Fjall restart test uses pinned
 Keripy two-of-two shares. This is a manual assembly seam; automatic evidence
-subscription, partial-signature escrow and witness receipt collection remain
+subscription, partial-signature escrow and automatic witness receipt collection remain
 open.
+
+`assemble_event_evidence` extends that manual seam to delayed indexed witness
+receipts. It keeps controller signatures and witness receipts in separate V1
+groups over the same signed body; the KERI decision checks the governing
+historical witness set and threshold when the merged frame is submitted.
+The pinned late-receipt restart scenario and remaining witness-hosting work
+are in [`docs/witness-contract.md`](docs/witness-contract.md).
 
 The selected KEL path currently accepts ordinary inception, rotation and
 interaction events. Delegated events await accepted delegator evidence and
