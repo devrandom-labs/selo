@@ -64,10 +64,16 @@ idempotent receipt. A forged outbox plus receipt cannot bypass the accepted
 command-marker check. A Fjall restart test simulates a device that promotes
 once but loses its first acknowledgement: Selo leaves the receipt absent,
 retries the same command after restart, records exactly one receipt, and does
-not call the device after that receipt exists. The device double keeps its
-idempotency state only in memory; a real device's durable pending and promoted
-state, hardware/remote signer, and encrypted backup/recovery remain card #24
-acceptance work.
+not call the device after that receipt exists. That earlier device double keeps
+its idempotency state only in memory. A separate test-only Fjall device double
+now persists an approved `(command, AID, SAID, ticket)` claim and a version-2
+promotion fact in its own directory. Its lost-reply test closes and reopens
+both the Selo and device stores; the retry finds one device promotion and
+records one Selo receipt. A mismatched approved ticket cannot promote or
+create a receipt. This verifies the durable acknowledgement seam, but the
+double uses a pinned signed fixture and holds no root salt or private key.
+A real SDK backend for preparation, key custody, backup/recovery and
+hardware/remote signing remains card #24 acceptance work.
 
 The fault harness also injects a rotation acceptance failure before commit and
 a committed acceptance whose reply is lost. Neither case calls the device

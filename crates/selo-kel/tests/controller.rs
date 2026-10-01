@@ -1,3 +1,5 @@
+use std::error::Error;
+use std::path::Path;
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
@@ -9,8 +11,8 @@ use keri_events::Identifier;
 use mnesis::Version;
 use mnesis_fjall::FjallStore;
 use mnesis_inmemory::InMemoryStore;
-use mnesis_store::RawEventStore;
 use mnesis_store::envelope::{PendingBatch, pending_envelope};
+use mnesis_store::{AppendError, RawEventStore, StreamKey};
 use selo_kel::{
     CommandId, DeliveryError, DeliveryOutcome, PrepareRotationError, PrepareWorkflowError,
     PreparedRotation, PromotionFailure, PromotionIntent, PromotionSink, ReceiveOutcome,
@@ -307,6 +309,178 @@ impl PromotionSink for LostAcknowledgementDevice {
     }
 }
 
+#[derive(Debug, thiserror::Error)]
+enum DurableDeviceError<E: Error + Send + Sync + 'static> {
+    #[error("device has no matching approved operation")]
+    Denied,
+    #[error("device promotion fact is corrupt")]
+    Corrupt,
+    #[error("device lost its acknowledgement after durable promotion")]
+    LostReply,
+    #[error("device read failed: {0}")]
+    Read(#[source] E),
+    #[error("device write failed: {0}")]
+    Write(#[source] AppendError<E>),
+    #[error("device write was ambiguous: append {append}; read {read}")]
+    Unresolved { append: AppendError<E>, read: E },
+    #[error(transparent)]
+    Envelope(#[from] mnesis_store::envelope::EnvelopeError),
+}
+
+/// Test-only durable device double. Its Fjall directory is separate from
+/// Selo's and its approved tuple cannot authorize arbitrary-byte signing.
+struct DurablePromotionDevice {
+    store: FjallStore,
+    lose_first_reply: AtomicBool,
+}
+
+fn device_stream(command: CommandId) -> StreamKey {
+    let mut key = b"device/promotion/".to_vec();
+    key.extend_from_slice(command.as_bytes());
+    StreamKey::from_bytes(key)
+}
+
+fn device_claim(command: CommandId, aid: &Aid, said: &str, ticket: &[u8]) -> Vec<u8> {
+    let mut claim = Vec::with_capacity(16 + 44 + 44 + ticket.len());
+    claim.extend_from_slice(command.as_bytes());
+    claim.extend_from_slice(aid.as_ref());
+    claim.extend_from_slice(said.as_bytes());
+    claim.extend_from_slice(ticket);
+    claim
+}
+
+impl DurablePromotionDevice {
+    fn open(path: &Path, lose_first_reply: bool) -> Result<Self, Box<dyn Error>> {
+        Ok(Self {
+            store: FjallStore::builder(path).open()?,
+            lose_first_reply: AtomicBool::new(lose_first_reply),
+        })
+    }
+
+    async fn approve(
+        &self,
+        command: CommandId,
+        aid: &Aid,
+        said: &str,
+        ticket: &[u8],
+    ) -> Result<(), Box<dyn Error>> {
+        let row = pending_envelope(Version::INITIAL)
+            .event_type("device.operation.approved")
+            .payload(Bytes::from(device_claim(command, aid, said, ticket)))
+            .build()?;
+        self.store
+            .append(&device_stream(command), None, PendingBatch::of(&row))
+            .await?;
+        Ok(())
+    }
+
+    async fn promoted_rows(&self, command: CommandId) -> Result<usize, Box<dyn Error>> {
+        let rows: Vec<_> = self
+            .store
+            .read_stream(&device_stream(command), Version::INITIAL)
+            .await?
+            .try_collect()
+            .await?;
+        Ok(rows
+            .iter()
+            .filter(|row| row.event_type() == "device.operation.promoted")
+            .count())
+    }
+}
+
+impl PromotionSink for DurablePromotionDevice {
+    type Error = DurableDeviceError<<FjallStore as RawEventStore>::Error>;
+
+    async fn promote(
+        &self,
+        command: CommandId,
+        intent: PromotionIntent,
+    ) -> Result<Vec<u8>, Self::Error> {
+        let stream = device_stream(command);
+        let claim = device_claim(
+            command,
+            intent.aid(),
+            intent.said().as_str(),
+            intent.ticket(),
+        );
+        let rows: Vec<_> = self
+            .store
+            .read_stream(&stream, Version::INITIAL)
+            .await
+            .map_err(DurableDeviceError::Read)?
+            .try_collect()
+            .await
+            .map_err(DurableDeviceError::Read)?;
+        let Some(approved) = rows.first() else {
+            return Err(DurableDeviceError::Denied);
+        };
+        if approved.version() != Version::INITIAL
+            || approved.schema_version() != 1
+            || approved.event_type() != "device.operation.approved"
+            || approved.payload() != claim
+            || approved.metadata().is_some()
+            || rows.len() > 2
+        {
+            return Err(DurableDeviceError::Denied);
+        }
+        let acknowledgement = b"device-promoted".to_vec();
+        if let Some(promoted) = rows.get(1) {
+            return if promoted.version() == mnesis::version!(2)
+                && promoted.schema_version() == 1
+                && promoted.event_type() == "device.operation.promoted"
+                && promoted.payload() == acknowledgement
+                && promoted.metadata().is_none()
+            {
+                Ok(acknowledgement)
+            } else {
+                Err(DurableDeviceError::Corrupt)
+            };
+        }
+        let row = pending_envelope(mnesis::version!(2))
+            .event_type("device.operation.promoted")
+            .payload(Bytes::copy_from_slice(&acknowledgement))
+            .build()?;
+        match self
+            .store
+            .append(&stream, Some(Version::INITIAL), PendingBatch::of(&row))
+            .await
+        {
+            Ok(_) => {}
+            Err(append) => {
+                let reread = async {
+                    let rows = self.store.read_stream(&stream, Version::INITIAL).await?;
+                    futures::pin_mut!(rows);
+                    let first = rows.try_next().await?;
+                    let second = rows.try_next().await?;
+                    let third = rows.try_next().await?;
+                    Ok::<_, <FjallStore as RawEventStore>::Error>((first, second, third))
+                }
+                .await;
+                let (first, second, third) = match reread {
+                    Ok(rows) => rows,
+                    Err(read) => return Err(DurableDeviceError::Unresolved { append, read }),
+                };
+                if first.as_ref().is_some_and(|row| row.payload() == claim)
+                    && second.as_ref().is_some_and(|row| {
+                        row.version() == mnesis::version!(2)
+                            && row.schema_version() == 1
+                            && row.event_type() == "device.operation.promoted"
+                            && row.payload() == acknowledgement
+                    })
+                    && third.is_none()
+                {
+                    return Ok(acknowledgement);
+                }
+                return Err(DurableDeviceError::Write(append));
+            }
+        }
+        if self.lose_first_reply.swap(false, Ordering::SeqCst) {
+            return Err(DurableDeviceError::LostReply);
+        }
+        Ok(acknowledgement)
+    }
+}
+
 #[test]
 fn lost_device_acknowledgement_retries_one_promotion_after_store_restart()
 -> Result<(), Box<dyn std::error::Error>> {
@@ -376,6 +550,128 @@ fn lost_device_acknowledgement_retries_one_promotion_after_store_restart()
             expected_receipt.extend_from_slice(b"device-promoted");
             assert_eq!(receipts[0].payload(), expected_receipt);
         }
+        Ok(())
+    })
+}
+
+#[test]
+fn committed_promotion_survives_both_store_and_device_restart_after_lost_ack()
+-> Result<(), Box<dyn std::error::Error>> {
+    block_on(async {
+        let directory = tempfile::tempdir()?;
+        let store_path = directory.path().join("selo");
+        let device_path = directory.path().join("device");
+        let aid = issuer_aid()?;
+        let command = CommandId::new([0xA4; 16]);
+        let rotation = include_bytes!("corpus/issuer-rot.cesr");
+        let (message, remainder) = EventMessage::parse(rotation)?;
+        assert!(remainder.is_empty());
+        let said = message.event().said().to_qb64();
+        {
+            let store = FjallStore::builder(&store_path).open()?;
+            let device = DurablePromotionDevice::open(&device_path, true)?;
+            device.approve(command, &aid, &said, &[0x77; 16]).await?;
+            accept_candidate(
+                &store,
+                aid.clone(),
+                CommandId::new([0xA5; 16]),
+                include_bytes!("corpus/issuer-icp.cesr").to_vec(),
+                b"inception".to_vec(),
+            )
+            .await?;
+            submit_rotation(
+                &store,
+                aid.clone(),
+                command,
+                PreparedRotation::new(rotation.to_vec(), vec![0x77; 16])?,
+            )
+            .await?;
+            assert!(matches!(
+                promote_rotation(&store, command, &device).await,
+                Err(DeliveryError::Sink(PromotionFailure::Device(
+                    DurableDeviceError::LostReply
+                )))
+            ));
+            assert_eq!(device.promoted_rows(command).await?, 1);
+            let receipts: Vec<_> = store
+                .read_stream(&receipt_stream(command), Version::INITIAL)
+                .await?
+                .try_collect()
+                .await?;
+            assert!(receipts.is_empty());
+        }
+        {
+            let store = FjallStore::builder(&store_path).open()?;
+            let device = DurablePromotionDevice::open(&device_path, false)?;
+            assert_eq!(device.promoted_rows(command).await?, 1);
+            assert!(matches!(
+                promote_rotation(&store, command, &device).await?,
+                DeliveryOutcome::Recorded(_)
+            ));
+            assert!(matches!(
+                promote_rotation(&store, command, &device).await?,
+                DeliveryOutcome::PreviouslyRecorded
+            ));
+            assert_eq!(device.promoted_rows(command).await?, 1);
+            let receipts: Vec<_> = store
+                .read_stream(&receipt_stream(command), Version::INITIAL)
+                .await?
+                .try_collect()
+                .await?;
+            assert_eq!(receipts.len(), 1);
+        }
+        Ok(())
+    })
+}
+
+#[test]
+fn durable_device_rejects_a_different_approved_ticket_without_advancing()
+-> Result<(), Box<dyn std::error::Error>> {
+    block_on(async {
+        let directory = tempfile::tempdir()?;
+        let store = InMemoryStore::new();
+        let aid = issuer_aid()?;
+        let command = CommandId::new([0xA6; 16]);
+        let rotation = include_bytes!("corpus/issuer-rot.cesr");
+        let (message, remainder) = EventMessage::parse(rotation)?;
+        assert!(remainder.is_empty());
+        let device = DurablePromotionDevice::open(&directory.path().join("device"), false)?;
+        device
+            .approve(
+                command,
+                &aid,
+                &message.event().said().to_qb64(),
+                &[0x66; 16],
+            )
+            .await?;
+        accept_candidate(
+            &store,
+            aid.clone(),
+            CommandId::new([0xA7; 16]),
+            include_bytes!("corpus/issuer-icp.cesr").to_vec(),
+            b"inception".to_vec(),
+        )
+        .await?;
+        submit_rotation(
+            &store,
+            aid,
+            command,
+            PreparedRotation::new(rotation.to_vec(), vec![0x77; 16])?,
+        )
+        .await?;
+        assert!(matches!(
+            promote_rotation(&store, command, &device).await,
+            Err(DeliveryError::Sink(PromotionFailure::Device(
+                DurableDeviceError::Denied
+            )))
+        ));
+        assert_eq!(device.promoted_rows(command).await?, 0);
+        let receipts: Vec<_> = store
+            .read_stream(&receipt_stream(command), Version::INITIAL)
+            .await?
+            .try_collect()
+            .await?;
+        assert!(receipts.is_empty());
         Ok(())
     })
 }
