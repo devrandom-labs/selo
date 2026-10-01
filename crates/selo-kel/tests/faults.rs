@@ -12,7 +12,9 @@ use mnesis_store::envelope::PendingBatch;
 use mnesis_store::import::{AtomicAppend, AtomicAppendError, PlannedAppend};
 use mnesis_store::{AppendError, RawEventStore, StreamKey};
 use selo_kel::{CommandId, ReceiveError, ReceiveOutcome, accept_candidate, acceptance_streams};
-use selo_kel::{EscrowOutcome, RedriveOutcome, pending_stream, receive_or_park, redrive_prior};
+use selo_kel::{
+    EscrowOutcome, PriorLogWorker, RedriveOutcome, pending_stream, receive_or_park, redrive_prior,
+};
 use selo_naming::Aid;
 
 #[derive(Clone, Copy)]
@@ -26,6 +28,7 @@ enum Fault {
     ReceiptAfterCommitBeforeReply,
     CompetingKelCommit,
     AcceptanceCancelledAfterCommit,
+    PendingReadOnce,
 }
 
 struct FaultStore {
@@ -40,7 +43,10 @@ impl FaultStore {
         Self {
             inner: InMemoryStore::new(),
             fault,
-            fired: AtomicBool::new(matches!(fault, Fault::CompetingKelCommit)),
+            fired: AtomicBool::new(matches!(
+                fault,
+                Fault::CompetingKelCommit | Fault::PendingReadOnce
+            )),
             read_failed: AtomicBool::new(false),
         }
     }
@@ -66,6 +72,12 @@ impl RawEventStore for FaultStore {
         id: &StreamKey,
         from: Version,
     ) -> Result<Self::Stream, Self::Error> {
+        if matches!(self.fault, Fault::PendingReadOnce)
+            && id.as_bytes().starts_with(b"selo/pending/")
+            && !self.fired.swap(true, Ordering::SeqCst)
+        {
+            return Err(InMemoryStoreError::VersionOverflow);
+        }
         if matches!(self.fault, Fault::AfterCommitAndReconcileReadFails)
             && self.fired.load(Ordering::SeqCst)
             && id.as_bytes().starts_with(b"selo/command/")
@@ -82,6 +94,32 @@ impl RawEventStore for FaultStore {
     ) -> Result<Self::AllStream, Self::Error> {
         self.inner.read_all(from).await
     }
+}
+
+#[test]
+fn prior_worker_retries_same_pending_fact_after_transient_redrive_read()
+-> Result<(), Box<dyn std::error::Error>> {
+    block_on(async {
+        let store = FaultStore::new(Fault::PendingReadOnce);
+        let aid = issuer_aid()?;
+        let command = CommandId::new([0xE6; 16]);
+        receive_or_park(
+            &store,
+            aid.clone(),
+            command,
+            include_bytes!("corpus/issuer-ixn.cesr").to_vec(),
+            b"intent".to_vec(),
+        )
+        .await?;
+        store.fired.store(false, Ordering::SeqCst);
+        let mut worker = PriorLogWorker::new(8);
+        let failed = worker.poll(&store, 32).await;
+        assert!(matches!(failed, Err(selo_kel::EscrowError::Read(_))));
+        assert!(worker.index().waiting_for(&aid, 0).is_empty());
+        worker.poll(&store, 32).await?;
+        assert_eq!(worker.index().waiting_for(&aid, 0), vec![command]);
+        Ok(())
+    })
 }
 
 impl AtomicAppend for FaultStore {

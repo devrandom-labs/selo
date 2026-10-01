@@ -99,8 +99,18 @@ command from the live index while an unrelated AID remains pending. Scan and
 active-pending capacity limits fail closed; the fixture generator is
 `scripts/keripy_a22_prior_fixtures.py`.
 
-This is a bounded startup scan and an exact in-memory prior-event index, not
-a committed-log subscription worker. It does not yet merge partial
+`PriorLogWorker::poll` now processes a bounded committed `$all` batch from its
+exclusive cursor. It observes pending facts, immediately checks newly pending
+commands against the accepted head, and wakes the exact `(AID, sn)` on an
+accepted KEL fact. A host can call it after notification or on a schedule;
+notifications never authorize re-drive. A fresh worker replays `$all` after
+restart and rechecks pending commands even when the predecessor had already
+arrived. A transient re-drive read leaves the cursor before the failed row and
+rolls back its in-memory index entry, so the next poll can retry. Tests cover
+Fjall restart, repeat replay and that transient failure.
+
+This is a cursor-driven committed-log poller, not a host-owned perpetual
+subscription or durable cursor checkpoint. It does not yet merge partial
 signatures/receipts, enforce per-tenant pending quotas or logical deadlines,
 or cover delegation, TEL,
 credential, IPEX and discovery evidence. Those remain card #21/A22 work. The

@@ -8,14 +8,114 @@ use mnesis_fjall::FjallStore;
 use mnesis_store::RawEventStore;
 use mnesis_store::envelope::{PendingBatch, pending_envelope};
 use selo_kel::{
-    CommandId, EscrowError, EscrowOutcome, PriorWakeIndex, ReceiveOutcome, RedriveOutcome,
-    accept_candidate, acceptance_streams, observed_request_ids, pending_stream, receive_or_park,
-    recover_request, redrive_prior,
+    CommandId, EscrowError, EscrowOutcome, PriorLogWorker, PriorWakeIndex, ReceiveOutcome,
+    RedriveOutcome, accept_candidate, acceptance_streams, observed_request_ids, pending_stream,
+    receive_or_park, recover_request, redrive_prior,
 };
 use selo_naming::Aid;
 
 fn issuer_aid() -> Result<Aid, Box<dyn std::error::Error>> {
     aid_from_wire(include_bytes!("corpus/issuer-icp.cesr"))
+}
+
+#[test]
+fn committed_log_worker_redrives_prior_after_restart_without_a_manual_wake()
+-> Result<(), Box<dyn std::error::Error>> {
+    block_on(async {
+        let directory = tempfile::tempdir()?;
+        let aid = issuer_aid()?;
+        let later = CommandId::new([0xE4; 16]);
+        {
+            let store = FjallStore::builder(directory.path()).open()?;
+            let parked = receive_or_park(
+                &store,
+                aid.clone(),
+                later,
+                include_bytes!("corpus/issuer-ixn.cesr").to_vec(),
+                b"publish-ixn".to_vec(),
+            )
+            .await?;
+            assert!(matches!(parked, EscrowOutcome::Parked { expected_sn: 0 }));
+            let mut worker = PriorLogWorker::new(8);
+            worker.poll(&store, 32).await?;
+            assert_eq!(worker.index().waiting_for(&aid, 0), vec![later]);
+        }
+        {
+            let store = FjallStore::builder(directory.path()).open()?;
+            accept_candidate(
+                &store,
+                aid.clone(),
+                CommandId::new([0xE5; 16]),
+                include_bytes!("corpus/issuer-icp.cesr").to_vec(),
+                b"publish-icp".to_vec(),
+            )
+            .await?;
+            let mut worker = PriorLogWorker::new(8);
+            worker.poll(&store, 64).await?;
+            worker.poll(&store, 64).await?;
+            assert!(worker.index().waiting_for(&aid, 0).is_empty());
+            let (kel, _, _) = acceptance_streams(&aid, later);
+            let accepted: Vec<_> = store
+                .read_stream(&kel, Version::INITIAL)
+                .await?
+                .try_collect()
+                .await?;
+            assert_eq!(accepted.len(), 2);
+            let mut restarted = PriorLogWorker::new(8);
+            restarted.poll(&store, 64).await?;
+            assert!(restarted.index().waiting_for(&aid, 0).is_empty());
+            let repeated: Vec<_> = store
+                .read_stream(&kel, Version::INITIAL)
+                .await?
+                .try_collect()
+                .await?;
+            assert_eq!(repeated.len(), 2);
+        }
+        Ok(())
+    })
+}
+
+#[test]
+fn live_worker_poll_wakes_only_after_a_committed_predecessor()
+-> Result<(), Box<dyn std::error::Error>> {
+    block_on(async {
+        let store = mnesis_inmemory::InMemoryStore::new();
+        let aid = issuer_aid()?;
+        let command = CommandId::new([0xE7; 16]);
+        receive_or_park(
+            &store,
+            aid.clone(),
+            command,
+            include_bytes!("corpus/issuer-ixn.cesr").to_vec(),
+            b"intent".to_vec(),
+        )
+        .await?;
+        let mut worker = PriorLogWorker::new(8);
+        assert!(worker.poll(&store, 32).await? > 0);
+        assert_eq!(worker.index().waiting_for(&aid, 0), vec![command]);
+        assert_eq!(worker.poll(&store, 32).await?, 0);
+        accept_candidate(
+            &store,
+            aid.clone(),
+            CommandId::new([0xE8; 16]),
+            include_bytes!("corpus/issuer-icp.cesr").to_vec(),
+            b"inception".to_vec(),
+        )
+        .await?;
+        assert!(worker.poll(&store, 32).await? > 0);
+        worker.poll(&store, 32).await?;
+        assert!(worker.index().waiting_for(&aid, 0).is_empty());
+        let (_, marker, outbox) = acceptance_streams(&aid, command);
+        for key in [marker, outbox] {
+            let rows: Vec<_> = store
+                .read_stream(&key, Version::INITIAL)
+                .await?
+                .try_collect()
+                .await?;
+            assert_eq!(rows.len(), 1);
+        }
+        Ok(())
+    })
 }
 
 fn aid_from_wire(wire: &[u8]) -> Result<Aid, Box<dyn std::error::Error>> {

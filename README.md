@@ -20,6 +20,14 @@ passes the stable command ID as its idempotency key, and appends a named
 reply can cause another invocation, so the sink must deduplicate that key.
 Neither a mailbox send nor an accepted actor turn is a durable effect receipt.
 
+`receive_or_park` retains a signed KEL candidate that lacks its accepted
+predecessor. `PriorLogWorker::poll` reads bounded committed `$all` batches,
+rebuilds its exact missing-prior index after restart, and re-drives only the
+command whose AID and KERI sequence gained accepted evidence. Its cursor is
+in memory; a new worker replays the committed log. The selected evidence
+contract and remaining evidence families are in
+[`docs/escrow-contract.md`](docs/escrow-contract.md).
+
 The selected KEL path currently accepts ordinary inception, rotation and
 interaction events. Delegated events await accepted delegator evidence and
 return an awaiting disposition. The pure `KelAggregate::decide` API is for

@@ -15,7 +15,8 @@ use crate::transaction::{
     CommandId, CommandResolution, candidate_stream, reconcile_wire, request_claim, request_stream,
 };
 use crate::{
-    KelError, KelState, LoadKelError, ReceiveError, ReceiveOutcome, accept_candidate, load_kel,
+    KelError, KelState, LoadKelError, ReceiveError, ReceiveOutcome, accept_candidate,
+    identifier_qb64, load_kel,
 };
 
 /// One immutable command-specific pending stream. A second fact records its
@@ -254,6 +255,115 @@ impl PriorWakeIndex {
             .collect();
         matches.sort_unstable_by_key(|command| *command.as_bytes());
         matches
+    }
+}
+
+/// Cursor-driven committed-log worker for missing-prior KEL escrow. The host
+/// calls `poll` on a schedule or after a wake; restarting from `new` replays
+/// committed facts and rechecks each pending dependency. The cursor is only
+/// an optimization: the store's `$all` log is the recovery source.
+pub struct PriorLogWorker<P> {
+    cursor: Option<P>,
+    index: PriorWakeIndex,
+}
+
+impl<P: Copy> PriorLogWorker<P> {
+    /// Create a worker with an explicit maximum active pending count.
+    #[must_use]
+    pub fn new(max_pending: usize) -> Self {
+        Self {
+            cursor: None,
+            index: PriorWakeIndex {
+                observed: HashMap::new(),
+                active: 0,
+                max_pending,
+            },
+        }
+    }
+
+    /// Current committed-log resume position, if any.
+    #[must_use]
+    pub const fn cursor(&self) -> Option<P> {
+        self.cursor
+    }
+
+    /// The derived pending index after committed facts processed so far.
+    #[must_use]
+    pub const fn index(&self) -> &PriorWakeIndex {
+        &self.index
+    }
+}
+
+impl<P: mnesis_store::AllPosition> PriorLogWorker<P> {
+    /// Process a bounded `$all` batch. A new committed pending fact is
+    /// immediately checked against the accepted head, and an accepted KEL
+    /// fact wakes only its exact AID and sequence coordinate. A failed row
+    /// leaves the cursor before that row so a retry can reprocess it.
+    ///
+    /// # Errors
+    /// Returns store, malformed fact, quota or targeted re-drive failure.
+    pub async fn poll<S: AtomicAppend<AllPosition = P>>(
+        &mut self,
+        store: &S,
+        max_rows: usize,
+    ) -> Result<usize, EscrowError<S::Error>> {
+        let stream = store
+            .read_all(self.cursor)
+            .await
+            .map_err(EscrowError::Read)?;
+        futures::pin_mut!(stream);
+        let mut processed = 0usize;
+        while let Some((position, key, row)) = stream.try_next().await.map_err(EscrowError::Read)? {
+            if processed >= max_rows {
+                return Err(EscrowError::ScanLimit);
+            }
+            if let Some(command_bytes) = key.as_bytes().strip_prefix(b"selo/pending/") {
+                self.index
+                    .observe(&key, &row)
+                    .map_err(|error| match error {
+                        PriorIndexError::Corrupt => EscrowError::Corrupt,
+                        PriorIndexError::Capacity => EscrowError::ScanLimit,
+                    })?;
+                if row.event_type() == "selo.pending.prior" {
+                    let bytes: [u8; 16] =
+                        command_bytes.try_into().map_err(|_| EscrowError::Corrupt)?;
+                    let command = CommandId::new(bytes);
+                    let Some(Some((aid, _))) = self.index.observed.get(&command) else {
+                        return Err(EscrowError::Corrupt);
+                    };
+                    if let Err(error) = redrive_prior(store, aid.clone(), command).await {
+                        self.index.observed.remove(&command);
+                        self.index.active = self
+                            .index
+                            .active
+                            .checked_sub(1)
+                            .ok_or(EscrowError::Corrupt)?;
+                        return Err(error);
+                    }
+                }
+            } else if let Some(aid_bytes) = key.as_bytes().strip_prefix(b"selo/kel/") {
+                if row.schema_version() != 1 || row.event_type() != "selo.kel.accepted" {
+                    return Err(EscrowError::Corrupt);
+                }
+                let aid =
+                    Aid::new(std::str::from_utf8(aid_bytes).map_err(|_| EscrowError::Corrupt)?)
+                        .map_err(|_| EscrowError::Corrupt)?;
+                let (message, remainder) =
+                    EventMessage::parse(row.payload()).map_err(|_| EscrowError::Corrupt)?;
+                if !remainder.is_empty()
+                    || identifier_qb64(message.event().prefix()) != aid.as_str()
+                {
+                    return Err(EscrowError::Corrupt);
+                }
+                let sn = message.event().sn().value();
+                for command in self.index.waiting_for(&aid, sn) {
+                    redrive_prior(store, aid.clone(), command).await?;
+                }
+            }
+            self.cursor = Some(position);
+            processed = processed.checked_add(1).ok_or(EscrowError::ScanLimit)?;
+        }
+        Ok(processed)
     }
 }
 
