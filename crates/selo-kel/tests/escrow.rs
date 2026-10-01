@@ -29,6 +29,18 @@ fn request_key(command: CommandId) -> StreamKey {
     StreamKey::from_bytes(key)
 }
 
+async fn poll_prior_in_single_rows(
+    worker: &mut PriorLogWorker<GlobalSeq>,
+    store: &FjallStore,
+) -> Result<(), Box<dyn std::error::Error>> {
+    for _ in 0..64 {
+        if worker.poll(store, 1).await? == 0 {
+            return Ok(());
+        }
+    }
+    Err(std::io::Error::other("prior worker did not drain bounded log").into())
+}
+
 async fn observe_rejected_candidate(
     store: &FjallStore,
     index: &mut ProposalWakeIndex,
@@ -799,7 +811,12 @@ fn committed_log_worker_redrives_prior_after_restart_without_a_manual_wake()
             .await?;
             assert!(matches!(parked, EscrowOutcome::Parked { expected_sn: 0 }));
             let mut worker = PriorLogWorker::new(8);
-            worker.poll(&store, 32).await?;
+            assert!(matches!(
+                worker.poll(&store, 0).await,
+                Err(EscrowError::ScanLimit)
+            ));
+            assert_eq!(worker.cursor(), None);
+            poll_prior_in_single_rows(&mut worker, &store).await?;
             assert_eq!(worker.index().waiting_for(&aid, 0), vec![later]);
         }
         {
@@ -813,8 +830,7 @@ fn committed_log_worker_redrives_prior_after_restart_without_a_manual_wake()
             )
             .await?;
             let mut worker = PriorLogWorker::new(8);
-            worker.poll(&store, 64).await?;
-            worker.poll(&store, 64).await?;
+            poll_prior_in_single_rows(&mut worker, &store).await?;
             assert!(worker.index().waiting_for(&aid, 0).is_empty());
             let (kel, _, _) = acceptance_streams(&aid, later);
             let accepted: Vec<_> = store
@@ -824,7 +840,7 @@ fn committed_log_worker_redrives_prior_after_restart_without_a_manual_wake()
                 .await?;
             assert_eq!(accepted.len(), 2);
             let mut restarted = PriorLogWorker::new(8);
-            restarted.poll(&store, 64).await?;
+            poll_prior_in_single_rows(&mut restarted, &store).await?;
             assert!(restarted.index().waiting_for(&aid, 0).is_empty());
             let repeated: Vec<_> = store
                 .read_stream(&kel, Version::INITIAL)

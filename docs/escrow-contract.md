@@ -107,7 +107,10 @@ notifications never authorize re-drive. A fresh worker replays `$all` after
 restart and rechecks pending commands even when the predecessor had already
 arrived. A transient re-drive read leaves the cursor before the failed row and
 rolls back its in-memory index entry, so the next poll can retry. Tests cover
-Fjall restart, repeat replay and that transient failure.
+Fjall restart, repeat replay and that transient failure. A positive row limit
+returns the completed count for the next poll; zero rows fail without cursor
+progress. The restart test now drains one committed row at a time, including
+facts appended by its own re-drive, and reaches one accepted outcome.
 
 The worker can now commit its active prior index and processed `$all` position
 together through Mnesis `SnapshotStore<Vec<u8>, AllPosition>`. Fjall's

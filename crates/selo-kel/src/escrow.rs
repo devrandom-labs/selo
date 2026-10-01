@@ -471,7 +471,8 @@ impl<P: mnesis_store::AllPosition> PriorLogWorker<P> {
     /// Process a bounded `$all` batch. A new committed pending fact is
     /// immediately checked against the accepted head, and an accepted KEL
     /// fact wakes only its exact AID and sequence coordinate. A failed row
-    /// leaves the cursor before that row so a retry can reprocess it.
+    /// leaves the cursor before that row so a retry can reprocess it. Reaching
+    /// a positive row limit returns the processed count for the next poll.
     ///
     /// # Errors
     /// Returns store, malformed fact, quota or targeted re-drive failure.
@@ -488,7 +489,11 @@ impl<P: mnesis_store::AllPosition> PriorLogWorker<P> {
         let mut processed = 0usize;
         while let Some((position, key, row)) = stream.try_next().await.map_err(EscrowError::Read)? {
             if processed >= max_rows {
-                return Err(EscrowError::ScanLimit);
+                return if max_rows == 0 {
+                    Err(EscrowError::ScanLimit)
+                } else {
+                    Ok(processed)
+                };
             }
             if let Some(command_bytes) = key.as_bytes().strip_prefix(b"selo/pending/") {
                 self.index
