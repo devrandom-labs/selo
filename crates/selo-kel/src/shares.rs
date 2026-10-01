@@ -111,6 +111,23 @@ pub enum ProposalWorkError<E: Error + Send + Sync + 'static> {
     NoPosition,
 }
 
+/// A persisted proposal work fact cannot be used as a bounded assembly hint.
+#[derive(Debug, thiserror::Error, PartialEq, Eq)]
+pub enum ProposalWorkDecodeError {
+    /// The stream key is not the exact content-addressed work key.
+    #[error("proposal work stream key does not match its payload")]
+    WrongStream,
+    /// Storage version, schema or event type is not the selected format.
+    #[error("unsupported proposal work envelope")]
+    WrongEnvelope,
+    /// Work exceeds the caller's wake/source or one-mebibyte byte bounds.
+    #[error("proposal work exceeds configured bounds")]
+    Capacity,
+    /// The payload is truncated, malformed or has trailing bytes.
+    #[error("proposal work payload is corrupt")]
+    Corrupt,
+}
+
 fn proposal_checkpoint_id() -> StreamKey {
     StreamKey::from_slice(b"selo/checkpoint/proposal-v1")
 }
@@ -140,6 +157,104 @@ fn proposal_work_stream(payload: &[u8]) -> StreamKey {
     let mut key = b"selo/proposal/work/".to_vec();
     key.extend_from_slice(blake3::hash(payload).as_bytes());
     StreamKey::from_bytes(key)
+}
+
+/// Decode one committed work fact before rereading source commands. This
+/// validates the exact content-addressed key, selected envelope, AID shape,
+/// source ordering and caller bounds. It does not authenticate a KERI event;
+/// `assemble_event_evidence` and the aggregate decision still do that.
+///
+/// # Errors
+/// Returns a typed stream, envelope, capacity or payload failure.
+pub fn decode_proposal_work(
+    key: &StreamKey,
+    row: &PersistedEnvelope,
+    max_wakes: usize,
+    max_sources: usize,
+) -> Result<Vec<ProposalWake>, ProposalWorkDecodeError> {
+    fn take<'a>(payload: &'a [u8], offset: &mut usize, length: usize) -> Option<&'a [u8]> {
+        let end = offset.checked_add(length)?;
+        let slice = payload.get(*offset..end)?;
+        *offset = end;
+        Some(slice)
+    }
+    if row.version() != Version::INITIAL
+        || row.schema_version() != 1
+        || row.event_type() != "selo.proposal.work"
+        || row.metadata().is_some()
+    {
+        return Err(ProposalWorkDecodeError::WrongEnvelope);
+    }
+    let payload = row.payload();
+    if key != &proposal_work_stream(payload) {
+        return Err(ProposalWorkDecodeError::WrongStream);
+    }
+    if payload.len() > MAX_ASSEMBLED_BYTES {
+        return Err(ProposalWorkDecodeError::Capacity);
+    }
+    let mut offset = 0usize;
+    let count: [u8; 4] = take(payload, &mut offset, 4)
+        .ok_or(ProposalWorkDecodeError::Corrupt)?
+        .try_into()
+        .map_err(|_| ProposalWorkDecodeError::Corrupt)?;
+    let count = usize::try_from(u32::from_be_bytes(count))
+        .map_err(|_| ProposalWorkDecodeError::Capacity)?;
+    if count == 0 || count > max_wakes {
+        return Err(ProposalWorkDecodeError::Capacity);
+    }
+    if count > payload.len().saturating_sub(offset) / (44 + 32 + 4 + 16) {
+        return Err(ProposalWorkDecodeError::Corrupt);
+    }
+    let mut wakes = Vec::with_capacity(count);
+    let mut total_sources = 0usize;
+    for _ in 0..count {
+        let aid_bytes = take(payload, &mut offset, 44).ok_or(ProposalWorkDecodeError::Corrupt)?;
+        let aid =
+            Aid::new(std::str::from_utf8(aid_bytes).map_err(|_| ProposalWorkDecodeError::Corrupt)?)
+                .map_err(|_| ProposalWorkDecodeError::Corrupt)?;
+        let body_digest: [u8; 32] = take(payload, &mut offset, 32)
+            .ok_or(ProposalWorkDecodeError::Corrupt)?
+            .try_into()
+            .map_err(|_| ProposalWorkDecodeError::Corrupt)?;
+        let source_count: [u8; 4] = take(payload, &mut offset, 4)
+            .ok_or(ProposalWorkDecodeError::Corrupt)?
+            .try_into()
+            .map_err(|_| ProposalWorkDecodeError::Corrupt)?;
+        let source_count = usize::try_from(u32::from_be_bytes(source_count))
+            .map_err(|_| ProposalWorkDecodeError::Capacity)?;
+        total_sources = total_sources
+            .checked_add(source_count)
+            .ok_or(ProposalWorkDecodeError::Capacity)?;
+        if source_count == 0 || total_sources > max_sources {
+            return Err(ProposalWorkDecodeError::Capacity);
+        }
+        if source_count > payload.len().saturating_sub(offset) / 16 {
+            return Err(ProposalWorkDecodeError::Corrupt);
+        }
+        let mut sources = Vec::with_capacity(source_count);
+        for _ in 0..source_count {
+            let command: [u8; 16] = take(payload, &mut offset, 16)
+                .ok_or(ProposalWorkDecodeError::Corrupt)?
+                .try_into()
+                .map_err(|_| ProposalWorkDecodeError::Corrupt)?;
+            if sources
+                .last()
+                .is_some_and(|last: &CommandId| last.as_bytes() >= &command)
+            {
+                return Err(ProposalWorkDecodeError::Corrupt);
+            }
+            sources.push(CommandId::new(command));
+        }
+        wakes.push(ProposalWake {
+            aid,
+            body_digest,
+            sources,
+        });
+    }
+    if offset != payload.len() {
+        return Err(ProposalWorkDecodeError::Corrupt);
+    }
+    Ok(wakes)
 }
 
 impl ProposalWakeIndex {

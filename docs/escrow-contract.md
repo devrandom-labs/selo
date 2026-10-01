@@ -159,7 +159,9 @@ the exact stored payload. Only then does `acknowledge` advance its cursor.
 The schema-1 payload is a count followed by a 44-byte AID, 32-byte body
 digest, source count and 16-byte command IDs for each wake. Its stream suffix
 is BLAKE3 of those bytes. It is a bounded hint, so any processor must reread
-source facts and authenticate the assembled KERI event. Repeated `poll` calls
+source facts and authenticate the assembled KERI event. `decode_proposal_work`
+validates the persisted key, schema, byte bounds, AID shapes, counts and
+strictly ordered source IDs before exposing that hint. Repeated `poll` calls
 return the same unacknowledged batch. A later
 corrupt/read-failed row leaves earlier wakes available before the bad row is
 retried. Rows with no wakes advance automatically. A version-1 checkpoint

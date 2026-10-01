@@ -12,10 +12,11 @@ use mnesis_store::{RawEventStore, SchemaVersion, StreamKey};
 use selo_kel::{
     CommandId, EscrowError, EscrowOutcome, PriorCheckpointError, PriorCheckpointStatus,
     PriorLogWorker, PriorWakeIndex, ProposalCheckpointError, ProposalCheckpointStatus,
-    ProposalIndexError, ProposalLogWorker, ProposalWake, ProposalWakeIndex, ReceiveError,
-    ReceiveOutcome, RedriveOutcome, ShareAssemblyError, accept_candidate, acceptance_streams,
-    assemble_controller_shares, assemble_event_evidence, observed_request_ids, pending_stream,
-    receive_or_park, record_candidate, recover_request, redrive_prior,
+    ProposalIndexError, ProposalLogWorker, ProposalWake, ProposalWakeIndex,
+    ProposalWorkDecodeError, ReceiveError, ReceiveOutcome, RedriveOutcome, ShareAssemblyError,
+    accept_candidate, acceptance_streams, assemble_controller_shares, assemble_event_evidence,
+    decode_proposal_work, observed_request_ids, pending_stream, receive_or_park, record_candidate,
+    recover_request, redrive_prior,
 };
 use selo_naming::Aid;
 use std::num::NonZeroU32;
@@ -91,6 +92,41 @@ async fn checkpoint_recorded_proposal_batch(
     assert!(worker.acknowledge());
     assert!(worker.poll(store, 32).await?.is_empty());
     worker.checkpoint(store).await?;
+    Ok(())
+}
+
+async fn assert_recorded_proposal_work(
+    store: &FjallStore,
+    first: CommandId,
+    last_wakes: &[ProposalWake],
+) -> Result<(), Box<dyn std::error::Error>> {
+    let rows: Vec<_> = store.read_all(None).await?.try_collect().await?;
+    let work: Vec<_> = rows
+        .iter()
+        .filter(|(_, _, row)| row.event_type() == "selo.proposal.work")
+        .collect();
+    assert_eq!(work.len(), 2);
+    assert_eq!(
+        decode_proposal_work(&work[0].1, &work[0].2, 1, 2)?[0].sources,
+        vec![first]
+    );
+    assert_eq!(
+        decode_proposal_work(&work[1].1, &work[1].2, 1, 2)?.as_slice(),
+        last_wakes
+    );
+    assert!(matches!(
+        decode_proposal_work(&work[1].1, &work[1].2, 1, 1),
+        Err(ProposalWorkDecodeError::Capacity)
+    ));
+    assert!(matches!(
+        decode_proposal_work(
+            &StreamKey::from_slice(b"selo/proposal/work/other"),
+            &work[1].2,
+            1,
+            2
+        ),
+        Err(ProposalWorkDecodeError::WrongStream)
+    ));
     Ok(())
 }
 
@@ -187,14 +223,38 @@ fn proposal_log_worker_wakes_exact_body_when_second_share_arrives_after_restart(
             assert!(worker.acknowledge());
             worker.checkpoint(&store).await?;
             assert!(!worker.acknowledge());
-            let rows: Vec<_> = store.read_all(None).await?.try_collect().await?;
-            assert_eq!(
-                rows.iter()
-                    .filter(|(_, _, row)| row.event_type() == "selo.proposal.work")
-                    .count(),
-                2
-            );
+            assert_recorded_proposal_work(&store, first, &wakes).await?;
         }
+        Ok(())
+    })
+}
+
+#[test]
+fn content_addressed_proposal_work_still_rejects_truncated_payload()
+-> Result<(), Box<dyn std::error::Error>> {
+    block_on(async {
+        let directory = tempfile::tempdir()?;
+        let store = FjallStore::builder(directory.path()).open()?;
+        let payload = Bytes::from_static(&[0, 0, 0, 1]);
+        let mut key_bytes = b"selo/proposal/work/".to_vec();
+        key_bytes.extend_from_slice(blake3::hash(&payload).as_bytes());
+        let key = StreamKey::from_bytes(key_bytes);
+        let head = pending_envelope(Version::INITIAL)
+            .event_type("selo.proposal.work")
+            .payload(payload)
+            .schema_version(SchemaVersion::new(NonZeroU32::MIN))
+            .build()?;
+        store.append(&key, None, PendingBatch::of(&head)).await?;
+        let row = store
+            .read_stream(&key, Version::INITIAL)
+            .await?
+            .try_next()
+            .await?
+            .ok_or("missing proposal work")?;
+        assert!(matches!(
+            decode_proposal_work(&key, &row, 1, 1),
+            Err(ProposalWorkDecodeError::Corrupt)
+        ));
         Ok(())
     })
 }
