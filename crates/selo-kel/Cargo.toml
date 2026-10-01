@@ -13,6 +13,8 @@ mnesis.workspace = true
 keri-rs = { workspace = true, features = ["wire"] }
 keri-codec.workspace = true
 keri-events.workspace = true
+cesr-rs.workspace = true
+cesr-stream.workspace = true
 mnesis-store.workspace = true
 bytes.workspace = true
 futures.workspace = true

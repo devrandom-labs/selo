@@ -1,7 +1,7 @@
 # Kevery evidence and escrow contract (card #21, A22)
 
-Status: first missing-prior KEL slice implemented; the wider workflow remains
-open. This contract is based on the corrected
+Status: missing-prior KEL slice and manual controller-share assembly implemented;
+the wider workflow remains open. This contract is based on the corrected
 CESR source tree and must be rechecked after its coordinated published release.
 The committed Selo dependency graph still uses `keri-rs` 0.0.15, whose
 `EvidenceKind` has only the KEL subset. A21's wrong-key inception regression
@@ -109,9 +109,31 @@ arrived. A transient re-drive read leaves the cursor before the failed row and
 rolls back its in-memory index entry, so the next poll can retry. Tests cover
 Fjall restart, repeat replay and that transient failure.
 
+## First controller-share assembly slice
+
+`scripts/keripy_a22_partial_fixture.py` at CESR's pinned Keripy revision
+generates a threshold-2 inception with two one-signature frames and a full
+two-signature frame over byte-identical body/SAID. Each partial frame sent
+through `accept_candidate` records its raw candidate and command request but
+receives `Awaiting(Signatures)` without an accepted KEL fact. After Fjall
+restart, `assemble_controller_shares` reloads both atomic observation facts,
+checks exact AID/body equality and V1 framing, deduplicates full qb64
+signatures and emits the byte-identical full frame. A separate aggregate
+command then uses the ordinary A21 acceptance transaction. Tests reject a
+different body, different AID, missing or unclaimed source command and a
+duplicate share that cannot fake a threshold. The assembler rejects witness
+receipts because dropping them would change the evidence; witness collection
+needs its own indexed path.
+
+The call is explicit and bounded to 64 source frames and a one-mebibyte
+output. It is not an automatic signature escrow or agreement protocol:
+Selo does not yet index and wake an exact proposal when a new share arrives,
+retain signer identity as a separate durable fact, enforce per-tenant quotas
+or coordinate participant consent/dissemination. Those remain A22/A29 work.
+
 This is a cursor-driven committed-log poller, not a host-owned perpetual
-subscription or durable cursor checkpoint. It does not yet merge partial
-signatures/receipts, enforce per-tenant pending quotas or logical deadlines,
+subscription or durable cursor checkpoint. It does not yet automatically
+merge partial signatures or receipts, enforce per-tenant pending quotas or logical deadlines,
 or cover delegation, TEL,
 credential, IPEX and discovery evidence. Those remain card #21/A22 work. The
 published CESR migration and A21 host are prerequisites to a release claim.

@@ -12,6 +12,7 @@ mod delivery;
 mod escrow;
 mod load;
 mod service;
+mod shares;
 mod transaction;
 
 pub use delivery::{DeliveryError, DeliveryOutcome, deliver_intent, receipt_stream};
@@ -21,6 +22,7 @@ pub use escrow::{
 };
 pub use load::{LoadKelError, load_kel};
 pub use service::{ReceiveError, ReceiveOutcome, accept_candidate};
+pub use shares::{ShareAssemblyError, assemble_controller_shares};
 pub use transaction::{
     AppendAcceptanceError, CommandId, CommandResolution, acceptance_streams, append_acceptance,
     candidate_stream, reconcile_command, record_candidate,

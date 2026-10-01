@@ -1,6 +1,7 @@
 use bytes::Bytes;
 use futures::TryStreamExt;
 use futures::executor::block_on;
+use keri::{Disposition, EvidenceKind};
 use keri_codec::EventMessage;
 use keri_events::Identifier;
 use mnesis::Version;
@@ -8,14 +9,176 @@ use mnesis_fjall::FjallStore;
 use mnesis_store::RawEventStore;
 use mnesis_store::envelope::{PendingBatch, pending_envelope};
 use selo_kel::{
-    CommandId, EscrowError, EscrowOutcome, PriorLogWorker, PriorWakeIndex, ReceiveOutcome,
-    RedriveOutcome, accept_candidate, acceptance_streams, observed_request_ids, pending_stream,
-    receive_or_park, recover_request, redrive_prior,
+    CommandId, EscrowError, EscrowOutcome, PriorLogWorker, PriorWakeIndex, ReceiveError,
+    ReceiveOutcome, RedriveOutcome, ShareAssemblyError, accept_candidate, acceptance_streams,
+    assemble_controller_shares, observed_request_ids, pending_stream, receive_or_park,
+    record_candidate, recover_request, redrive_prior,
 };
 use selo_naming::Aid;
 
 fn issuer_aid() -> Result<Aid, Box<dyn std::error::Error>> {
     aid_from_wire(include_bytes!("corpus/issuer-icp.cesr"))
+}
+
+#[test]
+fn two_retained_controller_shares_assemble_and_accept_after_restart()
+-> Result<(), Box<dyn std::error::Error>> {
+    block_on(async {
+        let directory = tempfile::tempdir()?;
+        let aid = aid_from_wire(include_bytes!("corpus/multisig-icp-full.cesr"))?;
+        let first = CommandId::new([0xA0; 16]);
+        let second = CommandId::new([0xA1; 16]);
+        let aggregate = CommandId::new([0xA2; 16]);
+        {
+            let store = FjallStore::builder(directory.path()).open()?;
+            for (command, wire) in [
+                (
+                    first,
+                    include_bytes!("corpus/multisig-icp-share-0.cesr").as_slice(),
+                ),
+                (
+                    second,
+                    include_bytes!("corpus/multisig-icp-share-1.cesr").as_slice(),
+                ),
+            ] {
+                let result = accept_candidate(
+                    &store,
+                    aid.clone(),
+                    command,
+                    wire.to_vec(),
+                    b"share-observed".to_vec(),
+                )
+                .await;
+                assert!(matches!(
+                    result,
+                    Err(ReceiveError::Decision(ref error))
+                        if error.disposition() == Disposition::Awaiting(EvidenceKind::Signatures)
+                ));
+            }
+            let (kel, _, _) = acceptance_streams(&aid, aggregate);
+            assert!(
+                store
+                    .read_stream(&kel, Version::INITIAL)
+                    .await?
+                    .try_next()
+                    .await?
+                    .is_none()
+            );
+        }
+        {
+            let store = FjallStore::builder(directory.path()).open()?;
+            let merged = assemble_controller_shares(&store, &aid, &[first, second]).await?;
+            assert_eq!(merged, include_bytes!("corpus/multisig-icp-full.cesr"));
+            let outcome = accept_candidate(
+                &store,
+                aid.clone(),
+                aggregate,
+                merged,
+                b"publish-multisig-inception".to_vec(),
+            )
+            .await?;
+            assert!(matches!(outcome, ReceiveOutcome::Committed(_)));
+            let repeated = assemble_controller_shares(&store, &aid, &[second, first]).await?;
+            assert_eq!(repeated, include_bytes!("corpus/multisig-icp-full.cesr"));
+            let (kel, _, _) = acceptance_streams(&aid, aggregate);
+            let accepted: Vec<_> = store
+                .read_stream(&kel, Version::INITIAL)
+                .await?
+                .try_collect()
+                .await?;
+            assert_eq!(accepted.len(), 1);
+        }
+        Ok(())
+    })
+}
+
+#[test]
+fn controller_share_assembly_rejects_cross_body_substitution_and_duplicate_quorum()
+-> Result<(), Box<dyn std::error::Error>> {
+    block_on(async {
+        let store = mnesis_inmemory::InMemoryStore::new();
+        let aid = issuer_aid()?;
+        let first = CommandId::new([0xA3; 16]);
+        let conflicting = CommandId::new([0xA4; 16]);
+        let wrong_aid = CommandId::new([0xA5; 16]);
+        for (command, wire) in [
+            (first, include_bytes!("corpus/issuer-ixn.cesr").as_slice()),
+            (
+                conflicting,
+                include_bytes!("corpus/issuer-ixn-alt.cesr").as_slice(),
+            ),
+            (
+                wrong_aid,
+                include_bytes!("corpus/holder-icp.cesr").as_slice(),
+            ),
+        ] {
+            assert!(matches!(
+                accept_candidate(
+                    &store,
+                    aid.clone(),
+                    command,
+                    wire.to_vec(),
+                    b"probe".to_vec()
+                )
+                .await,
+                Err(ReceiveError::Decision(_))
+            ));
+        }
+        assert!(matches!(
+            assemble_controller_shares(&store, &aid, &[first, conflicting]).await,
+            Err(ShareAssemblyError::DifferentBody)
+        ));
+        assert!(matches!(
+            assemble_controller_shares(&store, &aid, &[first, wrong_aid]).await,
+            Err(ShareAssemblyError::WrongAid)
+        ));
+        assert!(matches!(
+            assemble_controller_shares(&store, &aid, &[CommandId::new([0xA6; 16])]).await,
+            Err(ShareAssemblyError::CorruptCandidate)
+        ));
+        let unclaimed = CommandId::new([0xA9; 16]);
+        record_candidate(
+            &store,
+            &aid,
+            unclaimed,
+            include_bytes!("corpus/issuer-icp.cesr"),
+        )
+        .await?;
+        assert!(matches!(
+            assemble_controller_shares(&store, &aid, &[unclaimed]).await,
+            Err(ShareAssemblyError::CorruptCandidate)
+        ));
+
+        let multisig = aid_from_wire(include_bytes!("corpus/multisig-icp-share-0.cesr"))?;
+        let share = CommandId::new([0xA7; 16]);
+        let first_wire = include_bytes!("corpus/multisig-icp-share-0.cesr");
+        assert!(matches!(
+            accept_candidate(
+                &store,
+                multisig.clone(),
+                share,
+                first_wire.to_vec(),
+                b"share".to_vec(),
+            )
+            .await,
+            Err(ReceiveError::Decision(_))
+        ));
+        let duplicate = assemble_controller_shares(&store, &multisig, &[share, share]).await?;
+        assert_eq!(duplicate, first_wire);
+        assert!(matches!(
+            accept_candidate(
+                &store,
+                multisig,
+                CommandId::new([0xA8; 16]),
+                duplicate,
+                b"publish".to_vec(),
+            )
+            .await,
+            Err(ReceiveError::Decision(ref error))
+                if error.disposition() == Disposition::Awaiting(EvidenceKind::Signatures)
+        ));
+        Ok(())
+    })
 }
 
 #[test]

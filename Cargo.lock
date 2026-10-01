@@ -1252,6 +1252,8 @@ version = "0.1.0"
 dependencies = [
  "blake3",
  "bytes",
+ "cesr-rs",
+ "cesr-stream",
  "futures",
  "keri-codec",
  "keri-events",

@@ -28,6 +28,17 @@ in memory; a new worker replays the committed log. The selected evidence
 contract and remaining evidence families are in
 [`docs/escrow-contract.md`](docs/escrow-contract.md).
 
+For a threshold controller proposal, `assemble_controller_shares` reads raw
+share frames already retained through separate `accept_candidate` command
+observations. It requires the same AID and byte-identical signed body, removes
+exact duplicate signatures, and emits one deterministic V1 controller group.
+The caller submits that merged frame under a distinct aggregate command ID;
+the ordinary KEL decision still verifies the threshold and the atomic
+acceptance transaction still owns the effect. A Fjall restart test uses pinned
+Keripy two-of-two shares. This is a manual assembly seam; automatic evidence
+subscription, partial-signature escrow and witness receipt collection remain
+open.
+
 The selected KEL path currently accepts ordinary inception, rotation and
 interaction events. Delegated events await accepted delegator evidence and
 return an awaiting disposition. The pure `KelAggregate::decide` API is for
