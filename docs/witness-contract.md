@@ -69,6 +69,18 @@ does not append a fifth accepted fact before the new-branch interaction. The
 old witnessed sequence-2 interaction also fails its prior link while the
 recovered head is still at sequence 1.
 
+`scripts/keripy_a29_rekey_fixture.py` pins a threshold-2 inception with two
+controllers, four next-key commitments and one witness. A rotation reveals
+committed positions 3 and 1 as current signer indices 0 and 1, cuts the old
+witness and adds a new one. Two separate controller shares plus the old
+receipt remain unaccepted. After Fjall restart, the new-witness receipt lets
+the assembler reproduce the pinned full frame and commit the rotation. A
+valid signature with an uncommitted `ondex` is rejected before acceptance.
+After another restart, a byte-identical interaction body signed and receipted
+by the old participants fails; the new controllers and witness accept it.
+The old frame remains in raw candidate storage. This is a manually submitted
+multi-party transcript, with no agreement or automatic readiness policy.
+
 The assembler is bounded to 64 source frames and one mebibyte of output. It
 does not verify receipt signatures itself; `accept_candidate` is the
 authentication gate. It requires each source to have an atomic candidate and
@@ -97,7 +109,7 @@ proposal cursor checkpoint or automatic aggregate command yet.
   distinguish valid witness positions or decide readiness.
 - Witness receipt generation and dissemination, other AIDs' KEL hosting,
   witness key rotation and historical-set re-evaluation.
-- Broader conflicting receipts/proposals and delegated recovery after restart; broader
-  witness-set changes and receipt re-evaluation after recovery.
+- Broader conflicting receipts/proposals and delegated recovery after restart;
+  receipt re-evaluation after recovery.
 - KAACE agreement and independent oracle/fault review, plus corrected
   published CESR adoption and the unignored wrong-key regression.
