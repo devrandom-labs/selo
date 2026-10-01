@@ -158,7 +158,11 @@ Those remain A22/A29 work.
 
 These are cursor-driven committed-log pollers with an optional atomic
 prior-index checkpoint, not a host-owned perpetual subscription. The proposal
-source and witness indexes are not checkpointed yet. The host does not yet
+source and witness indexes are not checkpointed yet: `ProposalLogWorker::poll`
+returns wakes for later host action, so checkpointing its cursor before a
+durable handling/acknowledgement fact could lose a wake after a crash. A safe
+proposal checkpoint must include unresolved work or follow a committed action
+boundary. The host does not yet
 automatically merge partial signatures or receipts, enforce per-tenant pending
 quotas or logical deadlines, or cover delegation, TEL, credential, IPEX and
 discovery evidence. Those remain card #21/A22 work. The
