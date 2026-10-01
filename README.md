@@ -39,6 +39,17 @@ Keripy two-of-two shares. This is a manual assembly seam; automatic evidence
 subscription, partial-signature escrow and witness receipt collection remain
 open.
 
+`prepare_rotation` loads the accepted controller head and asks an approving
+device for a signed rotation over the exact AID, prior SAID and next KERI
+sequence. `submit_rotation` applies the KEL decision and atomically records
+the accepted rotation with a device promotion intent. `promote_rotation`
+verifies that committed claim, then calls an idempotent device boundary and
+records its acknowledgement. The device or client SDK owns private keys,
+local approval, pending key generations and recovery; Selo stores only public
+KEL data and an opaque promotion ticket. The selected first-slice protocol
+and remaining SDK obligations are in
+[`docs/custody-contract.md`](docs/custody-contract.md).
+
 The selected KEL path currently accepts ordinary inception, rotation and
 interaction events. Delegated events await accepted delegator evidence and
 return an awaiting disposition. The pure `KelAggregate::decide` API is for
