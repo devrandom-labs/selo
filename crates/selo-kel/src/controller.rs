@@ -11,6 +11,7 @@ use mnesis_store::import::AtomicAppend;
 use mnesis_store::{RawEventStore, StreamKey};
 use selo_naming::{Aid, Said};
 
+use crate::delivery::read_intent;
 use crate::transaction::{CommandId, CommandResolution, candidate_stream, reconcile_wire};
 use crate::{
     DeliveryError, DeliveryOutcome, KelState, LoadKelError, ReceiveError, ReceiveOutcome,
@@ -383,9 +384,16 @@ where
     S: AtomicAppend,
     D: PromotionSink + Sync,
 {
-    deliver_intent(store, command, |id, payload| async move {
-        let intent = PromotionIntent::decode(&payload).ok_or(PromotionFailure::InvalidIntent)?;
-        verify_promotion_claim(store, id, &intent, &payload).await?;
+    let payload = read_intent::<S, PromotionFailure<S::Error, D::Error>>(store, command).await?;
+    let intent = PromotionIntent::decode(&payload)
+        .ok_or(DeliveryError::Sink(PromotionFailure::InvalidIntent))?;
+    verify_promotion_claim(store, command, &intent, &payload)
+        .await
+        .map_err(DeliveryError::Sink)?;
+    deliver_intent(store, command, move |id, delivered| async move {
+        if delivered != payload {
+            return Err(PromotionFailure::InvalidClaim);
+        }
         device
             .promote(id, intent)
             .await

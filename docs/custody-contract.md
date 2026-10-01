@@ -60,6 +60,7 @@ An already accepted rotation supersedes a stale preparation. The device must
 refuse stale predecessor requests, and Selo rechecks the signed frame at
 submission. Selo's current tests cover rejection, unauthorized preparation,
 exact-head preparation, committed-only promotion, device denial, restart and
-idempotent receipt. They do not yet prove a real hardware/remote signer,
+idempotent receipt. A forged outbox plus receipt cannot bypass the accepted
+command-marker check. These tests do not yet prove a real hardware/remote signer,
 encrypted backup/recovery, or ambiguous device acknowledgement. Those remain
 card #24 acceptance work.

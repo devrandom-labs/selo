@@ -14,7 +14,7 @@ use selo_kel::{
     CommandId, DeliveryError, DeliveryOutcome, PrepareRotationError, PrepareWorkflowError,
     PreparedRotation, PromotionFailure, PromotionIntent, PromotionSink, ReceiveOutcome,
     RotationError, RotationPreparer, RotationRequest, accept_candidate, acceptance_streams,
-    prepare_rotation, promote_rotation, receipt_stream, submit_rotation,
+    deliver_intent, prepare_rotation, promote_rotation, receipt_stream, submit_rotation,
 };
 use selo_naming::Aid;
 
@@ -70,6 +70,17 @@ fn outbox_without_the_matching_committed_rotation_marker_cannot_promote()
         let result = promote_rotation(&forged, command, &device).await;
         assert!(matches!(
             result,
+            Err(DeliveryError::Sink(PromotionFailure::InvalidClaim))
+        ));
+        assert!(device.promotions()?.is_empty());
+        let forged_receipt = deliver_intent(&forged, command, |_, _| async {
+            Ok::<_, Denied>(b"forged-acknowledgement".to_vec())
+        })
+        .await?;
+        assert!(matches!(forged_receipt, DeliveryOutcome::Recorded(_)));
+        let bypass = promote_rotation(&forged, command, &device).await;
+        assert!(matches!(
+            bypass,
             Err(DeliveryError::Sink(PromotionFailure::InvalidClaim))
         ));
         assert!(device.promotions()?.is_empty());
