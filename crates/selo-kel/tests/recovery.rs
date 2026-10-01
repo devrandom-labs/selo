@@ -27,6 +27,20 @@ fn aid_from_wire(wire: &[u8]) -> Result<Aid, Box<dyn std::error::Error>> {
     })?)
 }
 
+async fn assert_old_branch_rejected(store: &FjallStore, aid: &Aid, wire: &[u8]) {
+    assert!(matches!(
+        accept_candidate(
+            store,
+            aid.clone(),
+            CommandId::new([7; 16]),
+            wire.to_vec(),
+            b"publish".to_vec(),
+        )
+        .await,
+        Err(ReceiveError::Decision(KelError::Rejected(_)))
+    ));
+}
+
 #[test]
 fn witnessed_rotation_recovers_interactions_without_erasing_the_accepted_log()
 -> Result<(), Box<dyn std::error::Error>> {
@@ -94,6 +108,7 @@ fn witnessed_rotation_recovers_interactions_without_erasing_the_accepted_log()
                 .await?;
             assert_eq!(competing.len(), 1);
             assert_eq!(competing[0].payload(), alternate);
+            assert_old_branch_rejected(&store, &aid, wires[2]).await;
             assert!(matches!(
                 accept_candidate(
                     &store,

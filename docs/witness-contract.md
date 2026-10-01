@@ -65,7 +65,9 @@ sequence-2 interaction cannot enter that canonical branch. The fixture script
 is `scripts/keripy_a29_recovery_fixture.py`. A second, independently valid
 signed rotation over the same prior but a different SAID is retained as raw
 candidate evidence and receives a typed duplicity result after restart; it
-does not append a fifth accepted fact before the new-branch interaction.
+does not append a fifth accepted fact before the new-branch interaction. The
+old witnessed sequence-2 interaction also fails its prior link while the
+recovered head is still at sequence 1.
 
 The assembler is bounded to 64 source frames and one mebibyte of output. It
 does not verify receipt signatures itself; `accept_candidate` is the
