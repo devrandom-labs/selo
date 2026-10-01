@@ -12,12 +12,13 @@ use mnesis_store::{RawEventStore, SchemaVersion, StreamKey};
 use selo_kel::{
     CommandId, EscrowError, EscrowOutcome, PriorCheckpointError, PriorCheckpointStatus,
     PriorLogWorker, PriorWakeIndex, ProposalAssessmentError, ProposalCheckpointError,
-    ProposalCheckpointStatus, ProposalIndexError, ProposalLogWorker, ProposalReadiness,
-    ProposalWake, ProposalWakeIndex, ProposalWorkDecodeError, ReceiveError, ReceiveOutcome,
+    ProposalCheckpointStatus, ProposalConsumeError, ProposalIndexError, ProposalLogWorker,
+    ProposalReadiness, ProposalWake, ProposalWakeIndex, ProposalWorkDecodeError,
+    ProposalWorkLogError, ProposalWorkLogWorker, ProposalWorkOutcome, ReceiveError, ReceiveOutcome,
     RedriveOutcome, ShareAssemblyError, accept_candidate, acceptance_streams,
     assemble_controller_shares, assemble_event_evidence, assess_proposal_wake,
-    decode_proposal_work, observed_request_ids, pending_stream, receive_or_park, record_candidate,
-    recover_request, redrive_prior,
+    consume_proposal_work, decode_proposal_work, observed_request_ids, pending_stream,
+    receive_or_park, record_candidate, recover_request, redrive_prior,
 };
 use selo_naming::Aid;
 use std::num::NonZeroU32;
@@ -165,6 +166,69 @@ async fn assert_accepted_proposal_is_no_longer_ready(
     Ok(())
 }
 
+async fn accept_recorded_complete_proposal(
+    store: &FjallStore,
+    aid: &Aid,
+    body: &[u8],
+    digest: [u8; 32],
+    first: CommandId,
+    second: CommandId,
+) -> Result<(), Box<dyn std::error::Error>> {
+    let (mut worker, status) =
+        ProposalLogWorker::<GlobalSeq>::restore_checkpoint(store, 2, 2).await?;
+    assert_eq!(status, ProposalCheckpointStatus::Restored);
+    assert_eq!(worker.index().sources_for(aid, body), vec![first]);
+    assert!(worker.poll(store, 32).await?.is_empty());
+    assert!(matches!(
+        accept_candidate(
+            store,
+            aid.clone(),
+            second,
+            include_bytes!("corpus/multisig-icp-share-1.cesr").to_vec(),
+            b"second".to_vec(),
+        )
+        .await,
+        Err(ReceiveError::Decision(_))
+    ));
+    let wakes = worker.poll(store, 32).await?;
+    assert_eq!(wakes.len(), 1);
+    assert_eq!(wakes[0].body_digest, digest);
+    assert_eq!(wakes[0].sources, vec![first, second]);
+    let ProposalReadiness::Ready(full) = assess_proposal_wake(store, &wakes[0]).await? else {
+        return Err("complete proposal was not ready".into());
+    };
+    assert_eq!(full, include_bytes!("corpus/multisig-icp-full.cesr"));
+    assert!(worker.record_pending(store).await?);
+    let rows: Vec<_> = store.read_all(None).await?.try_collect().await?;
+    let (_, key, work) = rows
+        .iter()
+        .filter(|(_, _, row)| row.event_type() == "selo.proposal.work")
+        .last()
+        .unwrap();
+    let (mut consumer, status) =
+        ProposalWorkLogWorker::<GlobalSeq>::restore_checkpoint(store).await?;
+    assert_eq!(status, ProposalCheckpointStatus::Restored);
+    assert!(matches!(
+        consumer.poll(store, 32, 1, 2, b"publish").await?,
+        Some(outcomes) if matches!(outcomes.as_slice(), [ProposalWorkOutcome::Accepted(ReceiveOutcome::Committed(_))])
+    ));
+    assert!(matches!(
+        consume_proposal_work(store, key, work, 1, 2, b"publish")
+            .await?
+            .as_slice(),
+        [ProposalWorkOutcome::Accepted(
+            ReceiveOutcome::PreviouslyCommitted
+        )]
+    ));
+    // Drop the consumer before its cursor commit to simulate a crash.
+    assert_accepted_proposal_is_no_longer_ready(store, &wakes[0]).await?;
+    assert!(worker.acknowledge());
+    worker.checkpoint(store).await?;
+    assert!(!worker.acknowledge());
+    assert_recorded_proposal_work(store, first, &wakes).await?;
+    Ok(())
+}
+
 #[test]
 fn proposal_log_worker_wakes_exact_body_when_second_share_arrives_after_restart()
 -> Result<(), Box<dyn std::error::Error>> {
@@ -216,54 +280,34 @@ fn proposal_log_worker_wakes_exact_body_when_second_share_arrives_after_restart(
             assert_partial_proposal_awaits_signatures(&store, &wakes[0]).await?;
             assert_eq!(worker.poll(&store, 32).await?, wakes);
             checkpoint_recorded_proposal_batch(&mut worker, &store, &wakes).await?;
+            let (mut consumer, status) =
+                ProposalWorkLogWorker::<GlobalSeq>::restore_checkpoint(&store).await?;
+            assert_eq!(status, ProposalCheckpointStatus::Absent);
+            assert!(matches!(
+                consumer.poll(&store, 32, 1, 2, b"publish").await?,
+                Some(outcomes) if matches!(outcomes.as_slice(), [ProposalWorkOutcome::Deferred {
+                    disposition: Disposition::Awaiting(EvidenceKind::Signatures),
+                    ..
+                }])
+            ));
+            consumer.checkpoint(&store).await?;
         }
         {
             let store = FjallStore::builder(directory.path()).open()?;
-            let (mut worker, status) =
-                ProposalLogWorker::<GlobalSeq>::restore_checkpoint(&store, 2, 2).await?;
+            accept_recorded_complete_proposal(&store, &aid, message.body(), digest, first, second)
+                .await?;
+        }
+        {
+            let store = FjallStore::builder(directory.path()).open()?;
+            let (mut consumer, status) =
+                ProposalWorkLogWorker::<GlobalSeq>::restore_checkpoint(&store).await?;
             assert_eq!(status, ProposalCheckpointStatus::Restored);
-            assert_eq!(
-                worker.index().sources_for(&aid, message.body()),
-                vec![first]
-            );
-            assert!(worker.poll(&store, 32).await?.is_empty());
             assert!(matches!(
-                accept_candidate(
-                    &store,
-                    aid.clone(),
-                    second,
-                    include_bytes!("corpus/multisig-icp-share-1.cesr").to_vec(),
-                    b"second".to_vec(),
-                )
-                .await,
-                Err(ReceiveError::Decision(_))
+                consumer.poll(&store, 32, 1, 2, b"publish").await?,
+                Some(outcomes) if matches!(outcomes.as_slice(), [ProposalWorkOutcome::Accepted(ReceiveOutcome::PreviouslyCommitted)])
             ));
-            let wakes = worker.poll(&store, 32).await?;
-            assert_eq!(wakes.len(), 1);
-            assert_eq!(wakes[0].body_digest, digest);
-            assert_eq!(wakes[0].sources, vec![first, second]);
-            let ProposalReadiness::Ready(full) = assess_proposal_wake(&store, &wakes[0]).await?
-            else {
-                return Err("complete proposal was not ready".into());
-            };
-            assert_eq!(full, include_bytes!("corpus/multisig-icp-full.cesr"));
-            assert!(matches!(
-                accept_candidate(
-                    &store,
-                    aid,
-                    CommandId::new([0xD7; 16]),
-                    full,
-                    b"publish".to_vec()
-                )
-                .await?,
-                ReceiveOutcome::Committed(_)
-            ));
-            assert_accepted_proposal_is_no_longer_ready(&store, &wakes[0]).await?;
-            assert!(worker.record_pending(&store).await?);
-            assert!(worker.acknowledge());
-            worker.checkpoint(&store).await?;
-            assert!(!worker.acknowledge());
-            assert_recorded_proposal_work(&store, first, &wakes).await?;
+            consumer.checkpoint(&store).await?;
+            assert!(consumer.poll(&store, 32, 1, 2, b"publish").await?.is_none());
         }
         Ok(())
     })
@@ -295,6 +339,14 @@ fn content_addressed_proposal_work_still_rejects_truncated_payload()
             decode_proposal_work(&key, &row, 1, 1),
             Err(ProposalWorkDecodeError::Corrupt)
         ));
+        let mut consumer = ProposalWorkLogWorker::<GlobalSeq>::new();
+        assert!(matches!(
+            consumer.poll(&store, 1, 1, 1, b"publish").await,
+            Err(ProposalWorkLogError::Consume(ProposalConsumeError::Work(
+                ProposalWorkDecodeError::Corrupt
+            )))
+        ));
+        assert!(consumer.cursor().is_none());
         Ok(())
     })
 }

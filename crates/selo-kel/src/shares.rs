@@ -18,8 +18,13 @@ use mnesis_store::state::{Hydrated, SnapshotStore};
 use mnesis_store::{RawEventStore, SchemaVersion, StreamKey};
 use selo_naming::Aid;
 
-use crate::transaction::{CommandId, candidate_stream, request_claim, request_stream};
-use crate::{KelAggregate, KelError, LoadKelError, identifier_qb64, load_kel};
+use crate::transaction::{
+    CommandId, CommandResolution, candidate_stream, reconcile_wire, request_claim, request_stream,
+};
+use crate::{
+    KelAggregate, KelError, LoadKelError, ReceiveError, ReceiveOutcome, accept_candidate,
+    identifier_qb64, load_kel,
+};
 
 const MAX_SHARE_FRAMES: usize = 64;
 const MAX_ASSEMBLED_BYTES: usize = 1_048_576;
@@ -322,6 +327,284 @@ pub async fn assess_proposal_wake<S: RawEventStore>(
             disposition: reason.disposition(),
             reason,
         }),
+    }
+}
+
+/// One bounded proposal-work decision. Awaiting and contested results remain
+/// available for later source evidence; accepted results use a stable command
+/// derived from the exact work fact and wake index.
+#[derive(Debug)]
+pub enum ProposalWorkOutcome<P> {
+    /// The aggregate command committed, or its exact prior commit was found.
+    Accepted(ReceiveOutcome<P>),
+    /// The current accepted KEL cannot accept this proposal yet.
+    Deferred {
+        /// The pure protocol action class.
+        disposition: Disposition,
+        /// The precise pure decision failure.
+        reason: KelError,
+    },
+}
+
+/// The work fact could not be safely decoded, assessed or accepted.
+#[derive(Debug, thiserror::Error)]
+pub enum ProposalConsumeError<E: Error + Send + Sync + 'static> {
+    /// The persisted work fact is malformed or exceeds host bounds.
+    #[error(transparent)]
+    Work(#[from] ProposalWorkDecodeError),
+    /// A source or accepted KEL read failed or the work does not match it.
+    #[error(transparent)]
+    Assess(#[from] ProposalAssessmentError<E>),
+    /// The stable aggregate command failed or its write remains ambiguous.
+    #[error(transparent)]
+    Accept(#[from] ReceiveError<E>),
+}
+
+fn proposal_command(key: &StreamKey, index: usize) -> CommandId {
+    let mut digest = blake3::Hasher::new();
+    digest.update(b"selo.proposal.accept.v1");
+    digest.update(key.as_bytes());
+    digest.update(&(index as u64).to_be_bytes());
+    let mut command = [0u8; 16];
+    command.copy_from_slice(&digest.finalize().as_bytes()[..16]);
+    CommandId::new(command)
+}
+
+/// Consume one committed proposal work fact through the same direct
+/// acceptance transaction as an inbound command. The caller owns the work
+/// subscription, retry policy and immutable intent bytes. A retry reuses the
+/// command derived from this work fact. Earlier wakes in a partly processed
+/// batch may be retried; the acceptance transaction reconciles their markers.
+///
+/// # Errors
+/// Fails closed on malformed work, unreadable source facts, command collision,
+/// confirmed acceptance conflict or an unresolved append result.
+pub async fn consume_proposal_work<S: AtomicAppend>(
+    store: &S,
+    key: &StreamKey,
+    row: &PersistedEnvelope,
+    max_wakes: usize,
+    max_sources: usize,
+    intent: &[u8],
+) -> Result<Vec<ProposalWorkOutcome<S::AllPosition>>, ProposalConsumeError<S::Error>> {
+    let wakes = decode_proposal_work(key, row, max_wakes, max_sources)?;
+    let mut outcomes = Vec::with_capacity(wakes.len());
+    for (index, wake) in wakes.iter().enumerate() {
+        let result = assess_proposal_wake(store, wake).await?;
+        let outcome = match result {
+            ProposalReadiness::Ready(wire) => ProposalWorkOutcome::Accepted(
+                accept_candidate(
+                    store,
+                    wake.aid.clone(),
+                    proposal_command(key, index),
+                    wire,
+                    intent.to_vec(),
+                )
+                .await?,
+            ),
+            ProposalReadiness::Rejected {
+                disposition,
+                reason,
+            } => {
+                if matches!(reason, KelError::Duplicate) {
+                    let wire = assemble_event_evidence(store, &wake.aid, &wake.sources)
+                        .await
+                        .map_err(ProposalAssessmentError::Assembly)?;
+                    let (message, _) =
+                        EventMessage::parse(&wire).map_err(ProposalAssessmentError::Wire)?;
+                    match reconcile_wire(
+                        store,
+                        &wake.aid,
+                        proposal_command(key, index),
+                        message.event().said(),
+                        &wire,
+                        intent,
+                    )
+                    .await
+                    .map_err(ReceiveError::Read)?
+                    {
+                        CommandResolution::Matches => {
+                            outcomes.push(ProposalWorkOutcome::Accepted(
+                                ReceiveOutcome::PreviouslyCommitted,
+                            ));
+                            continue;
+                        }
+                        CommandResolution::Different => {
+                            return Err(ReceiveError::CommandIdCollision.into());
+                        }
+                        CommandResolution::Missing => {}
+                    }
+                }
+                ProposalWorkOutcome::Deferred {
+                    disposition,
+                    reason,
+                }
+            }
+        };
+        outcomes.push(outcome);
+    }
+    Ok(outcomes)
+}
+
+fn proposal_work_checkpoint_id() -> StreamKey {
+    StreamKey::from_slice(b"selo/checkpoint/proposal-work-v1")
+}
+
+/// A bounded reader for committed proposal work. The cursor is a derived
+/// projection; restarting before its checkpoint safely replays work because
+/// each accepted wake uses the same command identity.
+pub struct ProposalWorkLogWorker<P> {
+    cursor: Option<P>,
+}
+
+/// A work reader failed before advancing past the current log row.
+#[derive(Debug, thiserror::Error)]
+pub enum ProposalWorkLogError<E: Error + Send + Sync + 'static> {
+    /// The committed log could not be read.
+    #[error("proposal work log read failed: {0}")]
+    Read(#[source] E),
+    /// The selected committed work fact could not be processed.
+    #[error(transparent)]
+    Consume(#[from] ProposalConsumeError<E>),
+    /// Zero is not a valid row bound.
+    #[error("proposal work log row bound must be positive")]
+    ZeroRowBound,
+}
+
+/// A saved proposal-work cursor has the wrong shape or could not be stored.
+#[derive(Debug, thiserror::Error)]
+pub enum ProposalWorkCursorError<E: Error + Send + Sync + 'static> {
+    /// Snapshot adapter read or commit failed.
+    #[error("proposal work cursor store failed: {0}")]
+    Store(#[source] E),
+    /// A same-schema snapshot contained unexpected state bytes.
+    #[error("proposal work cursor snapshot is corrupt")]
+    Corrupt,
+    /// No committed log row has been processed.
+    #[error("proposal work reader has no cursor to checkpoint")]
+    NoCursor,
+}
+
+impl<P: Copy> ProposalWorkLogWorker<P> {
+    /// Start reading work from the beginning of committed `$all`.
+    #[must_use]
+    pub const fn new() -> Self {
+        Self { cursor: None }
+    }
+
+    /// Last successfully processed committed row.
+    #[must_use]
+    pub const fn cursor(&self) -> Option<P> {
+        self.cursor
+    }
+}
+
+impl<P: Copy> Default for ProposalWorkLogWorker<P> {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl<P: mnesis_store::AllPosition + Copy + Send> ProposalWorkLogWorker<P> {
+    /// Restore the work cursor. Absent or stale snapshots replay the log;
+    /// corrupt same-schema data fails closed because its cursor could hide
+    /// unprocessed work.
+    ///
+    /// # Errors
+    /// Returns snapshot read or corruption failures.
+    pub async fn restore_checkpoint<S: SnapshotStore<Vec<u8>, P>>(
+        store: &S,
+    ) -> Result<(Self, ProposalCheckpointStatus), ProposalWorkCursorError<S::Error>> {
+        match store
+            .hydrate(&proposal_work_checkpoint_id(), NonZeroU32::MIN)
+            .await
+            .map_err(ProposalWorkCursorError::Store)?
+        {
+            Hydrated::Absent => Ok((Self::new(), ProposalCheckpointStatus::Absent)),
+            Hydrated::Stale { stored_schema } => Ok((
+                Self::new(),
+                ProposalCheckpointStatus::Stale { stored_schema },
+            )),
+            Hydrated::Found { position, state } => {
+                if state != b"selo.proposal.work.cursor.v1" {
+                    return Err(ProposalWorkCursorError::Corrupt);
+                }
+                Ok((
+                    Self {
+                        cursor: Some(position),
+                    },
+                    ProposalCheckpointStatus::Restored,
+                ))
+            }
+        }
+    }
+
+    /// Persist the last fully processed row. A crash before this checkpoint
+    /// replays exact work; it never skips a failed or ambiguous acceptance.
+    ///
+    /// # Errors
+    /// Returns a missing cursor or snapshot commit failure.
+    pub async fn checkpoint<S: SnapshotStore<Vec<u8>, P>>(
+        &self,
+        store: &S,
+    ) -> Result<(), ProposalWorkCursorError<S::Error>> {
+        let cursor = self.cursor.ok_or(ProposalWorkCursorError::NoCursor)?;
+        store
+            .commit(
+                &proposal_work_checkpoint_id(),
+                NonZeroU32::MIN,
+                cursor,
+                &b"selo.proposal.work.cursor.v1".to_vec(),
+            )
+            .await
+            .map_err(ProposalWorkCursorError::Store)
+    }
+}
+
+impl<P: mnesis_store::AllPosition + Copy> ProposalWorkLogWorker<P> {
+    /// Scan at most `max_rows` committed rows, consuming at most one work fact.
+    /// `None` means no work occurred in that bounded scan. The host supplies
+    /// stable intent bytes and calls this repeatedly on a schedule or wake.
+    ///
+    /// # Errors
+    /// Returns a read, work or zero-bound error without advancing past the
+    /// failing row.
+    pub async fn poll<S: AtomicAppend<AllPosition = P>>(
+        &mut self,
+        store: &S,
+        max_rows: usize,
+        max_wakes: usize,
+        max_sources: usize,
+        intent: &[u8],
+    ) -> Result<Option<Vec<ProposalWorkOutcome<P>>>, ProposalWorkLogError<S::Error>> {
+        if max_rows == 0 {
+            return Err(ProposalWorkLogError::ZeroRowBound);
+        }
+        let stream = store
+            .read_all(self.cursor)
+            .await
+            .map_err(ProposalWorkLogError::Read)?;
+        futures::pin_mut!(stream);
+        for _ in 0..max_rows {
+            let Some((position, key, row)) = stream
+                .try_next()
+                .await
+                .map_err(ProposalWorkLogError::Read)?
+            else {
+                return Ok(None);
+            };
+            if row.event_type() == "selo.proposal.work"
+                || key.as_bytes().starts_with(b"selo/proposal/work/")
+            {
+                let outcomes =
+                    consume_proposal_work(store, &key, &row, max_wakes, max_sources, intent)
+                        .await?;
+                self.cursor = Some(position);
+                return Ok(Some(outcomes));
+            }
+            self.cursor = Some(position);
+        }
+        Ok(None)
     }
 }
 
