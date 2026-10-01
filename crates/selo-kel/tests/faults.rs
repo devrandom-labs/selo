@@ -1,4 +1,4 @@
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
 use futures::TryStreamExt;
 use futures::executor::block_on;
@@ -13,8 +13,9 @@ use mnesis_store::import::{AtomicAppend, AtomicAppendError, PlannedAppend};
 use mnesis_store::{AppendError, RawEventStore, StreamKey};
 use selo_kel::{CommandId, ReceiveError, ReceiveOutcome, accept_candidate, acceptance_streams};
 use selo_kel::{
-    EscrowOutcome, PriorLogWorker, ProposalLogWorker, ProposalWorkError, RedriveOutcome,
-    pending_stream, receive_or_park, redrive_prior,
+    EscrowOutcome, PreparedRotation, PriorLogWorker, PromotionIntent, PromotionSink,
+    ProposalLogWorker, ProposalWorkError, RedriveOutcome, RotationError, pending_stream,
+    promote_rotation, receive_or_park, redrive_prior, submit_rotation,
 };
 use selo_naming::Aid;
 
@@ -459,6 +460,67 @@ fn committed_acceptance_with_lost_reply_reconciles_without_resend()
                 .try_collect()
                 .await?;
             assert_eq!(rows.len(), 1);
+        }
+        Ok(())
+    })
+}
+
+struct CountingPromotionDevice(AtomicUsize);
+
+impl PromotionSink for CountingPromotionDevice {
+    type Error = std::io::Error;
+
+    async fn promote(
+        &self,
+        _command: CommandId,
+        intent: PromotionIntent,
+    ) -> Result<Vec<u8>, Self::Error> {
+        assert_eq!(intent.ticket(), [0x77; 16]);
+        self.0.fetch_add(1, Ordering::SeqCst);
+        Ok(b"promoted".to_vec())
+    }
+}
+
+#[test]
+fn ambiguous_rotation_acceptance_never_promotes_before_a_committed_marker()
+-> Result<(), Box<dyn std::error::Error>> {
+    block_on(async {
+        let aid = issuer_aid()?;
+        let command = CommandId::new([0xE9; 16]);
+        for fault in [Fault::BeforeCommit, Fault::AfterCommitBeforeReply] {
+            let store = FaultStore::new(fault);
+            accept_candidate(
+                &store.inner,
+                aid.clone(),
+                CommandId::new([0xEA; 16]),
+                include_bytes!("corpus/issuer-icp.cesr").to_vec(),
+                b"inception".to_vec(),
+            )
+            .await?;
+            let device = CountingPromotionDevice(AtomicUsize::new(0));
+            let prepared = PreparedRotation::new(
+                include_bytes!("corpus/issuer-rot.cesr").to_vec(),
+                vec![0x77; 16],
+            )?;
+            let result = submit_rotation(&store, aid.clone(), command, prepared).await;
+            assert_eq!(device.0.load(Ordering::SeqCst), 0);
+            match fault {
+                Fault::BeforeCommit => {
+                    assert!(matches!(
+                        result,
+                        Err(RotationError::Receive(ReceiveError::AmbiguousAcceptance(_)))
+                    ));
+                    assert!(promote_rotation(&store, command, &device).await.is_err());
+                    assert_eq!(device.0.load(Ordering::SeqCst), 0);
+                }
+                Fault::AfterCommitBeforeReply => {
+                    assert!(matches!(result, Ok(ReceiveOutcome::PreviouslyCommitted)));
+                    let delivered = promote_rotation(&store, command, &device).await?;
+                    assert!(matches!(delivered, selo_kel::DeliveryOutcome::Recorded(_)));
+                    assert_eq!(device.0.load(Ordering::SeqCst), 1);
+                }
+                _ => unreachable!("only two injected outcomes are selected"),
+            }
         }
         Ok(())
     })
