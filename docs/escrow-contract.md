@@ -169,6 +169,12 @@ atomically pairs the bounded source index with the acknowledged `$all` cursor.
 It refuses a pending wake batch; absent/stale snapshots replay the log and a
 corrupt current-schema snapshot fails closed. The work fact is the durable
 handoff boundary; a separate host processor must consume or re-drive it.
+`assess_proposal_wake` can already reread its source commands, assemble the
+exact frame, check the work body's digest and classify the current pure KEL
+decision as ready, awaiting, contested or terminal without a write. A ready
+result is only a snapshot of the current head: the host must submit it through
+`accept_candidate` under a stable separate command ID, then reconcile any
+conflict or ambiguous append.
 The Fjall test observes one share, replays after restart, then wakes the same
 body with two source commands when the second share commits. A host still must
 subscribe, decide which proposal to pursue, trigger assembly/acceptance,
