@@ -11,9 +11,10 @@ use cesr_stream::encode::EncodeCount;
 use futures::TryStreamExt;
 use keri_codec::{EventMessage, EventMessageError};
 use mnesis::Version;
-use mnesis_store::envelope::PersistedEnvelope;
+use mnesis_store::envelope::{EnvelopeError, PersistedEnvelope, pending_envelope};
+use mnesis_store::import::{AtomicAppend, AtomicAppendError, PlannedAppend};
 use mnesis_store::state::{Hydrated, SnapshotStore};
-use mnesis_store::{RawEventStore, StreamKey};
+use mnesis_store::{RawEventStore, SchemaVersion, StreamKey};
 use selo_naming::Aid;
 
 use crate::identifier_qb64;
@@ -81,8 +82,64 @@ pub enum ProposalCheckpointError<E: Error + Send + Sync + 'static> {
     TooLarge,
 }
 
+/// Failure to durably queue the current proposal wake batch. An ambiguous
+/// write is reconciled against the exact batch stream before acknowledgement.
+#[derive(Debug, thiserror::Error)]
+pub enum ProposalWorkError<E: Error + Send + Sync + 'static> {
+    /// The bounded batch cannot fit its version-1 work fact.
+    #[error("proposal work batch is too large")]
+    TooLarge,
+    /// The work envelope could not be built.
+    #[error(transparent)]
+    Envelope(#[from] EnvelopeError),
+    /// No matching fact exists after a failed append.
+    #[error("proposal work append failed: {0}")]
+    Atomic(#[source] AtomicAppendError<E>),
+    /// A same-key fact exists but differs from this exact batch.
+    #[error("proposal work identity conflicts with another fact")]
+    Conflict,
+    /// A failed write could not be reconciled because reading also failed.
+    #[error("proposal work append outcome unresolved: append {append}; read {read}")]
+    Unresolved {
+        /// Original append failure.
+        append: AtomicAppendError<E>,
+        /// Reconciliation read failure.
+        read: E,
+    },
+    /// A nonempty atomic write returned no position.
+    #[error("proposal work append returned no position")]
+    NoPosition,
+}
+
 fn proposal_checkpoint_id() -> StreamKey {
     StreamKey::from_slice(b"selo/checkpoint/proposal-v1")
+}
+
+fn proposal_work_bytes<E: Error + Send + Sync + 'static>(
+    wakes: &[ProposalWake],
+) -> Result<Vec<u8>, ProposalWorkError<E>> {
+    let count = u32::try_from(wakes.len()).map_err(|_| ProposalWorkError::TooLarge)?;
+    let mut bytes = Vec::new();
+    bytes.extend_from_slice(&count.to_be_bytes());
+    for wake in wakes {
+        let sources = u32::try_from(wake.sources.len()).map_err(|_| ProposalWorkError::TooLarge)?;
+        bytes.extend_from_slice(wake.aid.as_ref());
+        bytes.extend_from_slice(&wake.body_digest);
+        bytes.extend_from_slice(&sources.to_be_bytes());
+        for command in &wake.sources {
+            bytes.extend_from_slice(command.as_bytes());
+        }
+        if bytes.len() > MAX_ASSEMBLED_BYTES {
+            return Err(ProposalWorkError::TooLarge);
+        }
+    }
+    Ok(bytes)
+}
+
+fn proposal_work_stream(payload: &[u8]) -> StreamKey {
+    let mut key = b"selo/proposal/work/".to_vec();
+    key.extend_from_slice(blake3::hash(payload).as_bytes());
+    StreamKey::from_bytes(key)
 }
 
 impl ProposalWakeIndex {
@@ -308,6 +365,7 @@ pub struct ProposalLogWorker<P> {
 struct PendingProposalBatch<P> {
     end: P,
     wakes: Vec<ProposalWake>,
+    recorded: bool,
 }
 
 impl<P: Copy> ProposalLogWorker<P> {
@@ -334,20 +392,84 @@ impl<P: Copy> ProposalLogWorker<P> {
         &self.index
     }
 
-    /// Mark the current wake batch handled. The host must first commit the
-    /// action or pending-work fact for every wake in the batch. If handling
-    /// fails, call `poll` again to receive the same batch. A crash before
-    /// acknowledgement replays committed source facts from the start.
+    /// Atomically queue the current exact wake batch in an immutable work
+    /// stream. Repeating this call, including after an ambiguous store error,
+    /// reconciles the same payload; a different payload at the same key fails.
+    /// Only a confirmed work fact permits `acknowledge` and checkpointing.
+    ///
+    /// # Errors
+    /// Returns encoding, append, conflicting-fact or unresolved-read errors.
+    pub async fn record_pending<S: AtomicAppend>(
+        &mut self,
+        store: &S,
+    ) -> Result<bool, ProposalWorkError<S::Error>> {
+        let Some(batch) = self.pending.as_ref() else {
+            return Ok(false);
+        };
+        if batch.recorded {
+            return Ok(true);
+        }
+        let payload = proposal_work_bytes(&batch.wakes)?;
+        let key = proposal_work_stream(&payload);
+        let head = pending_envelope(Version::INITIAL)
+            .event_type("selo.proposal.work")
+            .payload(Bytes::from(payload.clone()))
+            .schema_version(SchemaVersion::new(NonZeroU32::MIN))
+            .build()?;
+        let write = PlannedAppend {
+            target: key.clone(),
+            expected_version: None,
+            head,
+            tail: Vec::new(),
+        };
+        match store.atomic_append_many(&[write]).await {
+            Ok(Some(_)) => {}
+            Ok(None) => return Err(ProposalWorkError::NoPosition),
+            Err(append) => {
+                let read_result = async {
+                    let stream = store.read_stream(&key, Version::INITIAL).await?;
+                    futures::pin_mut!(stream);
+                    stream.try_next().await
+                }
+                .await;
+                let row = match read_result {
+                    Ok(row) => row,
+                    Err(read) => return Err(ProposalWorkError::Unresolved { append, read }),
+                };
+                match row {
+                    Some(row)
+                        if row.version() == Version::INITIAL
+                            && row.schema_version() == 1
+                            && row.event_type() == "selo.proposal.work"
+                            && row.payload() == payload => {}
+                    Some(_) => return Err(ProposalWorkError::Conflict),
+                    None => return Err(ProposalWorkError::Atomic(append)),
+                }
+            }
+        }
+        if let Some(batch) = self.pending.as_mut() {
+            batch.recorded = true;
+        }
+        Ok(true)
+    }
+
+    /// Acknowledge only after `record_pending` has durably queued this exact
+    /// batch. The queued fact is the restart source for later host action.
+    /// A crash before acknowledgement replays committed source facts; a
+    /// retry of `record_pending` reconciles the same queued fact.
     ///
     /// Returns whether an unacknowledged batch existed.
     #[must_use]
     pub fn acknowledge(&mut self) -> bool {
-        if let Some(batch) = self.pending.take() {
-            self.cursor = Some(batch.end);
-            true
-        } else {
-            false
+        let Some(batch) = self.pending.take() else {
+            return false;
+        };
+        if !batch.recorded {
+            self.pending = Some(batch);
+            return false;
         }
+        self.cursor = Some(batch.end);
+        true
     }
 
     fn stage(&mut self, end: Option<P>, wakes: Vec<ProposalWake>) -> Vec<ProposalWake> {
@@ -357,6 +479,7 @@ impl<P: Copy> ProposalLogWorker<P> {
             self.pending = Some(PendingProposalBatch {
                 end: end.expect("a wake comes from a committed row"),
                 wakes: wakes.clone(),
+                recorded: false,
             });
         }
         wakes

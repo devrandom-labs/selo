@@ -152,16 +152,21 @@ acceptance path. `ProposalLogWorker::poll` now follows committed `$all` rows
 with an exclusive in-memory cursor and returns newly touched body-specific
 source lists in log order. A bounded batch returns its collected wakes before
 advancing to the next batch; a zero-row limit fails without cursor progress.
-The worker now holds a batch with wakes until the caller invokes
-`acknowledge` after durable handling. Repeated `poll` calls return the same
-batch; a later corrupt/read-failed row also leaves earlier wakes available
-for handling before that row is retried. Rows with no wakes advance without
-acknowledgement. This removes the in-process lost-wake window between a
-successful poll return and host action. A version-1 proposal checkpoint now
+The worker now holds a batch with wakes until `record_pending` atomically
+commits its exact body-specific source list as `selo.proposal.work` in a
+content-addressed stream. A repeated or ambiguous append reconciles against
+the exact stored payload. Only then does `acknowledge` advance its cursor.
+The schema-1 payload is a count followed by a 44-byte AID, 32-byte body
+digest, source count and 16-byte command IDs for each wake. Its stream suffix
+is BLAKE3 of those bytes. It is a bounded hint, so any processor must reread
+source facts and authenticate the assembled KERI event. Repeated `poll` calls
+return the same unacknowledged batch. A later
+corrupt/read-failed row leaves earlier wakes available before the bad row is
+retried. Rows with no wakes advance automatically. A version-1 checkpoint
 atomically pairs the bounded source index with the acknowledged `$all` cursor.
 It refuses a pending wake batch; absent/stale snapshots replay the log and a
-corrupt current-schema snapshot fails closed. The host must commit handling
-before `acknowledge` or checkpointing can still hide unhandled work.
+corrupt current-schema snapshot fails closed. The work fact is the durable
+handoff boundary; a separate host processor must consume or re-drive it.
 The Fjall test observes one share, replays after restart, then wakes the same
 body with two source commands when the second share commits. A host still must
 subscribe, decide which proposal to pursue, trigger assembly/acceptance,
@@ -172,10 +177,10 @@ Those remain A22/A29 work.
 These are cursor-driven committed-log pollers with optional atomic prior and
 proposal checkpoints, not a host-owned perpetual subscription. The witness
 index is not checkpointed yet. `ProposalLogWorker::poll` returns wakes for
-later host action, and `acknowledge` remains an in-memory caller assertion.
-The proposal checkpoint is safe only when the host has durably recorded
-handling for every acknowledged wake. An automatic host-owned handling fact
-and action/re-drive boundary are still missing. The host does not yet
+later host action. `record_pending` enqueues exact wakes before
+`acknowledge`, so the checkpoint cannot hide them, but no perpetual subscriber
+or work-fact consumer has been composed. An automatic readiness, acceptance
+and terminal-resolution boundary is still missing. The host does not yet
 automatically merge partial signatures or receipts, enforce per-tenant pending
 quotas or logical deadlines, or cover delegation, TEL, credential, IPEX and
 discovery evidence. Those remain card #21/A22 work. The
