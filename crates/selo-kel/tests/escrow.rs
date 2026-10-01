@@ -314,6 +314,97 @@ fn proposal_log_worker_wakes_exact_body_when_second_share_arrives_after_restart(
 }
 
 #[test]
+fn proposal_work_consumer_accepts_delayed_witness_receipt_after_restart()
+-> Result<(), Box<dyn std::error::Error>> {
+    block_on(async {
+        let directory = tempfile::tempdir()?;
+        let controller_wire = include_bytes!("corpus/witness-icp-controller.cesr");
+        let (message, _) = EventMessage::parse(controller_wire)?;
+        let aid = aid_from_wire(controller_wire)?;
+        let controller = CommandId::new([0xC0; 16]);
+        let witness = CommandId::new([0xC1; 16]);
+        {
+            let store = FjallStore::builder(directory.path()).open()?;
+            assert!(matches!(
+                accept_candidate(
+                    &store,
+                    aid.clone(),
+                    controller,
+                    controller_wire.to_vec(),
+                    b"controller".to_vec(),
+                )
+                .await,
+                Err(ReceiveError::Decision(_))
+            ));
+            let mut source = ProposalLogWorker::<GlobalSeq>::new(2, 2);
+            let wakes = source.poll(&store, 32).await?;
+            assert_eq!(wakes.len(), 1);
+            assert_eq!(wakes[0].sources, vec![controller]);
+            assert!(source.record_pending(&store).await?);
+            assert!(source.acknowledge());
+            source.checkpoint(&store).await?;
+            let mut consumer = ProposalWorkLogWorker::<GlobalSeq>::new();
+            assert!(matches!(
+                consumer.poll(&store, 32, 1, 2, b"publish").await?,
+                Some(outcomes) if matches!(outcomes.as_slice(), [ProposalWorkOutcome::Deferred {
+                    disposition: Disposition::Awaiting(EvidenceKind::WitnessReceipts { .. }),
+                    ..
+                }])
+            ));
+            consumer.checkpoint(&store).await?;
+        }
+        {
+            let store = FjallStore::builder(directory.path()).open()?;
+            assert!(matches!(
+                accept_candidate(
+                    &store,
+                    aid.clone(),
+                    witness,
+                    include_bytes!("corpus/witness-icp-receipt.cesr").to_vec(),
+                    b"receipt".to_vec(),
+                )
+                .await,
+                Err(ReceiveError::Decision(_))
+            ));
+            let (mut source, status) =
+                ProposalLogWorker::<GlobalSeq>::restore_checkpoint(&store, 2, 2).await?;
+            assert_eq!(status, ProposalCheckpointStatus::Restored);
+            assert_eq!(
+                source.index().sources_for(&aid, message.body()),
+                vec![controller]
+            );
+            let wakes = source.poll(&store, 32).await?;
+            assert_eq!(wakes.len(), 1);
+            assert_eq!(wakes[0].sources, vec![controller, witness]);
+            assert!(source.record_pending(&store).await?);
+            assert!(source.acknowledge());
+            source.checkpoint(&store).await?;
+            let (mut consumer, status) =
+                ProposalWorkLogWorker::<GlobalSeq>::restore_checkpoint(&store).await?;
+            assert_eq!(status, ProposalCheckpointStatus::Restored);
+            assert!(matches!(
+                consumer.poll(&store, 32, 1, 2, b"publish").await?,
+                Some(outcomes) if matches!(outcomes.as_slice(), [ProposalWorkOutcome::Accepted(ReceiveOutcome::Committed(_))])
+            ));
+            let accepted = selo_kel::load_kel(&store, aid.clone()).await?;
+            assert!(matches!(accepted.state(), selo_kel::KelState::Live(_)));
+        }
+        {
+            let store = FjallStore::builder(directory.path()).open()?;
+            let (mut consumer, status) =
+                ProposalWorkLogWorker::<GlobalSeq>::restore_checkpoint(&store).await?;
+            assert_eq!(status, ProposalCheckpointStatus::Restored);
+            assert!(matches!(
+                consumer.poll(&store, 32, 1, 2, b"publish").await?,
+                Some(outcomes) if matches!(outcomes.as_slice(), [ProposalWorkOutcome::Accepted(ReceiveOutcome::PreviouslyCommitted)])
+            ));
+            consumer.checkpoint(&store).await?;
+        }
+        Ok(())
+    })
+}
+
+#[test]
 fn content_addressed_proposal_work_still_rejects_truncated_payload()
 -> Result<(), Box<dyn std::error::Error>> {
     block_on(async {
