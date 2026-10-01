@@ -14,10 +14,11 @@ use mnesis_inmemory::InMemoryStore;
 use mnesis_store::envelope::{PendingBatch, pending_envelope};
 use mnesis_store::{AppendError, RawEventStore, StreamKey};
 use selo_kel::{
-    CommandId, DeliveryError, DeliveryOutcome, PrepareRotationError, PrepareWorkflowError,
-    PreparedRotation, PromotionFailure, PromotionIntent, PromotionSink, ReceiveOutcome,
-    RotationError, RotationPreparer, RotationRequest, accept_candidate, acceptance_streams,
-    deliver_intent, prepare_rotation, promote_rotation, receipt_stream, submit_rotation,
+    CommandId, DeliveryError, DeliveryOutcome, KelError, LoadKelError, PrepareRotationError,
+    PrepareWorkflowError, PreparedRotation, PromotionFailure, PromotionIntent, PromotionSink,
+    ReceiveOutcome, RotationError, RotationPreparer, RotationRequest, accept_candidate,
+    acceptance_streams, deliver_intent, prepare_rotation, promote_rotation, receipt_stream,
+    submit_rotation,
 };
 use selo_naming::Aid;
 
@@ -79,14 +80,83 @@ fn outbox_without_the_matching_committed_rotation_marker_cannot_promote()
         let forged_receipt = deliver_intent(&forged, command, |_, _| async {
             Ok::<_, Denied>(b"forged-acknowledgement".to_vec())
         })
-        .await?;
-        assert!(matches!(forged_receipt, DeliveryOutcome::Recorded(_)));
+        .await;
+        assert!(matches!(forged_receipt, Err(DeliveryError::MissingMarker)));
+        assert!(
+            forged
+                .read_stream(&receipt_stream(command), Version::INITIAL)
+                .await?
+                .try_next()
+                .await?
+                .is_none()
+        );
         let bypass = promote_rotation(&forged, command, &device).await;
         assert!(matches!(
             bypass,
             Err(DeliveryError::Sink(PromotionFailure::InvalidClaim))
         ));
         assert!(device.promotions()?.is_empty());
+        Ok(())
+    })
+}
+
+#[test]
+fn corrupt_accepted_kel_blocks_device_promotion_after_restart()
+-> Result<(), Box<dyn std::error::Error>> {
+    block_on(async {
+        let directory = tempfile::tempdir()?;
+        let aid = issuer_aid()?;
+        let command = CommandId::new([0xE9; 16]);
+        {
+            let store = FjallStore::builder(directory.path()).open()?;
+            accept_candidate(
+                &store,
+                aid.clone(),
+                CommandId::new([0xE8; 16]),
+                include_bytes!("corpus/issuer-icp.cesr").to_vec(),
+                b"incept".to_vec(),
+            )
+            .await?;
+            assert!(matches!(
+                submit_rotation(
+                    &store,
+                    aid.clone(),
+                    command,
+                    PreparedRotation::new(
+                        include_bytes!("corpus/issuer-rot.cesr").to_vec(),
+                        vec![0x77; 16],
+                    )?,
+                )
+                .await?,
+                ReceiveOutcome::Committed(_)
+            ));
+            let (kel, _, _) = acceptance_streams(&aid, command);
+            let invalid = pending_envelope(mnesis::version!(3))
+                .event_type("selo.kel.accepted")
+                .payload(Bytes::from_static(b"invalid accepted frame"))
+                .build()?;
+            store
+                .append(&kel, Some(mnesis::version!(2)), PendingBatch::of(&invalid))
+                .await?;
+        }
+        let store = FjallStore::builder(directory.path()).open()?;
+        let device = Device::new(true);
+        let result = promote_rotation(&store, command, &device).await;
+        assert!(matches!(
+            result,
+            Err(DeliveryError::UntrustedKel(LoadKelError::Decision(
+                KelError::Wire(_)
+            )))
+        ));
+        assert!(device.promotions()?.is_empty());
+        assert!(
+            store
+                .read_stream(&receipt_stream(command), Version::INITIAL)
+                .await?
+                .try_next()
+                .await?
+                .is_none()
+        );
         Ok(())
     })
 }
