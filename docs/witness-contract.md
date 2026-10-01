@@ -45,6 +45,14 @@ decision. A later receipt from witness position 2 produces the pinned full
 frame and permits one aggregate acceptance. Position 1 need not sign; the
 threshold counts distinct valid historical witness positions.
 
+A pinned rotation replaces its only witness. The witnessed inception commits,
+then the rotation controller share and a receipt from the cut witness remain
+separate raw observations across Fjall restart. Their merged frame still
+awaits one valid receipt under the rotation's resolved witness set. A receipt
+from the added witness at position 0 assembles to the exact pinned full frame
+and permits one rotation acceptance. The old receipt cannot be carried forward
+from the predecessor's historical witness set.
+
 The assembler is bounded to 64 source frames and one mebibyte of output. It
 does not verify receipt signatures itself; `accept_candidate` is the
 authentication gate. It requires each source to have an atomic candidate and
@@ -58,7 +66,7 @@ witness material so it cannot silently drop evidence.
   bounded retry policy.
 - Witness receipt generation and dissemination, other AIDs' KEL hosting,
   witness key rotation and historical-set re-evaluation.
-- Witness-set changes, conflicting receipts, recovery and delegation after
-  restart, including historical-set re-evaluation after rotation.
+- Conflicting receipts/proposals, recovery and delegation after restart;
+  broader witness-set changes and receipt re-evaluation after recovery.
 - KAACE agreement and independent oracle/fault review, plus corrected
   published CESR adoption and the unignored wrong-key regression.

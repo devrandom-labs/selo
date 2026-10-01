@@ -8,7 +8,7 @@ from pathlib import Path
 checkout = Path(os.environ["KERIPY_CHECKOUT"]).resolve()
 sys.path.insert(0, str(checkout / "src"))
 
-from keri.core import Codens, Counter, Signer, eventing  # noqa: E402
+from keri.core import Codens, Counter, Diger, Signer, eventing  # noqa: E402
 from keri.core.serdering import SerderKERI  # noqa: E402
 from keri.kering import Kinds, Vrsn_1_0  # noqa: E402
 
@@ -96,3 +96,79 @@ for name, attachments in (
     wire = quorum.raw + attachments
     (corpus / name).write_bytes(wire)
     print(f"{name}: {len(wire)} bytes; AID {quorum.pre}; SAID {quorum.said}")
+
+# The rotation receipt indices address the resolved post-cut/add witness set.
+rotator = Signer(raw=bytes([0x62]) * 32, transferable=True)
+old_witness = Signer(raw=bytes([0x63]) * 32, transferable=False)
+new_witness = Signer(raw=bytes([0x64]) * 32, transferable=False)
+rotation_icp = eventing.incept(
+    keys=[controller.verfer.qb64],
+    ndigs=[Diger(ser=rotator.verfer.qb64b).qb64],
+    wits=[old_witness.verfer.qb64],
+    toad=1,
+    version=Vrsn_1_0,
+    kind=Kinds.json,
+)
+rotation = eventing.rotate(
+    pre=rotation_icp.pre,
+    keys=[rotator.verfer.qb64],
+    dig=rotation_icp.said,
+    sn=1,
+    ndigs=[],
+    wits=[old_witness.verfer.qb64],
+    cuts=[old_witness.verfer.qb64],
+    adds=[new_witness.verfer.qb64],
+    toad=1,
+    version=Vrsn_1_0,
+    kind=Kinds.json,
+)
+assert SerderKERI(raw=rotation.raw).said == rotation.said
+assert rotation.ked["br"] == [old_witness.verfer.qb64]
+assert rotation.ked["ba"] == [new_witness.verfer.qb64]
+
+
+def controller_attachment(signer, body):
+    signature = signer.sign(ser=body, index=0)
+    assert signer.verfer.verify(signature.raw, body)
+    return Counter(Codens.ControllerIdxSigs, count=1, version=Vrsn_1_0).qb64b + signature.qb64b
+
+
+def witness_attachment(signer, body):
+    signature = signer.sign(ser=body, index=0)
+    assert signer.verfer.verify(signature.raw, body)
+    return Counter(Codens.WitnessIdxSigs, count=1, version=Vrsn_1_0).qb64b + signature.qb64b
+
+
+for name, body, attachments in (
+    (
+        "witness-change-icp.cesr",
+        rotation_icp.raw,
+        controller_attachment(controller, rotation_icp.raw)
+        + witness_attachment(old_witness, rotation_icp.raw),
+    ),
+    (
+        "witness-change-rot-controller.cesr",
+        rotation.raw,
+        controller_attachment(rotator, rotation.raw),
+    ),
+    (
+        "witness-change-rot-old-receipt.cesr",
+        rotation.raw,
+        witness_attachment(old_witness, rotation.raw),
+    ),
+    (
+        "witness-change-rot-new-receipt.cesr",
+        rotation.raw,
+        witness_attachment(new_witness, rotation.raw),
+    ),
+    (
+        "witness-change-rot-full.cesr",
+        rotation.raw,
+        controller_attachment(rotator, rotation.raw)
+        + witness_attachment(new_witness, rotation.raw),
+    ),
+):
+    wire = body + attachments
+    (corpus / name).write_bytes(wire)
+    parsed = SerderKERI(raw=body)
+    print(f"{name}: {len(wire)} bytes; AID {parsed.pre}; SAID {parsed.said}")

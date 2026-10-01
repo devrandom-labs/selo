@@ -43,8 +43,9 @@ collection remain open.
 receipts. It keeps controller signatures and witness receipts in separate V1
 groups over the same signed body; the KERI decision checks the governing
 historical witness set and threshold when the merged frame is submitted.
-Pinned restart scenarios cover TOAD 1 and a sparse two-of-three witness
-quorum, including duplicate-receipt rejection. Remaining witness-hosting work
+Pinned restart scenarios cover TOAD 1, a sparse two-of-three witness
+quorum, duplicate-receipt rejection and a rotation that replaces its witness.
+Remaining witness-hosting work
 are in [`docs/witness-contract.md`](docs/witness-contract.md).
 
 The selected KEL path currently accepts ordinary inception, rotation and

@@ -195,6 +195,105 @@ fn sparse_witness_positions_meet_toad_two_but_duplicate_receipts_do_not()
 }
 
 #[test]
+fn changed_witness_set_uses_new_receipt_after_restart() -> Result<(), Box<dyn std::error::Error>> {
+    block_on(async {
+        let directory = tempfile::tempdir()?;
+        let aid = aid_from_wire(include_bytes!("corpus/witness-change-icp.cesr"))?;
+        let controller = CommandId::new([0xC0; 16]);
+        let old_receipt = CommandId::new([0xC1; 16]);
+        let new_receipt = CommandId::new([0xC2; 16]);
+        let old_aggregate = CommandId::new([0xC3; 16]);
+        let accepted_aggregate = CommandId::new([0xC4; 16]);
+        {
+            let store = FjallStore::builder(directory.path()).open()?;
+            assert!(matches!(
+                accept_candidate(
+                    &store,
+                    aid.clone(),
+                    CommandId::new([0xC5; 16]),
+                    include_bytes!("corpus/witness-change-icp.cesr").to_vec(),
+                    b"inception".to_vec(),
+                )
+                .await?,
+                ReceiveOutcome::Committed(_)
+            ));
+            for (command, wire) in [
+                (
+                    controller,
+                    include_bytes!("corpus/witness-change-rot-controller.cesr").as_slice(),
+                ),
+                (
+                    old_receipt,
+                    include_bytes!("corpus/witness-change-rot-old-receipt.cesr").as_slice(),
+                ),
+            ] {
+                assert!(matches!(
+                    accept_candidate(
+                        &store,
+                        aid.clone(),
+                        command,
+                        wire.to_vec(),
+                        b"evidence".to_vec()
+                    )
+                    .await,
+                    Err(ReceiveError::Decision(_))
+                ));
+            }
+        }
+        {
+            let store = FjallStore::builder(directory.path()).open()?;
+            let old_frame =
+                assemble_event_evidence(&store, &aid, &[controller, old_receipt]).await?;
+            let old_result = accept_candidate(
+                &store,
+                aid.clone(),
+                old_aggregate,
+                old_frame,
+                b"old-witness".to_vec(),
+            )
+            .await;
+            assert!(matches!(
+                old_result,
+                Err(ReceiveError::Decision(ref error))
+                    if error.disposition() == Disposition::Awaiting(EvidenceKind::WitnessReceipts { valid: 0, required: 1 })
+            ));
+            assert!(matches!(
+                accept_candidate(
+                    &store,
+                    aid.clone(),
+                    new_receipt,
+                    include_bytes!("corpus/witness-change-rot-new-receipt.cesr").to_vec(),
+                    b"new-receipt".to_vec(),
+                )
+                .await,
+                Err(ReceiveError::Decision(_))
+            ));
+            let full = assemble_event_evidence(&store, &aid, &[new_receipt, controller]).await?;
+            assert_eq!(full, include_bytes!("corpus/witness-change-rot-full.cesr"));
+            assert!(matches!(
+                accept_candidate(
+                    &store,
+                    aid.clone(),
+                    accepted_aggregate,
+                    full,
+                    b"rotation".to_vec()
+                )
+                .await?,
+                ReceiveOutcome::Committed(_)
+            ));
+            let (kel, _, _) = acceptance_streams(&aid, accepted_aggregate);
+            let accepted: Vec<_> = store
+                .read_stream(&kel, Version::INITIAL)
+                .await?
+                .try_collect()
+                .await?;
+            assert_eq!(accepted.len(), 2);
+        }
+        Ok(())
+    })
+}
+
+#[test]
 fn two_retained_controller_shares_assemble_and_accept_after_restart()
 -> Result<(), Box<dyn std::error::Error>> {
     block_on(async {
