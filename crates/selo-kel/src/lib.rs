@@ -23,7 +23,7 @@ pub use escrow::{
     PriorLogWorker, PriorWakeIndex, RedriveOutcome, observed_request_ids, pending_stream,
     receive_or_park, recover_request, redrive_prior,
 };
-pub use load::{LoadKelError, load_kel};
+pub use load::{KelReplayAudit, LoadKelError, RejectedKelFact, audit_kel, load_kel};
 pub use service::{ReceiveError, ReceiveOutcome, accept_candidate};
 pub use shares::{
     ProposalAssessmentError, ProposalCheckpointError, ProposalCheckpointStatus,

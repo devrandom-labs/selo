@@ -34,6 +34,16 @@ all-target/all-feature Clippy under `nix develop`. The actual Selo manifest
 still uses only published packages; the copy is an API compatibility probe,
 not a dependency override for release.
 
+On the direct KEL branch, `audit_kel` now uses the same validation loop as
+`load_kel` but returns the first rejected persisted envelope, its typed
+reason and the last verified storage/KERI coordinate. It is read-only; it
+neither deletes the rejected row nor advances a trusted head. A Fjall restart
+test inserts a repeated inception as an accepted schema-1 fact at storage
+version 2, then checks the exact original row, preceding sequence/SAID and
+unchanged log. The [replay audit command](kel-replay-audit.md) exports that
+first rejected row from a disposable Fjall copy. A quarantine store and
+reviewed recovery migration are still required.
+
 ## Release sequence
 
 1. Review and publish corrected CESR crate versions in dependency order.
