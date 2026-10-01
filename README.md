@@ -47,6 +47,10 @@ groups over the same signed body; the KERI decision checks the governing
 historical witness set and threshold when the merged frame is submitted.
 Pinned restart scenarios cover TOAD 1, a sparse two-of-three witness
 quorum, duplicate-receipt rejection and a rotation that replaces its witness.
+The accepted KEL projection also retains canonical snapshots by protocol
+sequence. A pinned witnessed recovery rotation supersedes two interactions
+without deleting their immutable accepted facts; Fjall restart reconstructs
+the recovered branch before accepting the next interaction.
 `ProposalWakeIndex` rebuilds a bounded body-specific source list from committed
 candidate/request facts after restart; it skips terminal malformed wire and
 requires assembly and acceptance to recheck every candidate. A cursor-driven
@@ -55,8 +59,8 @@ batches; the host still chooses when to assemble and accept. Remaining
 witness-hosting work
 are in [`docs/witness-contract.md`](docs/witness-contract.md).
 
-The selected KEL path currently accepts ordinary inception, rotation and
-interaction events. Delegated events await accepted delegator evidence and
+The selected KEL path accepts direct inception, rotation, interaction and
+same-sequence rotation recovery. Delegated events await accepted delegator evidence and
 return an awaiting disposition. The pure `KelAggregate::decide` API is for
 applications that supply their own transaction; `accept_candidate` composes
 the current direct storage path. Actor hosting, witness/escrow scheduling and

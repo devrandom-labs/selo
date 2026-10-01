@@ -1,6 +1,8 @@
 //! Authenticated KEL facts as a Mnesis aggregate.
 
-use keri::{Disposition, EvidenceKind, KeyState, KeyStateSnapshot, Rejection, Signed};
+use keri::{
+    Disposition, EvidenceKind, KeyState, KeyStateSnapshot, Rejection, SameSnVerdict, Signed,
+};
 use keri_codec::{CodecError, Deserialize, EventMessage, EventMessageError};
 use keri_events::{Identifier, KeriEvent, Said};
 use mnesis::{
@@ -45,12 +47,40 @@ struct IngestEvent {
 pub enum KelState {
     /// No accepted inception event.
     Empty,
-    /// Trusted fold of accepted event facts. Boxed to keep an empty or
-    /// corrupt aggregate root small; a fresh snapshot is allocated per
-    /// accepted KEL event while rehydrating.
-    Live(Box<KeyStateSnapshot>),
+    /// Canonical event path and snapshots, reconstructed from immutable
+    /// accepted facts. Recovery replaces the canonical suffix in this
+    /// projection while retaining every accepted fact in the store.
+    Live(Box<KelHistory>),
     /// The persisted accepted-fact sequence violates the KEL shape.
     Corrupt,
+}
+
+/// Canonical KEL path, indexed by protocol sequence number. Each entry has
+/// the accepted signed frame and the trusted snapshot after that event.
+#[derive(Debug)]
+pub struct KelHistory {
+    entries: Vec<(Vec<u8>, KeyStateSnapshot)>,
+}
+
+impl KelHistory {
+    /// Current canonical key state.
+    ///
+    /// # Panics
+    /// Only if an invalid empty history is constructed inside this crate;
+    /// `KelState::Live` always starts with an accepted inception.
+    #[must_use]
+    pub fn view(&self) -> KeyState<'_> {
+        self.entries
+            .last()
+            .expect("live history has inception")
+            .1
+            .view()
+    }
+
+    fn at(&self, sn: u128) -> Option<&(Vec<u8>, KeyStateSnapshot)> {
+        let index = usize::try_from(sn).ok()?;
+        self.entries.get(index)
+    }
 }
 
 impl AggregateState for KelState {
@@ -62,20 +92,64 @@ impl AggregateState for KelState {
 
     fn apply(self, accepted: &Self::Event) -> Self {
         match (self, &accepted.event) {
-            (Self::Empty, KeriEvent::Inception(icp)) => {
-                Self::Live(Box::new(KeyStateSnapshot::genesis(icp)))
-            }
-            (Self::Live(snapshot), KeriEvent::Rotation(_) | KeriEvent::Interaction(_)) => {
-                let view = snapshot.view();
+            (Self::Empty, KeriEvent::Inception(icp)) => Self::Live(Box::new(KelHistory {
+                entries: vec![(accepted.wire.clone(), KeyStateSnapshot::genesis(icp))],
+            })),
+            (Self::Live(mut history), KeriEvent::Rotation(_) | KeriEvent::Interaction(_)) => {
+                let view = history.view();
                 let expected = view.sn().value().checked_add(1);
                 let sn_matches = expected == Some(accepted.event.sn().value());
                 let prefix_matches = view.prefix() == accepted.event.prefix();
                 let prior_matches = event_prior(&accepted.event) == Some(view.latest_said());
                 if sn_matches && prefix_matches && prior_matches {
-                    Self::Live(Box::new((*snapshot).advance(&accepted.event)))
-                } else {
-                    Self::Corrupt
+                    let next = history
+                        .entries
+                        .last()
+                        .expect("live history has inception")
+                        .1
+                        .clone()
+                        .advance(&accepted.event);
+                    history.entries.push((accepted.wire.clone(), next));
+                    return Self::Live(history);
                 }
+                if !matches!(accepted.event, KeriEvent::Rotation(_)) {
+                    return Self::Corrupt;
+                }
+                let sn = accepted.event.sn().value();
+                let Some((recorded_wire, _)) = history.at(sn) else {
+                    return Self::Corrupt;
+                };
+                let Ok((recorded, rest)) = EventMessage::parse(recorded_wire) else {
+                    return Self::Corrupt;
+                };
+                if !rest.is_empty()
+                    || !matches!(
+                        history
+                            .view()
+                            .judge_same_sn(&accepted.event, recorded.event(), &[]),
+                        Ok(SameSnVerdict::Supersedes)
+                    )
+                {
+                    return Self::Corrupt;
+                }
+                let Some(prior_sn) = sn.checked_sub(1) else {
+                    return Self::Corrupt;
+                };
+                let Some((_, prior)) = history.at(prior_sn) else {
+                    return Self::Corrupt;
+                };
+                if prior.view().prefix() != accepted.event.prefix()
+                    || event_prior(&accepted.event) != Some(prior.view().latest_said())
+                {
+                    return Self::Corrupt;
+                }
+                let next = prior.clone().advance(&accepted.event);
+                let Ok(index) = usize::try_from(sn) else {
+                    return Self::Corrupt;
+                };
+                history.entries.truncate(index);
+                history.entries.push((accepted.wire.clone(), next));
+                Self::Live(history)
             }
             _ => Self::Corrupt,
         }
@@ -174,6 +248,12 @@ pub enum KelError {
     /// Accepted-fact replay found a corrupted sequence.
     #[error("persisted KEL accepted-fact sequence is corrupt")]
     Corrupt,
+    /// The accepted canonical event at this sequence has the same SAID.
+    #[error("event is already canonical at this sequence")]
+    Duplicate,
+    /// A different event already occupies this sequence and does not yield.
+    #[error("event conflicts with the canonical sequence")]
+    Duplicitous,
     /// A frame must contain exactly one event.
     #[error("KEL frame has trailing bytes")]
     TrailingBytes,
@@ -193,10 +273,12 @@ impl KelError {
                 Disposition::Awaiting(EvidenceKind::PriorEvents { expected_sn: 0 })
             }
             Self::MissingDelegator => Disposition::Awaiting(EvidenceKind::DelegationEvidence),
+            Self::Duplicitous => Disposition::Contested,
             Self::Wire(_)
             | Self::Body(_)
             | Self::WrongAid
             | Self::Corrupt
+            | Self::Duplicate
             | Self::TrailingBytes
             | Self::ResourceLimit => Disposition::Terminal,
         }
@@ -224,11 +306,43 @@ impl Handle<IngestEvent> for KelAggregate {
                 KeriEvent::DelegatedInception(_) => return Err(KelError::MissingDelegator),
                 _ => return Err(KelError::MissingInception),
             },
-            KelState::Live(snapshot) => {
+            KelState::Live(history) => {
                 if matches!(message.event(), KeriEvent::DelegatedRotation(_)) {
                     return Err(KelError::MissingDelegator);
                 }
-                snapshot.view().ingest(&signed)?;
+                if message.event().sn().value() <= history.view().sn().value() {
+                    let Some((recorded_wire, _)) = history.at(message.event().sn().value()) else {
+                        return Err(KelError::Corrupt);
+                    };
+                    let (recorded, rest) =
+                        EventMessage::parse(recorded_wire).map_err(|_| KelError::Corrupt)?;
+                    if !rest.is_empty() {
+                        return Err(KelError::Corrupt);
+                    }
+                    match history
+                        .view()
+                        .judge_same_sn(message.event(), recorded.event(), &[])
+                        .map_err(|_| KelError::Corrupt)?
+                    {
+                        SameSnVerdict::Supersedes => {
+                            let prior_sn = message
+                                .event()
+                                .sn()
+                                .value()
+                                .checked_sub(1)
+                                .ok_or(KelError::Corrupt)?;
+                            let (_, prior) = history.at(prior_sn).ok_or(KelError::Corrupt)?;
+                            prior.view().ingest(&signed)?;
+                        }
+                        SameSnVerdict::Duplicate => return Err(KelError::Duplicate),
+                        SameSnVerdict::Duplicitous { .. } => return Err(KelError::Duplicitous),
+                        SameSnVerdict::Yields | SameSnVerdict::Undecided => {
+                            return Err(KelError::MissingDelegator);
+                        }
+                    }
+                } else {
+                    history.view().ingest(&signed)?;
+                }
             }
             KelState::Corrupt => return Err(KelError::Corrupt),
         }
