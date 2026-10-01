@@ -40,8 +40,9 @@ reason and the last verified storage/KERI coordinate. It is read-only; it
 neither deletes the rejected row nor advances a trusted head. A Fjall restart
 test inserts a repeated inception as an accepted schema-1 fact at storage
 version 2, then checks the exact original row, preceding sequence/SAID and
-unchanged log. This gives an operator-controlled export path after corrected
-CESR adoption; it is not yet a quarantine store, CLI or recovery procedure.
+unchanged log. The [replay audit command](kel-replay-audit.md) exports that
+first rejected row from a disposable Fjall copy. A quarantine store and
+reviewed recovery migration are still required.
 
 ## Release sequence
 

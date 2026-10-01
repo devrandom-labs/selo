@@ -1,0 +1,47 @@
+# Accepted KEL replay audit and rejected-row export
+
+This procedure applies to a **stopped, disposable copy** of a Fjall store.
+Opening a Fjall directory can update database files. Never point the audit
+command at the only copy or at a live writer. The command itself only reads
+accepted facts through `audit_kel`; it never deletes, rewrites or promotes a
+fact. It reports the first row that fails current revalidation for one AID.
+
+## Capture and inspect
+
+1. Stop all writers or take a storage snapshot that guarantees a coherent
+   Fjall directory. Preserve the source snapshot as immutable evidence and
+   record its file inventory and hashes using the operator's normal backup
+   controls. Make a second disposable copy for the audit.
+2. From a build using the intended **published** CESR dependency graph, run:
+
+   ```sh
+   cargo run -p selo-kel --bin selo_kel_audit -- \
+     /path/to/disposable-store-copy \
+     '<44-character AID>' \
+     /path/outside/store/new-export-directory
+   ```
+
+   The output directory must not exist and must be outside the store copy.
+   An accepted nonempty stream prints `accepted: <AID>` and creates no export.
+   A rejected row prints its storage version and creates the export. A missing
+   AID, store read or filesystem error exits nonzero; a partly written export
+   must be discarded and retried with a fresh output directory.
+3. Preserve `payload.bin`, `event-type.txt`, optional `metadata.bin`,
+   `reason.txt` and `manifest.txt` together. The binary files hold the exact
+   bytes returned by the persisted envelope. The manifest identifies the
+   AID, storage/schema version, last verified storage/KERI coordinate, byte
+   length, BLAKE3 payload digest and metadata presence. Recalculate the
+   payload digest independently before sharing or using the artifact.
+4. Compare the source snapshot's file inventory and hashes after audit.
+   Keep the source snapshot, export, build revision and dependency lockfile
+   for review. Treat payload and metadata as sensitive identity evidence.
+
+## Recovery boundary
+
+`audit_kel` and this command are inspection tools. A rejected accepted fact
+does not become valid by moving it to another stream, and the accepted log
+must not be truncated in place. Hold delivery for the affected identity and
+retain its raw competing evidence and outgoing intent history. A reviewed
+migration must specify how to quarantine the bad row, reconstruct trusted
+state, preserve command and effect identities, and prove rollback without
+redelivery. That migration has not yet been implemented or approved.
