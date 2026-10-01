@@ -168,27 +168,37 @@ retried. Rows with no wakes advance automatically. A version-1 checkpoint
 atomically pairs the bounded source index with the acknowledged `$all` cursor.
 It refuses a pending wake batch; absent/stale snapshots replay the log and a
 corrupt current-schema snapshot fails closed. The work fact is the durable
-handoff boundary; a separate host processor must consume or re-drive it.
+handoff boundary.
 `assess_proposal_wake` can already reread its source commands, assemble the
 exact frame, check the work body's digest and classify the current pure KEL
 decision as ready, awaiting, contested or terminal without a write. A ready
-result is only a snapshot of the current head: the host must submit it through
-`accept_candidate` under a stable separate command ID, then reconcile any
-conflict or ambiguous append.
+result is only a snapshot of the current head. `consume_proposal_work` decodes
+one committed work fact, assesses its exact source list and submits a ready
+frame through `accept_candidate`. Its command ID is derived from the work key
+and wake index; the caller supplies stable intent bytes. Acceptance rechecks
+the head and reconciles conflicts or ambiguous writes. A duplicate after an
+earlier accepted work command rereads its exact marker and returns the prior
+commit. `ProposalWorkLogWorker` scans bounded `$all` rows for queued work,
+processes one fact per poll and checkpoints its cursor only after processing.
+Absent/stale cursor snapshots replay the log; corrupt current-schema state
+fails closed. A crash after acceptance but before checkpoint repeats the same
+command and finds its marker.
 The Fjall test observes one share, replays after restart, then wakes the same
-body with two source commands when the second share commits. A host still must
-subscribe, decide which proposal to pursue, trigger assembly/acceptance,
-retain signer identity as a separate durable fact,
+body with two source commands when the second share commits. It also executes
+the work reader across a Fjall restart, including replay after an accepted
+command but before its cursor checkpoint. A host still must schedule the
+reader continuously, decide which proposal to pursue, retain signer identity
+as a separate durable fact,
 enforce per-tenant quotas and coordinate participant consent/dissemination.
 Those remain A22/A29 work.
 
-These are cursor-driven committed-log pollers with optional atomic prior and
-proposal checkpoints, not a host-owned perpetual subscription. The witness
-index is not checkpointed yet. `ProposalLogWorker::poll` returns wakes for
-later host action. `record_pending` enqueues exact wakes before
-`acknowledge`, so the checkpoint cannot hide them, but no perpetual subscriber
-or work-fact consumer has been composed. An automatic readiness, acceptance
-and terminal-resolution boundary is still missing. The host does not yet
+These are cursor-driven committed-log pollers with optional atomic prior,
+proposal-source and work-consumer checkpoints, not a host-owned perpetual
+subscription. The witness index is not checkpointed yet.
+`ProposalLogWorker::poll` returns wakes for `record_pending` to enqueue before
+`acknowledge`, so its checkpoint cannot hide them. The work consumer performs
+readiness and acceptance when a host polls it, but there is no perpetual
+subscriber, durable terminal-resolution fact or retry scheduler. The host does not yet
 automatically merge partial signatures or receipts, enforce per-tenant pending
 quotas or logical deadlines, or cover delegation, TEL, credential, IPEX and
 discovery evidence. Those remain card #21/A22 work. The
