@@ -26,8 +26,9 @@ pub use escrow::{
 pub use load::{KelReplayAudit, LoadKelError, RejectedKelFact, audit_kel, load_kel};
 pub use service::{ReceiveError, ReceiveOutcome, accept_candidate};
 pub use shares::{
-    ProposalIndexError, ProposalLogWorker, ProposalWake, ProposalWakeIndex, ShareAssemblyError,
-    assemble_controller_shares, assemble_event_evidence,
+    ProposalCheckpointError, ProposalCheckpointStatus, ProposalIndexError, ProposalLogWorker,
+    ProposalWake, ProposalWakeIndex, ShareAssemblyError, assemble_controller_shares,
+    assemble_event_evidence,
 };
 pub use transaction::{
     AppendAcceptanceError, CommandId, CommandResolution, acceptance_streams, append_acceptance,

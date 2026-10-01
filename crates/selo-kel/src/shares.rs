@@ -2,6 +2,7 @@
 
 use std::collections::{BTreeSet, HashMap};
 use std::error::Error;
+use std::num::NonZeroU32;
 
 use bytes::Bytes;
 use cesr::core::counter::CounterCodeV1;
@@ -11,6 +12,7 @@ use futures::TryStreamExt;
 use keri_codec::{EventMessage, EventMessageError};
 use mnesis::Version;
 use mnesis_store::envelope::PersistedEnvelope;
+use mnesis_store::state::{Hydrated, SnapshotStore};
 use mnesis_store::{RawEventStore, StreamKey};
 use selo_naming::Aid;
 
@@ -48,7 +50,109 @@ pub enum ProposalIndexError<E: Error + Send + Sync + 'static> {
     Capacity,
 }
 
+/// Result of loading a derived proposal index/cursor checkpoint.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ProposalCheckpointStatus {
+    /// No checkpoint was saved.
+    Absent,
+    /// The stored schema differs; replay the committed log.
+    Stale { stored_schema: NonZeroU32 },
+    /// The source index and matching acknowledged cursor were restored.
+    Restored,
+}
+
+/// A proposal checkpoint must never skip an unacknowledged wake batch.
+#[derive(Debug, thiserror::Error)]
+pub enum ProposalCheckpointError<E: Error + Send + Sync + 'static> {
+    /// Snapshot adapter read or atomic state/position commit failed.
+    #[error("proposal checkpoint store failed: {0}")]
+    Store(#[source] E),
+    /// A same-schema checkpoint was malformed or exceeded configured bounds.
+    #[error("proposal checkpoint payload is corrupt")]
+    Corrupt,
+    /// No committed log row has been acknowledged yet.
+    #[error("proposal worker has no acknowledged cursor to checkpoint")]
+    NoCursor,
+    /// A wake batch still requires durable host handling and acknowledgement.
+    #[error("proposal worker has an unacknowledged wake batch")]
+    PendingWakes,
+    /// Index entry count cannot fit the version-1 encoding.
+    #[error("proposal index exceeds checkpoint encoding bounds")]
+    TooLarge,
+}
+
+fn proposal_checkpoint_id() -> StreamKey {
+    StreamKey::from_slice(b"selo/checkpoint/proposal-v1")
+}
+
 impl ProposalWakeIndex {
+    fn encode_checkpoint<E: Error + Send + Sync + 'static>(
+        &self,
+    ) -> Result<Vec<u8>, ProposalCheckpointError<E>> {
+        let mut entries: Vec<_> = self.observed.iter().collect();
+        entries.sort_unstable_by_key(|(command, _)| *command.as_bytes());
+        let count = u32::try_from(entries.len()).map_err(|_| ProposalCheckpointError::TooLarge)?;
+        let length = entries
+            .len()
+            .checked_mul(16 + 44 + 32)
+            .and_then(|length| length.checked_add(4))
+            .ok_or(ProposalCheckpointError::TooLarge)?;
+        let mut bytes = Vec::with_capacity(length);
+        bytes.extend_from_slice(&count.to_be_bytes());
+        for (command, (aid, digest)) in entries {
+            bytes.extend_from_slice(command.as_bytes());
+            bytes.extend_from_slice(aid.as_ref());
+            bytes.extend_from_slice(digest);
+        }
+        Ok(bytes)
+    }
+
+    fn decode_checkpoint<E: Error + Send + Sync + 'static>(
+        bytes: &[u8],
+        max_sources: usize,
+        max_per_aid: usize,
+    ) -> Result<Self, ProposalCheckpointError<E>> {
+        let count_bytes: [u8; 4] = bytes
+            .get(..4)
+            .ok_or(ProposalCheckpointError::Corrupt)?
+            .try_into()
+            .map_err(|_| ProposalCheckpointError::Corrupt)?;
+        let count = usize::try_from(u32::from_be_bytes(count_bytes))
+            .map_err(|_| ProposalCheckpointError::Corrupt)?;
+        let expected_length = count
+            .checked_mul(16 + 44 + 32)
+            .and_then(|length| length.checked_add(4))
+            .ok_or(ProposalCheckpointError::Corrupt)?;
+        if count > max_sources || bytes.len() != expected_length {
+            return Err(ProposalCheckpointError::Corrupt);
+        }
+        let mut index = Self::new(max_sources, max_per_aid);
+        for entry in bytes[4..].chunks_exact(16 + 44 + 32) {
+            let command: [u8; 16] = entry[..16]
+                .try_into()
+                .map_err(|_| ProposalCheckpointError::Corrupt)?;
+            let aid = Aid::new(
+                std::str::from_utf8(&entry[16..60])
+                    .map_err(|_| ProposalCheckpointError::Corrupt)?,
+            )
+            .map_err(|_| ProposalCheckpointError::Corrupt)?;
+            let digest: [u8; 32] = entry[60..]
+                .try_into()
+                .map_err(|_| ProposalCheckpointError::Corrupt)?;
+            let aid_count = index.per_aid.get(&aid).copied().unwrap_or(0);
+            if aid_count >= max_per_aid
+                || index
+                    .observed
+                    .insert(CommandId::new(command), (aid.clone(), digest))
+                    .is_some()
+            {
+                return Err(ProposalCheckpointError::Corrupt);
+            }
+            index.per_aid.insert(aid, aid_count + 1);
+        }
+        Ok(index)
+    }
+
     /// Create an empty live index with explicit global and per-AID bounds.
     #[must_use]
     pub fn new(max_sources: usize, max_per_aid: usize) -> Self {
@@ -256,6 +360,64 @@ impl<P: Copy> ProposalLogWorker<P> {
             });
         }
         wakes
+    }
+}
+
+impl<P: mnesis_store::AllPosition + Copy + Send> ProposalLogWorker<P> {
+    /// Restore an atomically paired source index and acknowledged `$all`
+    /// cursor. Absent/stale schema starts full replay; corrupt same-schema
+    /// bytes fail closed because their cursor could hide source facts.
+    ///
+    /// # Errors
+    /// Returns snapshot read or payload errors.
+    pub async fn restore_checkpoint<S: SnapshotStore<Vec<u8>, P>>(
+        store: &S,
+        max_sources: usize,
+        max_per_aid: usize,
+    ) -> Result<(Self, ProposalCheckpointStatus), ProposalCheckpointError<S::Error>> {
+        match store
+            .hydrate(&proposal_checkpoint_id(), NonZeroU32::MIN)
+            .await
+            .map_err(ProposalCheckpointError::Store)?
+        {
+            Hydrated::Absent => Ok((
+                Self::new(max_sources, max_per_aid),
+                ProposalCheckpointStatus::Absent,
+            )),
+            Hydrated::Stale { stored_schema } => Ok((
+                Self::new(max_sources, max_per_aid),
+                ProposalCheckpointStatus::Stale { stored_schema },
+            )),
+            Hydrated::Found { position, state } => Ok((
+                Self {
+                    cursor: Some(position),
+                    index: ProposalWakeIndex::decode_checkpoint(&state, max_sources, max_per_aid)?,
+                    pending: None,
+                },
+                ProposalCheckpointStatus::Restored,
+            )),
+        }
+    }
+
+    /// Save the index with its acknowledged cursor. The caller must first
+    /// persist handling for every wake before calling `acknowledge`; this
+    /// method refuses a still-pending batch. One worker owns this checkpoint.
+    ///
+    /// # Errors
+    /// Returns missing cursor, pending wakes, encoding or store errors.
+    pub async fn checkpoint<S: SnapshotStore<Vec<u8>, P>>(
+        &self,
+        store: &S,
+    ) -> Result<(), ProposalCheckpointError<S::Error>> {
+        if self.pending.is_some() {
+            return Err(ProposalCheckpointError::PendingWakes);
+        }
+        let cursor = self.cursor.ok_or(ProposalCheckpointError::NoCursor)?;
+        let state = self.index.encode_checkpoint()?;
+        store
+            .commit(&proposal_checkpoint_id(), NonZeroU32::MIN, cursor, &state)
+            .await
+            .map_err(ProposalCheckpointError::Store)
     }
 }
 
