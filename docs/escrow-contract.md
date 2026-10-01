@@ -186,7 +186,10 @@ command and finds its marker.
 The Fjall test observes one share, replays after restart, then wakes the same
 body with two source commands when the second share commits. It also executes
 the work reader across a Fjall restart, including replay after an accepted
-command but before its cursor checkpoint. A host still must schedule the
+command but before its cursor checkpoint. A second Fjall transcript uses a
+controller-only witnessed inception, then a delayed witness receipt after
+restart; the same work reader moves from awaiting a receipt to accepted and
+reconciles the accepted command on another restart. A host still must schedule the
 reader continuously, decide which proposal to pursue, retain signer identity
 as a separate durable fact,
 enforce per-tenant quotas and coordinate participant consent/dissemination.
