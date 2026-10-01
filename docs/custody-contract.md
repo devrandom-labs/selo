@@ -64,3 +64,9 @@ idempotent receipt. A forged outbox plus receipt cannot bypass the accepted
 command-marker check. These tests do not yet prove a real hardware/remote signer,
 encrypted backup/recovery, or ambiguous device acknowledgement. Those remain
 card #24 acceptance work.
+
+The fault harness also injects a rotation acceptance failure before commit and
+a committed acceptance whose reply is lost. Neither case calls the device
+during submission. The former has no promotion intent and cannot advance the
+device; the latter reconciles the command marker and permits one later
+promotion. Device acknowledgement loss remains a separate open case.
