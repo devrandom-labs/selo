@@ -516,7 +516,7 @@ fn proposal_checkpoint_replays_stale_schema_and_rejects_corrupt_current_schema()
         SnapshotStore::<Vec<u8>, GlobalSeq>::commit(
             &store,
             &id,
-            NonZeroU32::new(2).unwrap(),
+            NonZeroU32::MIN,
             GlobalSeq::INITIAL,
             &vec![0xff],
         )
@@ -526,7 +526,7 @@ fn proposal_checkpoint_replays_stale_schema_and_rejects_corrupt_current_schema()
         assert_eq!(
             status,
             ProposalCheckpointStatus::Stale {
-                stored_schema: NonZeroU32::new(2).unwrap()
+                stored_schema: NonZeroU32::MIN
             }
         );
         assert_eq!(worker.cursor(), None);
@@ -536,7 +536,7 @@ fn proposal_checkpoint_replays_stale_schema_and_rejects_corrupt_current_schema()
         SnapshotStore::<Vec<u8>, GlobalSeq>::commit(
             &store,
             &id,
-            NonZeroU32::MIN,
+            NonZeroU32::new(2).unwrap(),
             GlobalSeq::INITIAL,
             &vec![0xff],
         )
@@ -707,6 +707,88 @@ fn delayed_witness_receipt_assembles_after_restart_before_acceptance()
                 .try_collect()
                 .await?;
             assert_eq!(accepted.len(), 1);
+        }
+        Ok(())
+    })
+}
+
+#[test]
+fn claimed_witness_positions_survive_proposal_checkpoint() -> Result<(), Box<dyn std::error::Error>>
+{
+    block_on(async {
+        let directory = tempfile::tempdir()?;
+        let controller_wire = include_bytes!("corpus/witness-quorum-controller.cesr");
+        let (message, _) = EventMessage::parse(controller_wire)?;
+        let aid = aid_from_wire(controller_wire)?;
+        let controller = CommandId::new([0x91; 16]);
+        let first = CommandId::new([0x92; 16]);
+        let second = CommandId::new([0x93; 16]);
+        {
+            let store = FjallStore::builder(directory.path()).open()?;
+            for (command, wire) in [
+                (controller, controller_wire.as_slice()),
+                (
+                    first,
+                    include_bytes!("corpus/witness-quorum-receipt-0.cesr").as_slice(),
+                ),
+                (
+                    second,
+                    include_bytes!("corpus/witness-quorum-receipt-2.cesr").as_slice(),
+                ),
+            ] {
+                assert!(matches!(
+                    accept_candidate(
+                        &store,
+                        aid.clone(),
+                        command,
+                        wire.to_vec(),
+                        b"probe".to_vec()
+                    )
+                    .await,
+                    Err(ReceiveError::Decision(_))
+                ));
+            }
+            let mut worker = ProposalLogWorker::<GlobalSeq>::new(3, 3);
+            assert_eq!(worker.poll(&store, 32).await?.len(), 3);
+            assert_eq!(
+                worker
+                    .index()
+                    .claimed_witness_sources_for(&aid, message.body(), 0),
+                vec![first]
+            );
+            assert_eq!(
+                worker
+                    .index()
+                    .claimed_witness_sources_for(&aid, message.body(), 2),
+                vec![second]
+            );
+            assert!(worker.record_pending(&store).await?);
+            assert!(worker.acknowledge());
+            worker.checkpoint(&store).await?;
+        }
+        {
+            let store = FjallStore::builder(directory.path()).open()?;
+            let (worker, status) =
+                ProposalLogWorker::<GlobalSeq>::restore_checkpoint(&store, 3, 3).await?;
+            assert_eq!(status, ProposalCheckpointStatus::Restored);
+            assert_eq!(
+                worker
+                    .index()
+                    .claimed_witness_sources_for(&aid, message.body(), 0),
+                vec![first]
+            );
+            assert_eq!(
+                worker
+                    .index()
+                    .claimed_witness_sources_for(&aid, message.body(), 1),
+                Vec::<CommandId>::new()
+            );
+            assert_eq!(
+                worker
+                    .index()
+                    .claimed_witness_sources_for(&aid, message.body(), 2),
+                vec![second]
+            );
         }
         Ok(())
     })

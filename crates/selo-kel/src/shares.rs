@@ -28,12 +28,15 @@ use crate::{
 
 const MAX_SHARE_FRAMES: usize = 64;
 const MAX_ASSEMBLED_BYTES: usize = 1_048_576;
+const MAX_CLAIMED_POSITIONS_PER_SOURCE: usize = 1_024;
+const PROPOSAL_CHECKPOINT_SCHEMA: NonZeroU32 = NonZeroU32::new(2).expect("nonzero schema");
 
 /// Bounded, rebuildable hint index for immutable candidate/request facts.
 /// Each lookup is keyed by AID and the exact serialized event body; assembly
 /// and ordinary KERI acceptance still re-read and authenticate the sources.
 pub struct ProposalWakeIndex {
     observed: HashMap<CommandId, (Aid, [u8; 32])>,
+    claimed_positions: HashMap<CommandId, Vec<u32>>,
     per_aid: HashMap<Aid, usize>,
     max_sources: usize,
     max_per_aid: usize,
@@ -615,17 +618,37 @@ impl ProposalWakeIndex {
         let mut entries: Vec<_> = self.observed.iter().collect();
         entries.sort_unstable_by_key(|(command, _)| *command.as_bytes());
         let count = u32::try_from(entries.len()).map_err(|_| ProposalCheckpointError::TooLarge)?;
-        let length = entries
-            .len()
-            .checked_mul(16 + 44 + 32)
-            .and_then(|length| length.checked_add(4))
-            .ok_or(ProposalCheckpointError::TooLarge)?;
+        let length = entries.iter().try_fold(4usize, |length, (command, _)| {
+            let positions = self
+                .claimed_positions
+                .get(command)
+                .ok_or(ProposalCheckpointError::Corrupt)?;
+            length
+                .checked_add(16 + 44 + 32 + 4)
+                .and_then(|length| {
+                    positions
+                        .len()
+                        .checked_mul(4)
+                        .and_then(|size| length.checked_add(size))
+                })
+                .ok_or(ProposalCheckpointError::TooLarge)
+        })?;
         let mut bytes = Vec::with_capacity(length);
         bytes.extend_from_slice(&count.to_be_bytes());
         for (command, (aid, digest)) in entries {
             bytes.extend_from_slice(command.as_bytes());
             bytes.extend_from_slice(aid.as_ref());
             bytes.extend_from_slice(digest);
+            let positions = self
+                .claimed_positions
+                .get(command)
+                .ok_or(ProposalCheckpointError::Corrupt)?;
+            let count =
+                u32::try_from(positions.len()).map_err(|_| ProposalCheckpointError::TooLarge)?;
+            bytes.extend_from_slice(&count.to_be_bytes());
+            for position in positions {
+                bytes.extend_from_slice(&position.to_be_bytes());
+            }
         }
         Ok(bytes)
     }
@@ -642,15 +665,16 @@ impl ProposalWakeIndex {
             .map_err(|_| ProposalCheckpointError::Corrupt)?;
         let count = usize::try_from(u32::from_be_bytes(count_bytes))
             .map_err(|_| ProposalCheckpointError::Corrupt)?;
-        let expected_length = count
-            .checked_mul(16 + 44 + 32)
-            .and_then(|length| length.checked_add(4))
-            .ok_or(ProposalCheckpointError::Corrupt)?;
-        if count > max_sources || bytes.len() != expected_length {
+        if count > max_sources {
             return Err(ProposalCheckpointError::Corrupt);
         }
         let mut index = Self::new(max_sources, max_per_aid);
-        for entry in bytes[4..].chunks_exact(16 + 44 + 32) {
+        let mut remaining = &bytes[4..];
+        for _ in 0..count {
+            let entry = remaining
+                .get(..16 + 44 + 32 + 4)
+                .ok_or(ProposalCheckpointError::Corrupt)?;
+            remaining = &remaining[16 + 44 + 32 + 4..];
             let command: [u8; 16] = entry[..16]
                 .try_into()
                 .map_err(|_| ProposalCheckpointError::Corrupt)?;
@@ -659,9 +683,41 @@ impl ProposalWakeIndex {
                     .map_err(|_| ProposalCheckpointError::Corrupt)?,
             )
             .map_err(|_| ProposalCheckpointError::Corrupt)?;
-            let digest: [u8; 32] = entry[60..]
+            let digest: [u8; 32] = entry[60..92]
                 .try_into()
                 .map_err(|_| ProposalCheckpointError::Corrupt)?;
+            let position_count = u32::from_be_bytes(
+                entry[92..96]
+                    .try_into()
+                    .map_err(|_| ProposalCheckpointError::Corrupt)?,
+            );
+            let position_count =
+                usize::try_from(position_count).map_err(|_| ProposalCheckpointError::Corrupt)?;
+            if position_count > MAX_CLAIMED_POSITIONS_PER_SOURCE {
+                return Err(ProposalCheckpointError::Corrupt);
+            }
+            let position_bytes = position_count
+                .checked_mul(4)
+                .ok_or(ProposalCheckpointError::Corrupt)?;
+            let encoded_positions = remaining
+                .get(..position_bytes)
+                .ok_or(ProposalCheckpointError::Corrupt)?;
+            remaining = &remaining[position_bytes..];
+            let mut positions = Vec::with_capacity(position_count);
+            for encoded in encoded_positions.chunks_exact(4) {
+                let position = u32::from_be_bytes(
+                    encoded
+                        .try_into()
+                        .map_err(|_| ProposalCheckpointError::Corrupt)?,
+                );
+                if positions
+                    .last()
+                    .is_some_and(|previous| *previous >= position)
+                {
+                    return Err(ProposalCheckpointError::Corrupt);
+                }
+                positions.push(position);
+            }
             let aid_count = index.per_aid.get(&aid).copied().unwrap_or(0);
             if aid_count >= max_per_aid
                 || index
@@ -671,7 +727,13 @@ impl ProposalWakeIndex {
             {
                 return Err(ProposalCheckpointError::Corrupt);
             }
+            index
+                .claimed_positions
+                .insert(CommandId::new(command), positions);
             index.per_aid.insert(aid, aid_count + 1);
+        }
+        if !remaining.is_empty() {
+            return Err(ProposalCheckpointError::Corrupt);
         }
         Ok(index)
     }
@@ -681,6 +743,7 @@ impl ProposalWakeIndex {
     pub fn new(max_sources: usize, max_per_aid: usize) -> Self {
         Self {
             observed: HashMap::new(),
+            claimed_positions: HashMap::new(),
             per_aid: HashMap::new(),
             max_sources,
             max_per_aid,
@@ -769,6 +832,12 @@ impl ProposalWakeIndex {
             return Ok(false);
         }
         let digest = *blake3::hash(message.body()).as_bytes();
+        let mut positions: Vec<_> = message.wigs().iter().map(cesr::Siger::index).collect();
+        positions.sort_unstable();
+        positions.dedup();
+        if positions.len() > MAX_CLAIMED_POSITIONS_PER_SOURCE {
+            return Err(ProposalIndexError::Capacity);
+        }
         if let Some(existing) = self.observed.get(&command) {
             return if existing == &(aid, digest) {
                 Ok(false)
@@ -781,6 +850,7 @@ impl ProposalWakeIndex {
             return Err(ProposalIndexError::Capacity);
         }
         self.observed.insert(command, (aid.clone(), digest));
+        self.claimed_positions.insert(command, positions);
         self.per_aid.insert(aid, aid_count + 1);
         Ok(true)
     }
@@ -792,6 +862,34 @@ impl ProposalWakeIndex {
     pub fn sources_for(&self, aid: &Aid, body: &[u8]) -> Vec<CommandId> {
         let digest = *blake3::hash(body).as_bytes();
         self.sources_for_digest(aid, digest)
+    }
+
+    /// Commands claiming this witness position for the exact event body.
+    /// This is only a bounded wake hint: the KERI fold must authenticate the
+    /// signature against the governing historical witness set.
+    #[must_use]
+    pub fn claimed_witness_sources_for(
+        &self,
+        aid: &Aid,
+        body: &[u8],
+        position: u32,
+    ) -> Vec<CommandId> {
+        let digest = *blake3::hash(body).as_bytes();
+        let mut matches: Vec<_> = self
+            .observed
+            .iter()
+            .filter_map(|(command, (owner, candidate))| {
+                (owner == aid
+                    && *candidate == digest
+                    && self
+                        .claimed_positions
+                        .get(command)
+                        .is_some_and(|positions| positions.binary_search(&position).is_ok()))
+                .then_some(*command)
+            })
+            .collect();
+        matches.sort_unstable_by_key(|command| *command.as_bytes());
+        matches
     }
 
     fn sources_for_digest(&self, aid: &Aid, digest: [u8; 32]) -> Vec<CommandId> {
@@ -965,7 +1063,7 @@ impl<P: mnesis_store::AllPosition + Copy + Send> ProposalLogWorker<P> {
         max_per_aid: usize,
     ) -> Result<(Self, ProposalCheckpointStatus), ProposalCheckpointError<S::Error>> {
         match store
-            .hydrate(&proposal_checkpoint_id(), NonZeroU32::MIN)
+            .hydrate(&proposal_checkpoint_id(), PROPOSAL_CHECKPOINT_SCHEMA)
             .await
             .map_err(ProposalCheckpointError::Store)?
         {
@@ -1004,7 +1102,12 @@ impl<P: mnesis_store::AllPosition + Copy + Send> ProposalLogWorker<P> {
         let cursor = self.cursor.ok_or(ProposalCheckpointError::NoCursor)?;
         let state = self.index.encode_checkpoint()?;
         store
-            .commit(&proposal_checkpoint_id(), NonZeroU32::MIN, cursor, &state)
+            .commit(
+                &proposal_checkpoint_id(),
+                PROPOSAL_CHECKPOINT_SCHEMA,
+                cursor,
+                &state,
+            )
             .await
             .map_err(ProposalCheckpointError::Store)
     }
