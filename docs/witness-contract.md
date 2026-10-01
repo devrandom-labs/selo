@@ -37,6 +37,14 @@ bytes match the pinned full frame. A correctly signed receipt from an
 unrelated key at witness index 0 still leaves the decision awaiting a valid
 receipt; its raw candidate remains available for audit.
 
+A second pinned inception declares three witnesses and TOAD 2. Controller
+evidence and the first receipt are committed before Fjall restart. Repeating
+that receipt under the same source command yields one deduplicated witness
+position and an exact `Awaiting(WitnessReceipts { valid: 1, required: 2 })`
+decision. A later receipt from witness position 2 produces the pinned full
+frame and permits one aggregate acceptance. Position 1 need not sign; the
+threshold counts distinct valid historical witness positions.
+
 The assembler is bounded to 64 source frames and one mebibyte of output. It
 does not verify receipt signatures itself; `accept_candidate` is the
 authentication gate. It requires each source to have an atomic candidate and
@@ -50,7 +58,7 @@ witness material so it cannot silently drop evidence.
   bounded retry policy.
 - Witness receipt generation and dissemination, other AIDs' KEL hosting,
   witness key rotation and historical-set re-evaluation.
-- Threshold greater than one, duplicate/noncontiguous witness positions,
-  delayed and conflicting receipts, recovery and delegation after restart.
+- Witness-set changes, conflicting receipts, recovery and delegation after
+  restart, including historical-set re-evaluation after rotation.
 - KAACE agreement and independent oracle/fault review, plus corrected
   published CESR adoption and the unignored wrong-key regression.

@@ -110,6 +110,91 @@ fn delayed_witness_receipt_assembles_after_restart_before_acceptance()
 }
 
 #[test]
+fn sparse_witness_positions_meet_toad_two_but_duplicate_receipts_do_not()
+-> Result<(), Box<dyn std::error::Error>> {
+    block_on(async {
+        let directory = tempfile::tempdir()?;
+        let aid = aid_from_wire(include_bytes!("corpus/witness-quorum-full.cesr"))?;
+        let controller = CommandId::new([0xB5; 16]);
+        let receipt_zero = CommandId::new([0xB6; 16]);
+        let receipt_two = CommandId::new([0xB7; 16]);
+        let incomplete = CommandId::new([0xB8; 16]);
+        let aggregate = CommandId::new([0xB9; 16]);
+        {
+            let store = FjallStore::builder(directory.path()).open()?;
+            for (command, wire) in [
+                (
+                    controller,
+                    include_bytes!("corpus/witness-quorum-controller.cesr").as_slice(),
+                ),
+                (
+                    receipt_zero,
+                    include_bytes!("corpus/witness-quorum-receipt-0.cesr").as_slice(),
+                ),
+            ] {
+                assert!(matches!(
+                    accept_candidate(
+                        &store,
+                        aid.clone(),
+                        command,
+                        wire.to_vec(),
+                        b"observation".to_vec()
+                    )
+                    .await,
+                    Err(ReceiveError::Decision(_))
+                ));
+            }
+        }
+        {
+            let store = FjallStore::builder(directory.path()).open()?;
+            let repeated =
+                assemble_event_evidence(&store, &aid, &[controller, receipt_zero, receipt_zero])
+                    .await?;
+            let rejected = accept_candidate(
+                &store,
+                aid.clone(),
+                incomplete,
+                repeated,
+                b"incomplete".to_vec(),
+            )
+            .await;
+            assert!(matches!(
+                rejected,
+                Err(ReceiveError::Decision(ref error))
+                    if error.disposition() == Disposition::Awaiting(EvidenceKind::WitnessReceipts { valid: 1, required: 2 })
+            ));
+            assert!(matches!(
+                accept_candidate(
+                    &store,
+                    aid.clone(),
+                    receipt_two,
+                    include_bytes!("corpus/witness-quorum-receipt-2.cesr").to_vec(),
+                    b"receipt-two".to_vec(),
+                )
+                .await,
+                Err(ReceiveError::Decision(_))
+            ));
+            let full =
+                assemble_event_evidence(&store, &aid, &[receipt_two, controller, receipt_zero])
+                    .await?;
+            assert_eq!(full, include_bytes!("corpus/witness-quorum-full.cesr"));
+            assert!(matches!(
+                accept_candidate(&store, aid.clone(), aggregate, full, b"publish".to_vec()).await?,
+                ReceiveOutcome::Committed(_)
+            ));
+            let (kel, _, _) = acceptance_streams(&aid, aggregate);
+            let accepted: Vec<_> = store
+                .read_stream(&kel, Version::INITIAL)
+                .await?
+                .try_collect()
+                .await?;
+            assert_eq!(accepted.len(), 1);
+        }
+        Ok(())
+    })
+}
+
+#[test]
 fn two_retained_controller_shares_assemble_and_accept_after_restart()
 -> Result<(), Box<dyn std::error::Error>> {
     block_on(async {
