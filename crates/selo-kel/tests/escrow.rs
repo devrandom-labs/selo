@@ -8,13 +8,17 @@ use mnesis::Version;
 use mnesis_fjall::{FjallStore, GlobalSeq};
 use mnesis_store::envelope::{PendingBatch, pending_envelope};
 use mnesis_store::state::SnapshotStore;
-use mnesis_store::{RawEventStore, StreamKey};
+use mnesis_store::{RawEventStore, SchemaVersion, StreamKey};
 use selo_kel::{
     CommandId, EscrowError, EscrowOutcome, PriorCheckpointError, PriorCheckpointStatus,
-    PriorLogWorker, PriorWakeIndex, ProposalIndexError, ProposalLogWorker, ProposalWakeIndex,
-    ReceiveError, ReceiveOutcome, RedriveOutcome, ShareAssemblyError, accept_candidate,
-    acceptance_streams, assemble_controller_shares, assemble_event_evidence, observed_request_ids,
-    pending_stream, receive_or_park, record_candidate, recover_request, redrive_prior,
+    PriorLogWorker, PriorWakeIndex, ProposalAssessmentError, ProposalCheckpointError,
+    ProposalCheckpointStatus, ProposalConsumeError, ProposalIndexError, ProposalLogWorker,
+    ProposalReadiness, ProposalWake, ProposalWakeIndex, ProposalWorkDecodeError,
+    ProposalWorkLogError, ProposalWorkLogWorker, ProposalWorkOutcome, ReceiveError, ReceiveOutcome,
+    RedriveOutcome, ShareAssemblyError, accept_candidate, acceptance_streams,
+    assemble_controller_shares, assemble_event_evidence, assess_proposal_wake,
+    consume_proposal_work, decode_proposal_work, observed_request_ids, pending_stream,
+    receive_or_park, record_candidate, recover_request, redrive_prior,
 };
 use selo_naming::Aid;
 use std::num::NonZeroU32;
@@ -72,6 +76,159 @@ async fn observe_rejected_candidate(
     Ok(())
 }
 
+async fn checkpoint_recorded_proposal_batch(
+    worker: &mut ProposalLogWorker<GlobalSeq>,
+    store: &FjallStore,
+    wakes: &[ProposalWake],
+) -> Result<(), Box<dyn std::error::Error>> {
+    assert!(!worker.acknowledge());
+    assert!(matches!(
+        worker.checkpoint(store).await,
+        Err(ProposalCheckpointError::PendingWakes)
+    ));
+    assert!(worker.record_pending(store).await?);
+    let mut retry = ProposalLogWorker::new(2, 2);
+    assert_eq!(retry.poll(store, 32).await?.as_slice(), wakes);
+    assert!(retry.record_pending(store).await?);
+    assert!(retry.acknowledge());
+    assert!(worker.acknowledge());
+    assert!(worker.poll(store, 32).await?.is_empty());
+    worker.checkpoint(store).await?;
+    Ok(())
+}
+
+async fn assert_recorded_proposal_work(
+    store: &FjallStore,
+    first: CommandId,
+    last_wakes: &[ProposalWake],
+) -> Result<(), Box<dyn std::error::Error>> {
+    let rows: Vec<_> = store.read_all(None).await?.try_collect().await?;
+    let work: Vec<_> = rows
+        .iter()
+        .filter(|(_, _, row)| row.event_type() == "selo.proposal.work")
+        .collect();
+    assert_eq!(work.len(), 2);
+    assert_eq!(
+        decode_proposal_work(&work[0].1, &work[0].2, 1, 2)?[0].sources,
+        vec![first]
+    );
+    assert_eq!(
+        decode_proposal_work(&work[1].1, &work[1].2, 1, 2)?.as_slice(),
+        last_wakes
+    );
+    assert!(matches!(
+        decode_proposal_work(&work[1].1, &work[1].2, 1, 1),
+        Err(ProposalWorkDecodeError::Capacity)
+    ));
+    assert!(matches!(
+        decode_proposal_work(
+            &StreamKey::from_slice(b"selo/proposal/work/other"),
+            &work[1].2,
+            1,
+            2
+        ),
+        Err(ProposalWorkDecodeError::WrongStream)
+    ));
+    Ok(())
+}
+
+async fn assert_partial_proposal_awaits_signatures(
+    store: &FjallStore,
+    wake: &ProposalWake,
+) -> Result<(), Box<dyn std::error::Error>> {
+    assert!(matches!(
+        assess_proposal_wake(store, wake).await?,
+        ProposalReadiness::Rejected {
+            disposition: Disposition::Awaiting(EvidenceKind::Signatures),
+            ..
+        }
+    ));
+    let mut wrong_body = wake.clone();
+    wrong_body.body_digest[0] ^= 1;
+    assert!(matches!(
+        assess_proposal_wake(store, &wrong_body).await,
+        Err(ProposalAssessmentError::WrongBodyDigest)
+    ));
+    Ok(())
+}
+
+async fn assert_accepted_proposal_is_no_longer_ready(
+    store: &FjallStore,
+    wake: &ProposalWake,
+) -> Result<(), Box<dyn std::error::Error>> {
+    assert!(matches!(
+        assess_proposal_wake(store, wake).await?,
+        ProposalReadiness::Rejected {
+            disposition: Disposition::Terminal,
+            reason: selo_kel::KelError::Duplicate,
+        }
+    ));
+    Ok(())
+}
+
+async fn accept_recorded_complete_proposal(
+    store: &FjallStore,
+    aid: &Aid,
+    body: &[u8],
+    digest: [u8; 32],
+    first: CommandId,
+    second: CommandId,
+) -> Result<(), Box<dyn std::error::Error>> {
+    let (mut worker, status) =
+        ProposalLogWorker::<GlobalSeq>::restore_checkpoint(store, 2, 2).await?;
+    assert_eq!(status, ProposalCheckpointStatus::Restored);
+    assert_eq!(worker.index().sources_for(aid, body), vec![first]);
+    assert!(worker.poll(store, 32).await?.is_empty());
+    assert!(matches!(
+        accept_candidate(
+            store,
+            aid.clone(),
+            second,
+            include_bytes!("corpus/multisig-icp-share-1.cesr").to_vec(),
+            b"second".to_vec(),
+        )
+        .await,
+        Err(ReceiveError::Decision(_))
+    ));
+    let wakes = worker.poll(store, 32).await?;
+    assert_eq!(wakes.len(), 1);
+    assert_eq!(wakes[0].body_digest, digest);
+    assert_eq!(wakes[0].sources, vec![first, second]);
+    let ProposalReadiness::Ready(full) = assess_proposal_wake(store, &wakes[0]).await? else {
+        return Err("complete proposal was not ready".into());
+    };
+    assert_eq!(full, include_bytes!("corpus/multisig-icp-full.cesr"));
+    assert!(worker.record_pending(store).await?);
+    let rows: Vec<_> = store.read_all(None).await?.try_collect().await?;
+    let (_, key, work) = rows
+        .iter()
+        .filter(|(_, _, row)| row.event_type() == "selo.proposal.work")
+        .last()
+        .unwrap();
+    let (mut consumer, status) =
+        ProposalWorkLogWorker::<GlobalSeq>::restore_checkpoint(store).await?;
+    assert_eq!(status, ProposalCheckpointStatus::Restored);
+    assert!(matches!(
+        consumer.poll(store, 32, 1, 2, b"publish").await?,
+        Some(outcomes) if matches!(outcomes.as_slice(), [ProposalWorkOutcome::Accepted(ReceiveOutcome::Committed(_))])
+    ));
+    assert!(matches!(
+        consume_proposal_work(store, key, work, 1, 2, b"publish")
+            .await?
+            .as_slice(),
+        [ProposalWorkOutcome::Accepted(
+            ReceiveOutcome::PreviouslyCommitted
+        )]
+    ));
+    // Drop the consumer before its cursor commit to simulate a crash.
+    assert_accepted_proposal_is_no_longer_ready(store, &wakes[0]).await?;
+    assert!(worker.acknowledge());
+    worker.checkpoint(store).await?;
+    assert!(!worker.acknowledge());
+    assert_recorded_proposal_work(store, first, &wakes).await?;
+    Ok(())
+}
+
 #[test]
 fn proposal_log_worker_wakes_exact_body_when_second_share_arrives_after_restart()
 -> Result<(), Box<dyn std::error::Error>> {
@@ -107,7 +264,9 @@ fn proposal_log_worker_wakes_exact_body_when_second_share_arrives_after_restart(
                 .await,
                 Err(ReceiveError::Decision(_))
             ));
-            let mut worker = ProposalLogWorker::new(2, 2);
+            let (mut worker, status) =
+                ProposalLogWorker::<GlobalSeq>::restore_checkpoint(&store, 2, 2).await?;
+            assert_eq!(status, ProposalCheckpointStatus::Absent);
             assert!(matches!(
                 worker.poll(&store, 0).await,
                 Err(ProposalIndexError::ScanLimit)
@@ -118,41 +277,274 @@ fn proposal_log_worker_wakes_exact_body_when_second_share_arrives_after_restart(
             assert_eq!(wakes[0].aid, aid);
             assert_eq!(wakes[0].body_digest, digest);
             assert_eq!(wakes[0].sources, vec![first]);
-            assert!(worker.poll(&store, 32).await?.is_empty());
+            assert_partial_proposal_awaits_signatures(&store, &wakes[0]).await?;
+            assert_eq!(worker.poll(&store, 32).await?, wakes);
+            checkpoint_recorded_proposal_batch(&mut worker, &store, &wakes).await?;
+            let (mut consumer, status) =
+                ProposalWorkLogWorker::<GlobalSeq>::restore_checkpoint(&store).await?;
+            assert_eq!(status, ProposalCheckpointStatus::Absent);
+            assert!(matches!(
+                consumer.poll(&store, 32, 1, 2, b"publish").await?,
+                Some(outcomes) if matches!(outcomes.as_slice(), [ProposalWorkOutcome::Deferred {
+                    disposition: Disposition::Awaiting(EvidenceKind::Signatures),
+                    ..
+                }])
+            ));
+            consumer.checkpoint(&store).await?;
         }
         {
             let store = FjallStore::builder(directory.path()).open()?;
-            let mut worker = ProposalLogWorker::new(2, 2);
-            assert_eq!(worker.poll(&store, 32).await?[0].sources, vec![first]);
+            accept_recorded_complete_proposal(&store, &aid, message.body(), digest, first, second)
+                .await?;
+        }
+        {
+            let store = FjallStore::builder(directory.path()).open()?;
+            let (mut consumer, status) =
+                ProposalWorkLogWorker::<GlobalSeq>::restore_checkpoint(&store).await?;
+            assert_eq!(status, ProposalCheckpointStatus::Restored);
+            assert!(matches!(
+                consumer.poll(&store, 32, 1, 2, b"publish").await?,
+                Some(outcomes) if matches!(outcomes.as_slice(), [ProposalWorkOutcome::Accepted(ReceiveOutcome::PreviouslyCommitted)])
+            ));
+            consumer.checkpoint(&store).await?;
+            assert!(consumer.poll(&store, 32, 1, 2, b"publish").await?.is_none());
+        }
+        Ok(())
+    })
+}
+
+#[test]
+fn proposal_work_consumer_accepts_delayed_witness_receipt_after_restart()
+-> Result<(), Box<dyn std::error::Error>> {
+    block_on(async {
+        let directory = tempfile::tempdir()?;
+        let controller_wire = include_bytes!("corpus/witness-icp-controller.cesr");
+        let (message, _) = EventMessage::parse(controller_wire)?;
+        let aid = aid_from_wire(controller_wire)?;
+        let controller = CommandId::new([0xC0; 16]);
+        let witness = CommandId::new([0xC1; 16]);
+        {
+            let store = FjallStore::builder(directory.path()).open()?;
             assert!(matches!(
                 accept_candidate(
                     &store,
                     aid.clone(),
-                    second,
-                    include_bytes!("corpus/multisig-icp-share-1.cesr").to_vec(),
-                    b"second".to_vec(),
+                    controller,
+                    controller_wire.to_vec(),
+                    b"controller".to_vec(),
                 )
                 .await,
                 Err(ReceiveError::Decision(_))
             ));
-            let wakes = worker.poll(&store, 32).await?;
+            let mut source = ProposalLogWorker::<GlobalSeq>::new(2, 2);
+            let wakes = source.poll(&store, 32).await?;
             assert_eq!(wakes.len(), 1);
-            assert_eq!(wakes[0].body_digest, digest);
-            assert_eq!(wakes[0].sources, vec![first, second]);
-            let full = assemble_event_evidence(&store, &aid, &wakes[0].sources).await?;
-            assert_eq!(full, include_bytes!("corpus/multisig-icp-full.cesr"));
+            assert_eq!(wakes[0].sources, vec![controller]);
+            assert!(source.record_pending(&store).await?);
+            assert!(source.acknowledge());
+            source.checkpoint(&store).await?;
+            let mut consumer = ProposalWorkLogWorker::<GlobalSeq>::new();
+            assert!(matches!(
+                consumer.poll(&store, 32, 1, 2, b"publish").await?,
+                Some(outcomes) if matches!(outcomes.as_slice(), [ProposalWorkOutcome::Deferred {
+                    disposition: Disposition::Awaiting(EvidenceKind::WitnessReceipts { .. }),
+                    ..
+                }])
+            ));
+            consumer.checkpoint(&store).await?;
+        }
+        {
+            let store = FjallStore::builder(directory.path()).open()?;
             assert!(matches!(
                 accept_candidate(
                     &store,
-                    aid,
-                    CommandId::new([0xD7; 16]),
-                    full,
-                    b"publish".to_vec()
+                    aid.clone(),
+                    witness,
+                    include_bytes!("corpus/witness-icp-receipt.cesr").to_vec(),
+                    b"receipt".to_vec(),
                 )
-                .await?,
-                ReceiveOutcome::Committed(_)
+                .await,
+                Err(ReceiveError::Decision(_))
             ));
+            let (mut source, status) =
+                ProposalLogWorker::<GlobalSeq>::restore_checkpoint(&store, 2, 2).await?;
+            assert_eq!(status, ProposalCheckpointStatus::Restored);
+            assert_eq!(
+                source.index().sources_for(&aid, message.body()),
+                vec![controller]
+            );
+            let wakes = source.poll(&store, 32).await?;
+            assert_eq!(wakes.len(), 1);
+            assert_eq!(wakes[0].sources, vec![controller, witness]);
+            assert!(source.record_pending(&store).await?);
+            assert!(source.acknowledge());
+            source.checkpoint(&store).await?;
+            let (mut consumer, status) =
+                ProposalWorkLogWorker::<GlobalSeq>::restore_checkpoint(&store).await?;
+            assert_eq!(status, ProposalCheckpointStatus::Restored);
+            assert!(matches!(
+                consumer.poll(&store, 32, 1, 2, b"publish").await?,
+                Some(outcomes) if matches!(outcomes.as_slice(), [ProposalWorkOutcome::Accepted(ReceiveOutcome::Committed(_))])
+            ));
+            let accepted = selo_kel::load_kel(&store, aid.clone()).await?;
+            assert!(matches!(accepted.state(), selo_kel::KelState::Live(_)));
         }
+        {
+            let store = FjallStore::builder(directory.path()).open()?;
+            let (mut consumer, status) =
+                ProposalWorkLogWorker::<GlobalSeq>::restore_checkpoint(&store).await?;
+            assert_eq!(status, ProposalCheckpointStatus::Restored);
+            assert!(matches!(
+                consumer.poll(&store, 32, 1, 2, b"publish").await?,
+                Some(outcomes) if matches!(outcomes.as_slice(), [ProposalWorkOutcome::Accepted(ReceiveOutcome::PreviouslyCommitted)])
+            ));
+            consumer.checkpoint(&store).await?;
+        }
+        Ok(())
+    })
+}
+
+#[test]
+fn content_addressed_proposal_work_still_rejects_truncated_payload()
+-> Result<(), Box<dyn std::error::Error>> {
+    block_on(async {
+        let directory = tempfile::tempdir()?;
+        let store = FjallStore::builder(directory.path()).open()?;
+        let payload = Bytes::from_static(&[0, 0, 0, 1]);
+        let mut key_bytes = b"selo/proposal/work/".to_vec();
+        key_bytes.extend_from_slice(blake3::hash(&payload).as_bytes());
+        let key = StreamKey::from_bytes(key_bytes);
+        let head = pending_envelope(Version::INITIAL)
+            .event_type("selo.proposal.work")
+            .payload(payload)
+            .schema_version(SchemaVersion::new(NonZeroU32::MIN))
+            .build()?;
+        store.append(&key, None, PendingBatch::of(&head)).await?;
+        let row = store
+            .read_stream(&key, Version::INITIAL)
+            .await?
+            .try_next()
+            .await?
+            .ok_or("missing proposal work")?;
+        assert!(matches!(
+            decode_proposal_work(&key, &row, 1, 1),
+            Err(ProposalWorkDecodeError::Corrupt)
+        ));
+        let mut consumer = ProposalWorkLogWorker::<GlobalSeq>::new();
+        assert!(matches!(
+            consumer.poll(&store, 1, 1, 1, b"publish").await,
+            Err(ProposalWorkLogError::Consume(ProposalConsumeError::Work(
+                ProposalWorkDecodeError::Corrupt
+            )))
+        ));
+        assert!(consumer.cursor().is_none());
+        Ok(())
+    })
+}
+
+#[test]
+fn proposal_batch_keeps_earlier_wake_when_later_row_is_corrupt()
+-> Result<(), Box<dyn std::error::Error>> {
+    block_on(async {
+        let directory = tempfile::tempdir()?;
+        let store = FjallStore::builder(directory.path()).open()?;
+        let wire = include_bytes!("corpus/multisig-icp-share-0.cesr");
+        let aid = aid_from_wire(wire)?;
+        let first = CommandId::new([0xE0; 16]);
+        assert!(matches!(
+            accept_candidate(&store, aid.clone(), first, wire.to_vec(), b"share".to_vec()).await,
+            Err(ReceiveError::Decision(_))
+        ));
+        let broken = pending_envelope(Version::INITIAL)
+            .event_type("selo.request.observed")
+            .payload(Bytes::from_static(b"broken"))
+            .schema_version(SchemaVersion::new(NonZeroU32::MIN))
+            .build()?;
+        store
+            .append(
+                &request_key(CommandId::new([0xE1; 16])),
+                None,
+                PendingBatch::of(&broken),
+            )
+            .await?;
+        let mut worker = ProposalLogWorker::new(2, 2);
+        assert!(matches!(
+            worker.poll(&store, 32).await,
+            Err(ProposalIndexError::Corrupt)
+        ));
+        let repeated = worker.poll(&store, 32).await?;
+        assert_eq!(repeated.len(), 1);
+        assert_eq!(repeated[0].sources, vec![first]);
+        assert_eq!(worker.poll(&store, 32).await?, repeated);
+        assert!(worker.record_pending(&store).await?);
+        assert!(worker.acknowledge());
+        assert!(matches!(
+            worker.poll(&store, 32).await,
+            Err(ProposalIndexError::Corrupt)
+        ));
+        Ok(())
+    })
+}
+
+#[test]
+fn proposal_checkpoint_replays_stale_schema_and_rejects_corrupt_current_schema()
+-> Result<(), Box<dyn std::error::Error>> {
+    block_on(async {
+        let directory = tempfile::tempdir()?;
+        let store = FjallStore::builder(directory.path()).open()?;
+        let id = StreamKey::from_slice(b"selo/checkpoint/proposal-v1");
+        let aid = aid_from_wire(include_bytes!("corpus/multisig-icp-share-0.cesr"))?;
+        let first = CommandId::new([0xE7; 16]);
+        assert!(matches!(
+            accept_candidate(
+                &store,
+                aid.clone(),
+                first,
+                include_bytes!("corpus/multisig-icp-share-0.cesr").to_vec(),
+                b"share".to_vec(),
+            )
+            .await,
+            Err(ReceiveError::Decision(_))
+        ));
+        let (worker, status) =
+            ProposalLogWorker::<GlobalSeq>::restore_checkpoint(&store, 2, 2).await?;
+        assert_eq!(status, ProposalCheckpointStatus::Absent);
+        assert!(matches!(
+            worker.checkpoint(&store).await,
+            Err(ProposalCheckpointError::NoCursor)
+        ));
+        SnapshotStore::<Vec<u8>, GlobalSeq>::commit(
+            &store,
+            &id,
+            NonZeroU32::MIN,
+            GlobalSeq::INITIAL,
+            &vec![0xff],
+        )
+        .await?;
+        let (mut worker, status) =
+            ProposalLogWorker::<GlobalSeq>::restore_checkpoint(&store, 2, 2).await?;
+        assert_eq!(
+            status,
+            ProposalCheckpointStatus::Stale {
+                stored_schema: NonZeroU32::MIN
+            }
+        );
+        assert_eq!(worker.cursor(), None);
+        let wakes = worker.poll(&store, 32).await?;
+        assert_eq!(wakes.len(), 1);
+        assert_eq!(wakes[0].sources, vec![first]);
+        SnapshotStore::<Vec<u8>, GlobalSeq>::commit(
+            &store,
+            &id,
+            NonZeroU32::new(2).unwrap(),
+            GlobalSeq::INITIAL,
+            &vec![0xff],
+        )
+        .await?;
+        assert!(matches!(
+            ProposalLogWorker::<GlobalSeq>::restore_checkpoint(&store, 2, 2).await,
+            Err(ProposalCheckpointError::Corrupt)
+        ));
         Ok(())
     })
 }
@@ -315,6 +707,88 @@ fn delayed_witness_receipt_assembles_after_restart_before_acceptance()
                 .try_collect()
                 .await?;
             assert_eq!(accepted.len(), 1);
+        }
+        Ok(())
+    })
+}
+
+#[test]
+fn claimed_witness_positions_survive_proposal_checkpoint() -> Result<(), Box<dyn std::error::Error>>
+{
+    block_on(async {
+        let directory = tempfile::tempdir()?;
+        let controller_wire = include_bytes!("corpus/witness-quorum-controller.cesr");
+        let (message, _) = EventMessage::parse(controller_wire)?;
+        let aid = aid_from_wire(controller_wire)?;
+        let controller = CommandId::new([0x91; 16]);
+        let first = CommandId::new([0x92; 16]);
+        let second = CommandId::new([0x93; 16]);
+        {
+            let store = FjallStore::builder(directory.path()).open()?;
+            for (command, wire) in [
+                (controller, controller_wire.as_slice()),
+                (
+                    first,
+                    include_bytes!("corpus/witness-quorum-receipt-0.cesr").as_slice(),
+                ),
+                (
+                    second,
+                    include_bytes!("corpus/witness-quorum-receipt-2.cesr").as_slice(),
+                ),
+            ] {
+                assert!(matches!(
+                    accept_candidate(
+                        &store,
+                        aid.clone(),
+                        command,
+                        wire.to_vec(),
+                        b"probe".to_vec()
+                    )
+                    .await,
+                    Err(ReceiveError::Decision(_))
+                ));
+            }
+            let mut worker = ProposalLogWorker::<GlobalSeq>::new(3, 3);
+            assert_eq!(worker.poll(&store, 32).await?.len(), 3);
+            assert_eq!(
+                worker
+                    .index()
+                    .claimed_witness_sources_for(&aid, message.body(), 0),
+                vec![first]
+            );
+            assert_eq!(
+                worker
+                    .index()
+                    .claimed_witness_sources_for(&aid, message.body(), 2),
+                vec![second]
+            );
+            assert!(worker.record_pending(&store).await?);
+            assert!(worker.acknowledge());
+            worker.checkpoint(&store).await?;
+        }
+        {
+            let store = FjallStore::builder(directory.path()).open()?;
+            let (worker, status) =
+                ProposalLogWorker::<GlobalSeq>::restore_checkpoint(&store, 3, 3).await?;
+            assert_eq!(status, ProposalCheckpointStatus::Restored);
+            assert_eq!(
+                worker
+                    .index()
+                    .claimed_witness_sources_for(&aid, message.body(), 0),
+                vec![first]
+            );
+            assert_eq!(
+                worker
+                    .index()
+                    .claimed_witness_sources_for(&aid, message.body(), 1),
+                Vec::<CommandId>::new()
+            );
+            assert_eq!(
+                worker
+                    .index()
+                    .claimed_witness_sources_for(&aid, message.body(), 2),
+                vec![second]
+            );
         }
         Ok(())
     })

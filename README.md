@@ -51,11 +51,15 @@ The accepted KEL projection also retains canonical snapshots by protocol
 sequence. A pinned witnessed recovery rotation supersedes two interactions
 without deleting their immutable accepted facts; Fjall restart reconstructs
 the recovered branch before accepting the next interaction.
+A pinned threshold-2 rotation with sparse prior-next `ondex` values also
+changes both controller and witness participants across Fjall restarts; the
+old participants cannot authorize the next interaction.
 `ProposalWakeIndex` rebuilds a bounded body-specific source list from committed
 candidate/request facts after restart; it skips terminal malformed wire and
 requires assembly and acceptance to recheck every candidate. A cursor-driven
 `ProposalLogWorker` emits newly touched source lists from committed `$all`
-batches; the host still chooses when to assemble and accept. Remaining
+batches and repeats a batch until the host acknowledges durable handling;
+the host still chooses when to assemble and accept. Remaining
 witness-hosting work
 are in [`docs/witness-contract.md`](docs/witness-contract.md).
 

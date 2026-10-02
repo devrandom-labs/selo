@@ -69,6 +69,18 @@ does not append a fifth accepted fact before the new-branch interaction. The
 old witnessed sequence-2 interaction also fails its prior link while the
 recovered head is still at sequence 1.
 
+`scripts/keripy_a29_rekey_fixture.py` pins a threshold-2 inception with two
+controllers, four next-key commitments and one witness. A rotation reveals
+committed positions 3 and 1 as current signer indices 0 and 1, cuts the old
+witness and adds a new one. Two separate controller shares plus the old
+receipt remain unaccepted. After Fjall restart, the new-witness receipt lets
+the assembler reproduce the pinned full frame and commit the rotation. A
+valid signature with an uncommitted `ondex` is rejected before acceptance.
+After another restart, a byte-identical interaction body signed and receipted
+by the old participants fails; the new controllers and witness accept it.
+The old frame remains in raw candidate storage. This is a manually submitted
+multi-party transcript, with no agreement or automatic readiness policy.
+
 The assembler is bounded to 64 source frames and one mebibyte of output. It
 does not verify receipt signatures itself; `accept_candidate` is the
 authentication gate. It requires each source to have an atomic candidate and
@@ -76,7 +88,8 @@ request observation. The controller-only entry point continues to reject
 witness material so it cannot silently drop evidence.
 
 `ProposalWakeIndex` now reads only committed candidate/request observations
-and indexes their AID plus serialized body digest. A live host may observe a
+and indexes their AID plus serialized body digest and claimed witness positions.
+A live host may observe a
 committed request fact; bounded `$all` replay rebuilds the same source list
 after restart. Lookup returns stable command IDs for the exact body, which a
 host can pass to `assemble_event_evidence`; assembly rereads each source and
@@ -86,18 +99,24 @@ fails closed. Global and per-AID source limits, plus a replay-row limit, fail
 closed without exposing a partial rebuilt index. This is a wake hint API;
 `ProposalLogWorker::poll` now emits body-specific source lists from bounded
 committed-log batches. Restart replays the source observations and a later
-share wakes the exact body again. There is no host-owned subscription, durable
-proposal cursor checkpoint or automatic aggregate command yet.
+share wakes the exact body again. A returned batch repeats on later polls
+until the host acknowledges durable handling; a corrupt later row cannot
+conceal an earlier wake. The schema-2 proposal checkpoint atomically preserves
+the bounded claimed-position hints with the acknowledged cursor; schema-1
+snapshots replay the committed log, and corrupt schema-2 snapshots fail closed.
+The lookup only narrows candidate commands. Its position is untrusted until
+the KERI fold verifies the signature against the governing historical witness
+set. There is no host-owned subscription or automatic aggregate command yet.
 
 ## Remaining card #22 and A29 gate
 
 - Host-owned subscription and exact `(AID, event SAID, witness set, position)`
-  receipt wake trigger, durable checkpoint, per-tenant quotas, logical deadline
-  and bounded retry policy. The current body-digest source index does not
-  distinguish valid witness positions or decide readiness.
+  authenticated receipt wake trigger, per-tenant quotas, logical deadline
+  and bounded retry policy. The derived index distinguishes only claimed
+  positions and does not decide readiness or historical witness authority.
 - Witness receipt generation and dissemination, other AIDs' KEL hosting,
   witness key rotation and historical-set re-evaluation.
-- Broader conflicting receipts/proposals and delegated recovery after restart; broader
-  witness-set changes and receipt re-evaluation after recovery.
+- Broader conflicting receipts/proposals and delegated recovery after restart;
+  receipt re-evaluation after recovery.
 - KAACE agreement and independent oracle/fault review, plus corrected
   published CESR adoption and the unignored wrong-key regression.
