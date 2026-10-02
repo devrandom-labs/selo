@@ -88,7 +88,8 @@ request observation. The controller-only entry point continues to reject
 witness material so it cannot silently drop evidence.
 
 `ProposalWakeIndex` now reads only committed candidate/request observations
-and indexes their AID plus serialized body digest. A live host may observe a
+and indexes their AID plus serialized body digest and claimed witness positions.
+A live host may observe a
 committed request fact; bounded `$all` replay rebuilds the same source list
 after restart. Lookup returns stable command IDs for the exact body, which a
 host can pass to `assemble_event_evidence`; assembly rereads each source and
@@ -100,15 +101,19 @@ closed without exposing a partial rebuilt index. This is a wake hint API;
 committed-log batches. Restart replays the source observations and a later
 share wakes the exact body again. A returned batch repeats on later polls
 until the host acknowledges durable handling; a corrupt later row cannot
-conceal an earlier wake. There is no host-owned subscription, durable
-proposal cursor checkpoint or automatic aggregate command yet.
+conceal an earlier wake. The schema-2 proposal checkpoint atomically preserves
+the bounded claimed-position hints with the acknowledged cursor; schema-1
+snapshots replay the committed log, and corrupt schema-2 snapshots fail closed.
+The lookup only narrows candidate commands. Its position is untrusted until
+the KERI fold verifies the signature against the governing historical witness
+set. There is no host-owned subscription or automatic aggregate command yet.
 
 ## Remaining card #22 and A29 gate
 
 - Host-owned subscription and exact `(AID, event SAID, witness set, position)`
-  receipt wake trigger, durable checkpoint, per-tenant quotas, logical deadline
-  and bounded retry policy. The current body-digest source index does not
-  distinguish valid witness positions or decide readiness.
+  authenticated receipt wake trigger, per-tenant quotas, logical deadline
+  and bounded retry policy. The derived index distinguishes only claimed
+  positions and does not decide readiness or historical witness authority.
 - Witness receipt generation and dissemination, other AIDs' KEL hosting,
   witness key rotation and historical-set re-evaluation.
 - Broader conflicting receipts/proposals and delegated recovery after restart;
