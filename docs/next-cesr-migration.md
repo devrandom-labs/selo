@@ -1,8 +1,9 @@
 # Corrected CESR dependency gate for Selo KEL acceptance
 
-Status: required before `selo-kel` accepts untrusted KELs. The current
-published-dependency graph uses `keri-rs` 0.0.15, `keri-codec` 0.9.0 and
-`keri-events` 0.5.0. Do not treat the storage transaction gate as an
+Status: required before `selo-kel` accepts untrusted KELs. Selo's current
+dependency graph still uses `keri-rs` 0.0.15, `keri-codec` 0.9.0 and
+`keri-events` 0.5.0. Corrected CESR versions are now published, but Selo has
+not adopted them. Do not treat the storage transaction gate as an
 authentication gate.
 
 ## Reproduced incompatibility
@@ -46,10 +47,9 @@ reviewed recovery migration are still required.
 
 ## Release sequence
 
-1. Review and publish corrected CESR crate versions in dependency order.
-   The CESR repository's `release-plz` workflow owns versioning and
-   crates.io publication; no local path patch belongs in Selo's committed
-   manifest.
+1. **Complete:** CESR published `cesr-rs` 0.12.0, `cesr-stream` 0.7.0,
+   `keri-events` 0.6.0, `keri-codec` 0.10.0 and `keri-rs` 0.1.0 in dependency
+   order. No local path patch belongs in Selo's committed manifest.
 2. Update Selo's published CESR versions and implement the explicit work
    limits at its wire boundaries. Preserve the one-mebibyte signed-frame
    policy and check truncation/remainder behavior.
