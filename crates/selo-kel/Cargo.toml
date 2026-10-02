@@ -1,0 +1,30 @@
+[package]
+name = "selo-kel"
+version = "0.1.0"
+description = "KERI key event log aggregate for Selo"
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[dependencies]
+thiserror.workspace = true
+mnesis.workspace = true
+keri-rs = { workspace = true, features = ["wire"] }
+keri-codec.workspace = true
+keri-events.workspace = true
+cesr-rs.workspace = true
+cesr-stream.workspace = true
+mnesis-store = { workspace = true, features = ["snapshot"] }
+mnesis-fjall = { workspace = true, features = ["projection"] }
+bytes.workspace = true
+futures.workspace = true
+blake3.workspace = true
+selo-naming = { path = "../selo-naming" }
+
+[dev-dependencies]
+mnesis-inmemory.workspace = true
+tempfile.workspace = true
+
+[lints]
+workspace = true
