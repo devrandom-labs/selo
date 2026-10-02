@@ -13,7 +13,8 @@ use mnesis_store::import::{AtomicAppend, AtomicAppendError, PlannedAppend};
 use mnesis_store::{AppendError, RawEventStore, StreamKey};
 use selo_kel::{CommandId, ReceiveError, ReceiveOutcome, accept_candidate, acceptance_streams};
 use selo_kel::{
-    EscrowOutcome, PriorLogWorker, RedriveOutcome, pending_stream, receive_or_park, redrive_prior,
+    EscrowOutcome, PriorLogWorker, ProposalLogWorker, ProposalWorkError, RedriveOutcome,
+    pending_stream, receive_or_park, redrive_prior,
 };
 use selo_naming::Aid;
 
@@ -29,6 +30,9 @@ enum Fault {
     CompetingKelCommit,
     AcceptanceCancelledAfterCommit,
     PendingReadOnce,
+    ProposalWorkBeforeCommit,
+    ProposalWorkAfterCommitBeforeReply,
+    ProposalWorkAfterCommitAndReadFails,
 }
 
 struct FaultStore {
@@ -49,6 +53,33 @@ impl FaultStore {
             )),
             read_failed: AtomicBool::new(false),
         }
+    }
+
+    async fn fail_proposal_work_once(
+        &self,
+        writes: &[PlannedAppend],
+    ) -> Result<(), AtomicAppendError<InMemoryStoreError>> {
+        if writes.len() == 1
+            && writes[0]
+                .target
+                .as_bytes()
+                .starts_with(b"selo/proposal/work/")
+            && matches!(
+                self.fault,
+                Fault::ProposalWorkBeforeCommit
+                    | Fault::ProposalWorkAfterCommitBeforeReply
+                    | Fault::ProposalWorkAfterCommitAndReadFails
+            )
+            && !self.fired.swap(true, Ordering::SeqCst)
+        {
+            if !matches!(self.fault, Fault::ProposalWorkBeforeCommit) {
+                self.inner.atomic_append_many(writes).await?;
+            }
+            return Err(AtomicAppendError::Store(
+                InMemoryStoreError::VersionOverflow,
+            ));
+        }
+        Ok(())
     }
 }
 
@@ -81,6 +112,13 @@ impl RawEventStore for FaultStore {
         if matches!(self.fault, Fault::AfterCommitAndReconcileReadFails)
             && self.fired.load(Ordering::SeqCst)
             && id.as_bytes().starts_with(b"selo/command/")
+            && !self.read_failed.swap(true, Ordering::SeqCst)
+        {
+            return Err(InMemoryStoreError::VersionOverflow);
+        }
+        if matches!(self.fault, Fault::ProposalWorkAfterCommitAndReadFails)
+            && self.fired.load(Ordering::SeqCst)
+            && id.as_bytes().starts_with(b"selo/proposal/work/")
             && !self.read_failed.swap(true, Ordering::SeqCst)
         {
             return Err(InMemoryStoreError::VersionOverflow);
@@ -118,6 +156,64 @@ fn prior_worker_retries_same_pending_fact_after_transient_redrive_read()
         assert!(worker.index().waiting_for(&aid, 0).is_empty());
         worker.poll(&store, 32).await?;
         assert_eq!(worker.index().waiting_for(&aid, 0), vec![command]);
+        Ok(())
+    })
+}
+
+#[test]
+fn proposal_work_reconciles_precommit_and_lost_reply_without_advancing_early()
+-> Result<(), Box<dyn std::error::Error>> {
+    block_on(async {
+        let wire = include_bytes!("corpus/multisig-icp-share-0.cesr");
+        let (message, _) = EventMessage::parse(wire)?;
+        let aid = Aid::new(match message.event().prefix() {
+            Identifier::Basic(prefix) => prefix.to_qb64(),
+            Identifier::SelfAddressing(said) => said.to_qb64(),
+        })?;
+        for fault in [
+            Fault::ProposalWorkBeforeCommit,
+            Fault::ProposalWorkAfterCommitBeforeReply,
+            Fault::ProposalWorkAfterCommitAndReadFails,
+        ] {
+            let store = FaultStore::new(fault);
+            assert!(matches!(
+                accept_candidate(
+                    &store,
+                    aid.clone(),
+                    CommandId::new([0xE8; 16]),
+                    wire.to_vec(),
+                    b"share".to_vec(),
+                )
+                .await,
+                Err(ReceiveError::Decision(_))
+            ));
+            let mut worker = ProposalLogWorker::new(2, 2);
+            assert_eq!(worker.poll(&store, 32).await?.len(), 1);
+            assert!(!worker.acknowledge());
+            let first = worker.record_pending(&store).await;
+            match fault {
+                Fault::ProposalWorkBeforeCommit => {
+                    assert!(matches!(first, Err(ProposalWorkError::Atomic(_))));
+                    assert!(!worker.acknowledge());
+                    assert!(worker.record_pending(&store).await?);
+                }
+                Fault::ProposalWorkAfterCommitBeforeReply => assert!(first?),
+                Fault::ProposalWorkAfterCommitAndReadFails => {
+                    assert!(matches!(first, Err(ProposalWorkError::Unresolved { .. })));
+                    assert!(!worker.acknowledge());
+                    assert!(worker.record_pending(&store).await?);
+                }
+                _ => unreachable!(),
+            }
+            assert!(worker.acknowledge());
+            let rows: Vec<_> = store.read_all(None).await?.try_collect().await?;
+            assert_eq!(
+                rows.iter()
+                    .filter(|(_, _, row)| row.event_type() == "selo.proposal.work")
+                    .count(),
+                1
+            );
+        }
         Ok(())
     })
 }
@@ -162,6 +258,7 @@ impl AtomicAppend for FaultStore {
                 InMemoryStoreError::VersionOverflow,
             ));
         }
+        self.fail_proposal_work_once(writes).await?;
         if writes.len() == 3
             && matches!(self.fault, Fault::CompetingKelCommit)
             && !self.fired.swap(true, Ordering::SeqCst)

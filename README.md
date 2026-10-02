@@ -58,7 +58,8 @@ old participants cannot authorize the next interaction.
 candidate/request facts after restart; it skips terminal malformed wire and
 requires assembly and acceptance to recheck every candidate. A cursor-driven
 `ProposalLogWorker` emits newly touched source lists from committed `$all`
-batches; the host still chooses when to assemble and accept. Remaining
+batches and repeats a batch until the host acknowledges durable handling;
+the host still chooses when to assemble and accept. Remaining
 witness-hosting work
 are in [`docs/witness-contract.md`](docs/witness-contract.md).
 
