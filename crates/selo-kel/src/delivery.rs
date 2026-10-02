@@ -144,7 +144,7 @@ where
     }
 }
 
-async fn read_intent<S: RawEventStore, SinkError: Error + Send + Sync + 'static>(
+pub(crate) async fn read_intent<S: RawEventStore, SinkError: Error + Send + Sync + 'static>(
     store: &S,
     command: CommandId,
 ) -> Result<Bytes, DeliveryError<S::Error, SinkError>> {

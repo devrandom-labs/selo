@@ -8,6 +8,7 @@ use mnesis::{
 };
 use selo_naming::Aid;
 
+mod controller;
 mod delivery;
 mod escrow;
 mod load;
@@ -15,6 +16,11 @@ mod service;
 mod shares;
 mod transaction;
 
+pub use controller::{
+    PrepareRotationError, PrepareWorkflowError, PreparedRotation, PromotionFailure,
+    PromotionIntent, PromotionSink, RotationError, RotationPreparer, RotationRequest,
+    prepare_rotation, promote_rotation, submit_rotation,
+};
 pub use delivery::{DeliveryError, DeliveryOutcome, deliver_intent, receipt_stream};
 pub use escrow::{
     EscrowError, EscrowOutcome, PriorIndexError, PriorLogWorker, PriorWakeIndex, RedriveOutcome,
