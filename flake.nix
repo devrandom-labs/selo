@@ -115,6 +115,8 @@
 
         devShells.default = craneLib.devShell {
           packages = with pkgs; [
+            jq
+            just
             pkg-config
             fenix.packages.${system}.rust-analyzer
           ];

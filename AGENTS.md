@@ -1,36 +1,32 @@
-# Repository guidelines
+# Working on Selo
+
+This file holds every standing rule of `devrandom-labs/selo`. Read [`docs/high-level-design.md`](docs/high-level-design.md), [Patstack](.agents/skills/patstack/SKILL.md), and [project bindings](.agents/project.md) before editing or reviewing.
 
 ## Copyright Ownership & External Contributions (Non-Negotiable)
 
-- 100% of copyright in `selo` belongs exclusively to **DevRandom (Joel DSouza)** to support both `AGPL-3.0-only` open-source distribution and closed-source commercial licensing by DevRandom.
+- 100% of copyright in `selo` belongs exclusively to **DevRandom (Joel DSouza)** under `AGPL-3.0-only` open-source distribution and DevRandom's exclusive commercial licensing rights.
 - **Never merge, cherry-pick, or copy code from any external pull request or non-DevRandom contributor** without explicit confirmation from Joel (`joeldsouzax`) that a signed DevRandom Copyright Assignment Agreement is on file (see [CONTRIBUTING.md](CONTRIBUTING.md)).
+- No commit or pull request text carries a Claude `Co-Authored-By` trailer or a "Generated with Claude Code" line.
 
-## Primary explanation style
+## Architecture Laws (Non-Negotiable — HLD v2)
 
-Use ASD-STE100-inspired Simplified Technical English as the default for
-explanations, progress updates, reviews, and summaries. Aim for about 80%
-adherence as a practical style target, not strict compliance or a measured score.
+1. **Strict Two-World Crate Isolation (HLD §3.1):**
+   - `crates/verify` (`selo-verify`) and `crates/core` (`selo-core`) MUST remain `#![no_std]` + `alloc` (`wasm32`-ready) with **zero** `mnesis`, `tokio`, `bombay`, `zenoh`, `axum`, `fjall`, `sqlx`, or `jsonschema` dependencies.
+   - `crates/bombay` (`selo-bombay`) MUST NOT depend on `axum`, `fjall`, `mnesis-postgres`, or `sqlx`.
+   - `crates/node` (`selo-node`) runs pure meshed `bombay-rs` (`durable`, `remote`) and MUST NOT depend on `axum` or embed HTTP.
+2. **Canonical `CesrFrame` Wire Law (HLD §3.2):** All KERI/CESR payloads inside Bombay RPCs travel as opaque validated `CesrFrame` bytes; never re-serialize canonical KERI JSON through `serde_json`.
+3. **Durable-Before-Receipt & `Uncertain` Recovery (HLD §2.4):** Witnesses NEVER sign or emit an `rct` before durable sync (`synchronous_commit = on` in Postgres / `Durability::SyncAll` in Fjall). On `EntityError::Uncertain`, call `recover()` before signing or rejecting.
+4. **Zero Hand-Rolling & First-Party Crate Reuse:** Reuse DevRandom's published `cesr-rs 0.12`, `cesr-stream 0.7`, `keri-events 0.6`, `keri-codec 0.10`, `keri-rs 0.1`, `mnesis 0.7` (`mnesis-fjall`, `mnesis-postgres`), and `bombay-rs 0.16`. Never hand-roll string `Aid`/`Said` wrappers, polled HIO escrow loops, or duplicate outbox/reminder machinery.
+5. **Pre-1.0 Discipline (`0.x`):** Keep all crates on `0.x` until Joel conducts a full audit and explicitly approves `1.0.0`.
+6. **Pinned Nix Tooling:** Run every Cargo, Rust, format, Clippy, and gate command inside `nix develop` (`just local-gate`, `just gate`).
 
-- Start with the main point. State what changed, what remains, and any decision
-  the user needs to make.
-- Use short sentences, common words, active voice, and concrete subjects.
-  Keep one main idea per sentence.
-- Use the same term for the same concept. Keep exact domain terms, code names,
-  commands, and quoted text when precision requires them.
-- Explain a necessary technical term briefly when first used. Prefer a concrete
-  example when an abstract explanation is hard to follow.
-- Use diagrams when they make structure, flow, ownership, state changes, or
-  relationships easier to understand. Prefer Mermaid for supported diagrams;
-  use a simple text diagram when Mermaid is unavailable. Keep labels short and
-  use the same domain terms as the explanation. Explain the main point in text
-  so the diagram supports the explanation. Skip diagrams for simple facts or
-  small edits where they add no value.
-- Keep paragraphs short. Use lists for steps or parallel facts. Avoid jargon,
-  vague claims, decorative wording, and repeated summaries.
-- Preserve technical meaning, uncertainty, required evidence, and acceptance
-  criteria. Simpler language must not weaken a contract or hide a limitation.
-- Keep detailed evidence in the relevant project records and link to it.
-  Include the facts needed to understand the result in the explanation itself.
+## Lanes & Workflow
 
-This is the primary style for explaining work in this repository unless the
-user requests a different style or an exact format.
+| Lane | Board Workstreams | Owns |
+| --- | --- | --- |
+| `identity` | `Identity`, `Shared` | `crates/verify/`, `crates/core/` |
+| `network` | `Network` | `crates/bombay/`, `crates/node/` |
+| `nix` | `DevOps` | `flake.nix`, `flake.lock`, `justfile`, `.github/`, `deny.toml`, `ops/` |
+
+- Edit only your lane's files. Shared files (`Cargo.toml`, `Cargo.lock`, `AGENTS.md`, `README.md`, `docs/`, `architecture/`, `.agents/`) change in dedicated single-PR steps.
+- Every step receives an independent fresh-session R2 review; cryptography, wire framing, custody, witness durability, or public API changes receive a cross-family R3 Council.
