@@ -1,13 +1,14 @@
 id: selo-banned-names
 language: Rust
 severity: error
-message: Name types, traits, and modules with Selo domain vocabulary; implementation-mechanic names (`Manager`, `Handler`, `Helper`, `Utils`, `Fold`, `Fact`, `Boundary`, `Installation`, `Incarnation`) are forbidden.
+message: Name types, traits, and modules with Selo domain vocabulary; implementation-mechanic names (`Manager`, `Handler`, `Helper`, `Utils`, `Thing`, `Data`, `Process`, `Fold`, `Fact`, `Boundary`, `Installation`, `Incarnation`) are forbidden.
 note: |-
   Source: AGENTS.md and bombay-behavior AGENTS.md; Evans, Domain-Driven Design (2003), ch. 10.
   Fix: Name the domain role, state, transition, or capability directly.
 files:
   - crates/**/*.rs
   - tools/**/*.rs
+  - fuzz/**/*.rs
 rule:
   any:
     - any:
@@ -16,7 +17,7 @@ rule:
         - kind: trait_item
       has:
         field: name
-        regex: '(Manager|Handler|Helper|Utils|Thing|Fold|Fact|Boundary|Installation|Incarnation)$'
+        regex: '(Manager|Handler|Helper|Utils|Thing|Data|Process|Fold|Fact|Boundary|Installation|Incarnation)$'
     - kind: mod_item
       has:
         field: name

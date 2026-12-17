@@ -9,6 +9,7 @@ note: |
 files:
   - crates/**/*.rs
   - tools/**/*.rs
+  - fuzz/**/*.rs
 rule:
   any:
     - kind: struct_item

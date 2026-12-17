@@ -48,13 +48,6 @@ struct MutantFunction {
 }
 
 #[derive(Deserialize)]
-struct MutantCandidate {
-    name: String,
-    file: String,
-    function: Option<MutantFunction>,
-}
-
-#[derive(Deserialize)]
 struct MutationBaseline {
     floors: BTreeMap<String, usize>,
     known_zero_viable: Vec<String>,
@@ -85,7 +78,7 @@ fn read_json<T: serde::de::DeserializeOwned>(path: &Path) -> Result<T, String> {
 
 fn tallies(
     report: &MutationReport,
-    candidates: &[MutantCandidate],
+    candidates: &[MutantDescriptor],
     equivalent_mutants: &[String],
 ) -> Result<BTreeMap<String, FunctionTally>, String> {
     let mut baselines = report
@@ -180,7 +173,7 @@ fn tallies(
 
 fn emit_baseline(
     report: &MutationReport,
-    candidates: &[MutantCandidate],
+    candidates: &[MutantDescriptor],
     equivalent_mutants: &[String],
 ) -> Result<String, String> {
     let mut floors = BTreeMap::new();
@@ -210,7 +203,7 @@ fn emit_baseline(
 
 fn check(output: &Path, baseline_path: &Path) -> Result<(), String> {
     let report: MutationReport = read_json(&output.join("outcomes.json"))?;
-    let candidates: Vec<MutantCandidate> = read_json(&output.join("mutants.json"))?;
+    let candidates: Vec<MutantDescriptor> = read_json(&output.join("mutants.json"))?;
     let baseline: MutationBaseline = read_json(baseline_path)?;
     let tallies = tallies(&report, &candidates, &baseline.equivalent_mutants)?;
     let expected: BTreeSet<_> = candidates
@@ -290,14 +283,14 @@ fn run() -> Result<(), String> {
     match args.as_slice() {
         [mode, output] if mode == "emit-baseline" => {
             let report = read_json(&Path::new(output).join("outcomes.json"))?;
-            let candidates: Vec<MutantCandidate> =
+            let candidates: Vec<MutantDescriptor> =
                 read_json(&Path::new(output).join("mutants.json"))?;
             println!("{}", emit_baseline(&report, &candidates, &[])?);
             Ok(())
         }
         [mode, output, reviewed_baseline] if mode == "emit-baseline" => {
             let report = read_json(&Path::new(output).join("outcomes.json"))?;
-            let candidates: Vec<MutantCandidate> =
+            let candidates: Vec<MutantDescriptor> =
                 read_json(&Path::new(output).join("mutants.json"))?;
             let reviewed: MutationBaseline = read_json(Path::new(reviewed_baseline))?;
             println!(
@@ -330,15 +323,33 @@ fn main() -> ExitCode {
 mod tests {
     use std::error::Error;
     use std::fs;
+    use std::ops::Deref;
     use std::path::{Path, PathBuf};
 
-    use super::{MutantCandidate, MutationReport, check, emit_baseline, read_json};
+    use super::{MutantDescriptor, MutationReport, check, emit_baseline, read_json};
 
-    fn scratch(name: &str) -> Result<PathBuf, Box<dyn Error>> {
+    struct ScratchDir(PathBuf);
+
+    impl Deref for ScratchDir {
+        type Target = Path;
+
+        fn deref(&self) -> &Self::Target {
+            &self.0
+        }
+    }
+
+    impl Drop for ScratchDir {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+
+    fn scratch(name: &str) -> Result<ScratchDir, Box<dyn Error>> {
         let path =
             std::env::temp_dir().join(format!("selo-mutants-gate-{name}-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&path);
         fs::create_dir_all(&path)?;
-        Ok(path)
+        Ok(ScratchDir(path))
     }
 
     fn assert_err_contains<T: std::fmt::Debug>(result: Result<T, String>, expected: &str) {
@@ -484,7 +495,7 @@ mod tests {
 
         write_report(&directory, &["Success"], &["MissedMutant"])?;
         let report: MutationReport = read_json(&directory.join("outcomes.json"))?;
-        let candidates: Vec<MutantCandidate> = read_json(&directory.join("mutants.json"))?;
+        let candidates: Vec<MutantDescriptor> = read_json(&directory.join("mutants.json"))?;
         let reviewed = vec!["a.rs:f:replacement".to_owned()];
         let emitted = emit_baseline(&report, &candidates, &reviewed)?;
         assert!(emitted.contains("a.rs:f:replacement"));
@@ -557,7 +568,7 @@ mod tests {
             let verdict = check(&directory, &baseline_path);
             assert!(verdict.is_err(), "{summary}");
             let report: MutationReport = read_json(&directory.join("outcomes.json"))?;
-            let candidates: Vec<MutantCandidate> = read_json(&directory.join("mutants.json"))?;
+            let candidates: Vec<MutantDescriptor> = read_json(&directory.join("mutants.json"))?;
             let seeded = emit_baseline(&report, &candidates, &[]);
             if summary == "CaughtMutant" {
                 assert!(seeded.is_ok());
@@ -568,7 +579,7 @@ mod tests {
         write_report(&directory, &["Success"], &["Unviable"])?;
         check(&directory, &baseline_path)?;
         let report: MutationReport = read_json(&directory.join("outcomes.json"))?;
-        let candidates: Vec<MutantCandidate> = read_json(&directory.join("mutants.json"))?;
+        let candidates: Vec<MutantDescriptor> = read_json(&directory.join("mutants.json"))?;
         let seeded = emit_baseline(&report, &candidates, &[]);
         assert!(seeded.is_ok());
 
@@ -593,7 +604,7 @@ mod tests {
         write_report(&directory, &["Success"], &["Unviable"])?;
         assert_err_contains(check(&directory, &baseline_path), "incomplete");
         let report: MutationReport = read_json(&directory.join("outcomes.json"))?;
-        let candidates: Vec<MutantCandidate> = read_json(&directory.join("mutants.json"))?;
+        let candidates: Vec<MutantDescriptor> = read_json(&directory.join("mutants.json"))?;
         assert_err_contains(emit_baseline(&report, &candidates, &[]), "incomplete");
 
         write_report(&directory, &["Success"], &["Unviable", "Unviable"])?;

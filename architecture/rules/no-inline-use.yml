@@ -8,6 +8,7 @@ note: |-
 files:
   - crates/**/*.rs
   - tools/**/*.rs
+  - fuzz/**/*.rs
 rule:
   kind: use_declaration
   inside:

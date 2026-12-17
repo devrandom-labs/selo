@@ -99,12 +99,13 @@
                     ./architecture/rules
                     ./crates
                     ./tools
+                    ./fuzz
                   ];
                 };
               }
               ''
                 cd "$src"
-                ast-grep scan --config architecture/sgconfig.yml --error crates tools
+                ast-grep scan --config architecture/sgconfig.yml --error crates tools fuzz
                 touch "$out"
               '';
           selo-build = craneLib.cargoBuild (
@@ -133,7 +134,7 @@
           selo-wasm32 = craneLib.mkCargoDerivation (
             commonArgs
             // {
-              inherit cargoArtifacts;
+              cargoArtifacts = null;
               pnameSuffix = "-wasm32";
               doInstallCargoArtifacts = false;
               buildPhaseCargoCommand = "cargo build --locked -p selo-verify -p selo-core --no-default-features --target wasm32-unknown-unknown";
@@ -151,7 +152,7 @@
                   local pattern="$2"
                   shift 2
                   local tree
-                  tree="$(cargo tree --locked --offline -p "$crate" --edges normal,build "$@")"
+                  tree="$(cargo tree --locked --offline -p "$crate" --edges normal,build --target all "$@")"
                   if printf '%s\n' "$tree" | grep -Eq "$pattern"; then
                     echo "error: HLD §3.1 layer isolation violated for $crate ($*)" >&2
                     printf '%s\n' "$tree" | grep -E "$pattern" >&2
@@ -159,16 +160,20 @@
                   fi
                 }
 
-                verify_core_banned='(^|[[:space:]])(mnesis|tokio|bombay|zenoh|axum|fjall|sqlx|jsonschema)(-[a-z0-9_-]+)? v'
-                bombay_banned='(^|[[:space:]])(axum|fjall|mnesis-postgres|sqlx)(-[a-z0-9_-]+)? v'
-                node_banned='(^|[[:space:]])axum(-[a-z0-9_-]+)? v'
+                verify_core_banned='(^|[[:space:]])(mnesis|tokio|bombay|zenoh|axum|fjall|sqlx|jsonschema)([-_][a-z0-9_-]+)? v'
+                bombay_banned='(^|[[:space:]])(axum|fjall|mnesis[-_]postgres|sqlx)([-_][a-z0-9_-]+)? v'
+                node_banned='(^|[[:space:]])axum([-_][a-z0-9_-]+)? v'
 
                 check_forbidden selo-verify "$verify_core_banned" --no-default-features
                 check_forbidden selo-verify "$verify_core_banned"
+                check_forbidden selo-verify "$verify_core_banned" --all-features
                 check_forbidden selo-core "$verify_core_banned" --no-default-features
                 check_forbidden selo-core "$verify_core_banned"
+                check_forbidden selo-core "$verify_core_banned" --all-features
                 check_forbidden selo-bombay "$bombay_banned"
+                check_forbidden selo-bombay "$bombay_banned" --all-features
                 check_forbidden selo-node "$node_banned"
+                check_forbidden selo-node "$node_banned" --all-features
               '';
             }
           );

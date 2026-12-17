@@ -9,6 +9,7 @@ note: |
 files:
   - crates/**/*.rs
   - tools/**/*.rs
+  - fuzz/**/*.rs
 rule:
   kind: mod_item
   has:
