@@ -61,17 +61,16 @@ Selo uses one `mnesis-store` trait seam across two distinct storage tiers where 
     - A Witness must **never** sign or emit an `rct` until the event commitment has durably synced (`synchronous_commit = on` in Postgres / `PersistMode::SyncAll` in Fjall).
     - On `EntityError::Uncertain`, `WitnessRpc` never signs blindly and never reports unproven rejection — it calls `recover()` to inspect the committed stream at `sn`, signing only if the exact event SAID is confirmed committed.
 
-### 2.5 Network Topology, Trust Zones & \~$81–$83/mo GCP Baseline
+### 2.5 Reference Cloud Network Topology & Trust Zones
 
 
-| Component | Resources & Networking | Est. Monthly Cost |
-| --- | --- | --- |
-| **3× Stateless Witness VMs** (`us-central1`, `us-east1`, `us-west1`) | 3× `e2-micro` (1 GB RAM; 1 Always Free + 2 paid) + 10 GB boot disks, Private VPC only ($0 external IPv4), `Network::peer` | \~$13.50/mo |
-| **3× Regional Witness DBs** (`us-central1`, `us-east1`, `us-west1`) | 3× separate Cloud SQL Enterprise `db-f1-micro` (Private IP only, 10 GB SSD + backups, 7-day PITR). Separate regional DBs ensure a maintenance window or zonal outage never breaks the 2-of-3 quorum. | \~$32–$34/mo |
-| **1× Public Cloud Hub VM** (`us-central1`) | 1× `e2-small` (2 GB RAM) + 10 GB disk + 1 static external IPv4. Runs Registrar + Relay + `Network::router` (`.enable_forwarding()`). | \~$17/mo |
-| **1× Hub DB** (`us-central1`) | 1× isolated Cloud SQL Enterprise `db-f1-micro` (Private IP only) for Registrar `HandleEntity` and Relay queues. | \~$11/mo |
-| **3× Cloud HSM Witness Keys** | Cloud KMS Cloud HSM (`CloudKmsSigner`, $2.50 × 3). Private keys never enter VM RAM; direct upgrade path to GA Cloud KMS `ML-DSA-65` / `SLH-DSA` in V0.2. | \~$7.50/mo |
-| **Total Monthly Baseline** | GCP Standard Tier networking (200 GiB/mo free egress) | **\~$81–$83/mo** (\~$17–$19 headroom inside $100 credit) |
+| Component | Reference Role & Isolation |
+| --- | --- |
+| **3× Stateless Witness Nodes** (3 distinct regions/zones) | Lightweight stateless compute nodes (`1 GB` RAM class), Private VPC only (no public IPv4), `Network::peer`. |
+| **3× Regional Witness Databases** (3 distinct regions/zones) | 3× isolated PostgreSQL instances (Private IP only, automated backups + 7-day PITR). Separate regional DBs ensure a maintenance window or zonal outage never breaks the 2-of-3 quorum. |
+| **1× Public Cloud Hub Node** | Public ingress node (`2 GB` RAM class) with static external IPv4. Runs Registrar + Relay + `Network::router` (`.enable_forwarding()`). |
+| **1× Hub Database** | Isolated PostgreSQL instance (Private IP only) for Registrar `HandleEntity` and Relay queues. |
+| **3× HSM Witness Keys** | Hardware-backed KMS/HSM keys (`HsmSigner` / `CloudKmsSigner`). Private keys never enter VM RAM; direct upgrade path to HSM `ML-DSA-65` / `SLH-DSA` in V0.2. |
 
 
 - **Trust Zone Isolation:**
@@ -79,7 +78,7 @@ Selo uses one `mnesis-store` trait seam across two distinct storage tiers where 
     - **Zone 2 (Public Cloud Hub Router):** Accepts outbound mTLS `Network::client` (phones/laptops) and personal Desktop `Network::router` uplinks. `authorize_inbound` and `authorize_forwarding` enforce KERI AID verification, `keri-codec MessageLimits`/`JsonLimits`, and per-AID quotas, exposing only safe public RPCs (`WitnessSubmit`, `OobiLookup`, `RegistrarRpc`, `RelayRpc`).
 - **Desktop Sovereign Router & Intermittent Witness (Zero VPN / Zero Tailscale):**
     - Desktop runs `Network::router` by default: listens on local LAN while dialing **outbound** over mTLS to the Cloud Hub Router (zero port forwarding, zero third-party VPN/Tailscale required; drops back to `Network::client` on restrictive corporate Wi-Fi).
-    - Provides sub-millisecond LAN calls and offline operation when phone and laptop share Wi-Fi ($0 GCP egress), while the Cloud Hub Router handles 5G/WAN traversal automatically. Phone clients configure failover priority `[desktop_lan, cloud_hub]`.
+    - Provides sub-millisecond LAN calls and offline operation when phone and laptop share Wi-Fi (zero cloud egress), while the Cloud Hub Router handles 5G/WAN traversal automatically. Phone clients configure failover priority `[desktop_lan, cloud_hub]`.
     - Desktop router dials only Trust Zone 2 and is strictly scoped to its owner's AIDs/tenant.
     - **Two honest KAACE witness quorum presets (solving single-GCP-org collusion risk):**
         - **Availability-first (3 Cloud + 1 Desktop, `toad = 3`):** Daily rotations succeed while the laptop sleeps; Desktop catches up on wake as a sovereign verifier/alarm.
@@ -204,7 +203,7 @@ REST and standards-based web authentication remain completely outside `selo-node
 
 | Release | Core Deliverables | Exit Proof |
 | --- | --- | --- |
-| **V0.1a — Live Cloud Network & Rust/Desktop Mesh** | `selo-verify` & `selo-core` (`no_std + alloc`, `wasm32`: sans-IO controller, 2-phase `PendingRotation`, `X-Wing` + `AES-256-GCM`, `BLAKE3-512` pre-rotation, Tier 2 Recovery Kit, algorithm-agile `Signer`, 36 salvaged `keripy` fixtures; retire `selo-naming`); `mnesis-fjall SyncAll` pre-flight audit; `selo-bombay` (`MeshIdentity` + `IdentityPort` + opaque `CesrFrame` RPCs); `selo-node` live on GCP (\~$81–$83/mo: 3× `e2-micro` Witnesses + 3× regional `db-f1-micro` + 1× `e2-small` Hub + 1× `db-f1-micro` + Cloud HSM keys), plus Desktop `Network::router` and optional intermittent Desktop Witness. | `selo-bombay` passes Bombay's `IdentityPort` conformance suite; two Rust/Desktop nodes onboard in <30s, register a handle, rotate keys against the live 3-witness GCP pool, and revoke a delegated agent AID mid-task. |
+| **V0.1a — Live Network & Rust/Desktop Mesh** | `selo-verify` & `selo-core` (`no_std + alloc`, `wasm32`: sans-IO controller, 2-phase `PendingRotation`, `X-Wing` + `AES-256-GCM`, `BLAKE3-512` pre-rotation, Tier 2 Recovery Kit, algorithm-agile `Signer`, 38 salvaged `keripy` fixtures; retire `selo-naming`); `mnesis-fjall SyncAll` pre-flight audit; `selo-bombay` (`MeshIdentity` + `IdentityPort` + opaque `CesrFrame` RPCs); `selo-node` (stateless regional Witnesses + isolated Postgres + Hub + HSM signer seam + Nix OCI packaging), plus Desktop `Network::router` and optional intermittent Desktop Witness. | `selo-bombay` passes Bombay's `IdentityPort` conformance suite; two Rust/Desktop nodes onboard in <30s, register a handle, rotate keys against a 3-witness pool, and revoke a delegated agent AID mid-task. |
 | **V0.1b — Phone Bombay AI Agents & Wake Pipeline** | Mobile Bombay (`selo-bombay` + UniFFI, `Network::client`, `panic = "unwind"`, `shared-memory` disabled) + private-container `mnesis-fjall` + Swift/Kotlin Secure Enclave / StrongBox P-256 `Signer`; Relay-always wake stack (`X-Wing` Push-Decrypt Subkey, pure `selo-core` iOS NSE & Android `onMessageReceived` teaser decryption, stateless `selo-push` worker with `WakeClass`, clean OS suspension barrier). | Cloud/Desktop agent enqueues a command to a force-quit iPhone and Doze Android phone -> decrypted preview arrives -> tap wakes Main App, drains Relay with `command_id` dedup, and runs the local Bombay actor cleanly. |
 | **V0.2 — PQ Signatures, Ordinary App SDKs & selo-gateway** | FIPS 204 `ML-DSA-65` + FIPS 205 `SLH-DSA` in `cesr-rs` + native iOS 26 Secure Enclave / Android KeyMint 5 PQ signing; `selo-gateway` (HTTPS/WS endpoints for `selo-wasm`/`selo-ffi`, OAuth 2.1, OIDC, JWT, DPoP, Token Exchange, OpenID4VP 1.0, plus basic HTTP+CESR / OOBI AID resolution for external KERI/Veridian verifiers); `selo-wasm` (WebCrypto P-256 controller + TS Verifier) and pure sans-IO `selo-ffi` for non-Bombay apps. | Day-1 Root AID pre-rotates cleanly into `ML-DSA-65` with zero AID change; browser app signs in via `selo-wasm` + `selo-gateway` and receives a DPoP-bound JWT verified by a stateless third-party backend; external KERI/Veridian verifier resolves a Selo AID and KEL over HTTP OOBI via `selo-gateway`. |
 | **V0.3 — Credentials, Multisig Guardians & Ambient Watcher** | Full ACDC / TEL / IPEX issuance, presentation, and revocation; Tier 3 KERI 2-of-3 multisig / guardian recovery & weighted org thresholds; dedicated `selo-node --role watcher` service; full external `keripy` / GLEIF vLEI credential exchange (ACDC/TEL/IPEX over `selo-gateway`) and optional strict vLEI profile (Ed25519 + BLAKE3-256 + 5-witness pool) if prioritized. | Delegated agent presents a revocable capability ACDC verified offline by `selo-verify`; Watcher detects and logs simulated witness duplicity. |
