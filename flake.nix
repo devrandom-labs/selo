@@ -42,7 +42,7 @@
           root = ./.;
           fileset = pkgs.lib.fileset.unions [
             (craneLib.fileset.commonCargoSources ./.)
-            ./crates/selo-verify/tests/corpus
+            ./crates/verify/tests/corpus
           ];
         };
         commonArgs = {

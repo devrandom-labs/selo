@@ -14,7 +14,6 @@ std = [
     "cesr/std",
     "cesr-stream/std",
     "keri-events/std",
-    "keri-codec/std",
     "keri/std",
     "thiserror/std",
 ]

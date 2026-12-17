@@ -2,10 +2,10 @@
 [workspace]
 resolver = "3"
 members = [
-    "crates/selo-verify",
-    "crates/selo-core",
-    "crates/selo-bombay",
-    "crates/selo-node",
+    "crates/verify",
+    "crates/core",
+    "crates/bombay",
+    "crates/node",
 ]
 
 [workspace.package]
@@ -38,9 +38,9 @@ serde = { version = "1", default-features = false, features = ["derive", "alloc"
 thiserror = { version = "2", default-features = false }
 
 # Internal workspace crates
-selo-verify = { path = "crates/selo-verify", default-features = false }
-selo-core = { path = "crates/selo-core", default-features = false }
-selo-bombay = { path = "crates/selo-bombay" }
+selo-verify = { path = "crates/verify", default-features = false }
+selo-core = { path = "crates/core", default-features = false }
+selo-bombay = { path = "crates/bombay" }
 
 [workspace.lints.rust]
 unsafe_code = "deny"

@@ -125,7 +125,8 @@ impl Verifier {
     /// Returns [`VerifyError`] if parsing, signature verification, pre-rotation
     /// commitment opening, witness quorum, or policy checks fail.
     pub fn verify_kel_stream(&self, stream: &[u8]) -> Result<VerifiedKel, VerifyError> {
-        if stream.is_empty() || stream.len() > self.policy.limits.frame.max_body_bytes * 64 {
+        let max_stream_bytes = self.policy.limits.frame.max_body_bytes.saturating_mul(64);
+        if stream.is_empty() || stream.len() > max_stream_bytes {
             return Err(VerifyError::FrameSize);
         }
 

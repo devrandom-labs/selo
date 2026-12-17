@@ -14,7 +14,6 @@ std = [
     "selo-verify/std",
     "cesr/std",
     "keri-events/std",
-    "keri-codec/std",
     "serde/std",
     "thiserror/std",
 ]

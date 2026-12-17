@@ -1,26 +1,25 @@
-# cargo-deny configuration. The full CI gate runs `cargo deny check advisories
-# licenses` (see .github/workflows/deny.yml): RustSec advisories for the locked
-# dependency tree, and a license allowlist for everything we ship.
+# cargo-deny configuration (enforced by `.github/workflows/deny.yml`).
 
 [advisories]
-# Ignored advisories go here, each with a reason. Keep this list empty unless a
-# vulnerable version is genuinely unavoidable — an unexplained ignore defeats
-# the gate.
-ignore = []
+version = 2
+yanked = "deny"
+ignore = [
+    { id = "RUSTSEC-2026-0542", reason = "Audited humantime 2.4.0 timestamp uses only via uhlc 0.8.2 and zenoh-util 1.10.1 (matches bombay/deny.toml)." },
+    { id = "RUSTSEC-2024-0436", reason = "Audited paste 1.0.15 only via token-cell 2.1.1 (matches bombay/deny.toml)." },
+    { id = "RUSTSEC-2026-0620", reason = "curve25519-dalek AVX-512 backend bug; selo never enables the AVX-512 backend (serial/fiat/AVX2 are unaffected). Remove once ed25519-dalek updates curve25519-dalek." },
+    { id = "RUSTSEC-2026-0387", reason = "crypto-bigint 0.5.5 via RustCrypto p256 0.13 / k256 0.13 in cesr-rs 0.12.0; remove once RustCrypto releases p256/k256 on patched crypto-bigint." },
+]
 
 [licenses]
-# Standard permissive allowlist. Anything outside this set fails the license
-# check and must be either added deliberately (with a note in the PR) or
-# replaced.
+version = 2
+unused-allowed-license = "allow"
+# Third-party dependencies stay restricted to this permissive allowlist.
 allow = [
-    "AGPL-3.0-only",
     "MIT",
     "Apache-2.0",
     "Apache-2.0 WITH LLVM-exception",
     "BSD-2-Clause",
     "BSD-3-Clause",
-    # Fjall's transitive varint-rs and xxhash-rust crates use these OSI-approved
-    # permissive licenses; retain explicit review instead of ignoring them.
     "0BSD",
     "BSL-1.0",
     "ISC",
@@ -31,8 +30,26 @@ allow = [
     "CC0-1.0",
 ]
 confidence-threshold = 0.8
+# First-party DevRandom crates (dual-licensed AGPL-3.0-only + commercial).
+exceptions = [
+    { crate = "bombay-rs", allow = ["AGPL-3.0-only"] },
+    { crate = "bombay-engine", allow = ["AGPL-3.0-only"] },
+    { crate = "bombay-macros", allow = ["AGPL-3.0-only"] },
+    { crate = "selo-verify", allow = ["AGPL-3.0-only"] },
+    { crate = "selo-core", allow = ["AGPL-3.0-only"] },
+    { crate = "selo-bombay", allow = ["AGPL-3.0-only"] },
+    { crate = "selo-node", allow = ["AGPL-3.0-only"] },
+]
 
 [licenses.private]
-# Workspace-local crates are unpublished so far; the license gate (which
-# exists for what we publish) skips them. Published crates keep full checks.
 ignore = true
+
+[bans]
+multiple-versions = "allow"
+wildcards = "deny"
+allow-wildcard-paths = true
+
+[sources]
+unknown-registry = "deny"
+unknown-git = "deny"
+allow-registry = ["https://github.com/rust-lang/crates.io-index"]

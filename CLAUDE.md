@@ -116,7 +116,7 @@ tests FAIL when the bug exists.
 
 **Shared conventions:** Rust edition 2024; **stable Rust only** (so non-Nix users
 can build with plain `rustup`); conventional commits with scope; dual
-MIT OR Apache-2.0; workspace dependencies declared once in root
+AGPL-3.0-only; workspace dependencies declared once in root
 `[workspace.dependencies]`; `nix flake check` is the one CI gate. Adopt
 `cargo-hakari` (workspace-hack) as nexus does.
 
