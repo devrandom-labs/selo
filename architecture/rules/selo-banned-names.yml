@@ -6,9 +6,8 @@ note: |-
   Source: AGENTS.md and bombay-behavior AGENTS.md; Evans, Domain-Driven Design (2003), ch. 10.
   Fix: Name the domain role, state, transition, or capability directly.
 files:
-  - crates/bombay-engine/src/**/*.rs
-  - crates/bombay-macros/src/**/*.rs
-  - crates/bombay/src/**/*.rs
+  - crates/**/*.rs
+  - tools/**/*.rs
 rule:
   any:
     - any:
@@ -17,7 +16,7 @@ rule:
         - kind: trait_item
       has:
         field: name
-        regex: '(Manager|Handler|Helper|Utils|Thing|Installation|Incarnation)$'
+        regex: '(Manager|Handler|Helper|Utils|Thing|Fold|Fact|Boundary|Installation|Incarnation)$'
     - kind: mod_item
       has:
         field: name

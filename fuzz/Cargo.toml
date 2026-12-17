@@ -1,0 +1,25 @@
+# Isolated Bolero fuzzing workspace for selo-verify and selo-core.
+# Keeps fuzzing dependencies out of the main workspace release/audit surface.
+[workspace]
+
+[package]
+name = "selo-fuzz"
+version = "0.0.0"
+edition = "2024"
+rust-version = "1.99"
+license = "AGPL-3.0-only"
+authors = ["Joel DSouza <joel@devrandom.co>"]
+repository = "https://github.com/devrandom-labs/selo"
+publish = false
+
+[dependencies]
+bolero = "0.13.4"
+selo-verify = { path = "../crates/verify" }
+selo-core = { path = "../crates/core" }
+
+# bolero requires a `fuzz` profile to exist.
+[profile.fuzz]
+inherits = "dev"
+opt-level = 3
+incremental = false
+codegen-units = 1

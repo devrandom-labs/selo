@@ -6,9 +6,8 @@ note: |-
   Source: AGENTS.md, Behavior engineering discipline.
   Fix: Move the `use` declaration to the enclosing module scope.
 files:
-  - crates/bombay-engine/src/**/*.rs
-  - crates/bombay-macros/src/**/*.rs
-  - crates/bombay/src/**/*.rs
+  - crates/**/*.rs
+  - tools/**/*.rs
 rule:
   kind: use_declaration
   inside:

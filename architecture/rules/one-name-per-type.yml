@@ -7,9 +7,8 @@ note: |
   per Concept". The same type must read the same everywhere.
   Fix: use the type's own name, or qualify it with its module (models::Error).
 files:
-  - crates/bombay-engine/src/**/*.rs
-  - crates/bombay-macros/src/**/*.rs
-  - crates/bombay/src/**/*.rs
+  - crates/**/*.rs
+  - tools/**/*.rs
 rule:
   any:
     - kind: use_as_clause

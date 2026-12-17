@@ -7,9 +7,8 @@ note: |
   "Pick One Word per Concept", "Class Names" (avoid Manager, Data, Info).
   Fix: prefix the domain noun, e.g. Entry -> Publication, Changes -> EventEdit.
 files:
-  - crates/bombay-engine/src/**/*.rs
-  - crates/bombay-macros/src/**/*.rs
-  - crates/bombay/src/**/*.rs
+  - crates/**/*.rs
+  - tools/**/*.rs
 rule:
   any:
     - kind: struct_item
