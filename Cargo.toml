@@ -1,33 +1,58 @@
-# selo (bombay-keri) — the KERI identity layer.
+# selo — KERI identity platform (hosted network services + client/verifier libraries).
 [workspace]
 resolver = "3"
-members = ["crates/selo-naming", "crates/selo-kel"]
+members = [
+    "crates/selo-verify",
+    "crates/selo-core",
+    "crates/selo-bombay",
+    "crates/selo-node",
+]
 
 [workspace.package]
 edition = "2024"
-rust-version = "1.96"
-license = "MIT OR Apache-2.0"
+rust-version = "1.99"
+license = "AGPL-3.0-only"
+authors = ["Joel DSouza <joel@devrandom.co>"]
 repository = "https://github.com/devrandom-labs/selo"
 
 [workspace.dependencies]
-thiserror = "2"
-proptest = "1"
-mnesis = "=0.3.1"
-keri-rs = "=0.0.15"
-keri-codec = "=0.9.0"
-keri-events = "=0.5.0"
-cesr-rs = "=0.11.1"
-cesr-stream = "=0.6.0"
-mnesis-store = { version = "=0.3.1", features = ["import"] }
-bytes = "1"
-futures = "0.3"
-mnesis-inmemory = { version = "=0.3.1", features = ["import"] }
-blake3 = "1"
-mnesis-fjall = { version = "=0.3.1", features = ["import"] }
-tempfile = "3"
+# Pure sans-IO CESR & KERI foundation (MIT OR Apache-2.0)
+cesr = { package = "cesr-rs", version = "0.12.0", default-features = false }
+cesr-stream = { version = "0.7.0", default-features = false }
+keri-events = { version = "0.6.0", default-features = false }
+keri-codec = { version = "0.10.0", default-features = false }
+keri = { package = "keri-rs", version = "0.1.0", default-features = false }
 
-# The "god-level" clippy config, adopted verbatim from the sibling repos
-# (see CLAUDE.md engineering rules).
+# Event-sourcing & storage (MIT OR Apache-2.0)
+mnesis = { version = "0.7.0", default-features = false, features = ["std"] }
+mnesis-store = { version = "0.7.0", default-features = false, features = ["std"] }
+mnesis-inmemory = "0.7.0"
+mnesis-fjall = "0.7.0"
+mnesis-postgres = "0.7.0"
+
+# Actor & mTLS Zenoh mesh runtime (AGPL-3.0-only)
+bombay = { package = "bombay-rs", version = "0.16.0" }
+
+# Core utilities
+serde = { version = "1", default-features = false, features = ["derive", "alloc"] }
+thiserror = { version = "2", default-features = false }
+
+# Internal workspace crates
+selo-verify = { path = "crates/selo-verify", default-features = false }
+selo-core = { path = "crates/selo-core", default-features = false }
+selo-bombay = { path = "crates/selo-bombay" }
+
+[workspace.lints.rust]
+unsafe_code = "deny"
+missing_docs = "warn"
+unreachable_pub = "deny"
+
 [workspace.lints.clippy]
 all = { level = "deny", priority = -1 }
-pedantic = { level = "warn", priority = -1 }
+pedantic = { level = "deny", priority = -1 }
+unwrap_used = "deny"
+expect_used = "deny"
+panic = "deny"
+todo = "deny"
+unimplemented = "deny"
+dbg_macro = "deny"

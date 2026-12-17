@@ -161,4 +161,8 @@ nix develop -c cargo test --workspace   # fast loop
 nix flake check -L                      # the gate
 ```
 
-License: MIT OR Apache-2.0.
+## License & Contributing
+
+Licensed under the GNU Affero General Public License v3.0 only (`AGPL-3.0-only`); see [LICENSE](LICENSE). Commercial and proprietary licensing is reserved exclusively by DevRandom.
+
+100% of copyright in this repository is held by DevRandom (Joel DSouza). External pull requests are **never** merged without a signed **Copyright Assignment Agreement** transferring full copyright ownership to DevRandom (contributors retain no ownership right or commercial veto over accepted contributions). See [CONTRIBUTING.md](CONTRIBUTING.md).

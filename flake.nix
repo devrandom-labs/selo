@@ -1,5 +1,5 @@
 {
-  description = "selo — KERI identity domain and canonical Zenoh naming";
+  description = "selo — KERI identity platform (hosted network services and multi-platform client/verifier libraries)";
 
   inputs = {
     nixpkgs.url = "github:nixos/nixpkgs/nixos-unstable";
@@ -26,33 +26,42 @@
       system:
       let
         pkgs = nixpkgs.legacyPackages.${system};
+        compilerTools = pkgs.lib.optionals pkgs.stdenv.hostPlatform.isDarwin [ pkgs.darwin.cctools ];
 
         # Nix and rustup resolve the same pinned toolchain declaration.
-        toolchain = fenix.packages.${system}.fromToolchainFile {
-          file = ./rust-toolchain.toml;
-          sha256 = "sha256-mvUGEOHYJpn3ikC5hckneuGixaC+yGrkMM/liDIDgoU=";
-        };
+        toolchain =
+          (fenix.packages.${system}.fromToolchainFile {
+            file = ./rust-toolchain.toml;
+            sha256 = "sha256-zm3dyIY2T414ZRR3EhLOvptzG6gta4WZUcawzMUWtqI=";
+          }).overrideAttrs
+            (previous: {
+              nativeBuildInputs = (previous.nativeBuildInputs or [ ]) ++ compilerTools;
+            });
         craneLib = (crane.mkLib pkgs).overrideToolchain toolchain;
-        # commonCargoSources yields the cargo-relevant fileset; toSource
-        # materializes it as the path crane's derivations require.
         src = pkgs.lib.fileset.toSource {
           root = ./.;
           fileset = pkgs.lib.fileset.unions [
             (craneLib.fileset.commonCargoSources ./.)
-            ./crates/selo-kel/tests/corpus
+            ./crates/selo-verify/tests/corpus
           ];
         };
         commonArgs = {
           inherit src;
-          pname = "selo-naming";
+          pname = "selo";
           version = "0.1.0";
           strictDeps = true;
+          nativeBuildInputs =
+            with pkgs;
+            [
+              pkg-config
+            ]
+            ++ compilerTools;
         };
         cargoArtifacts = craneLib.buildDepsOnly commonArgs;
       in
       {
         # The single gate: `nix flake check` (build, test, fmt, clippy, doc,
-        # doctest). Lanes mirror the sibling repos.
+        # doctest, and no_std checks for selo-verify & selo-core).
         checks = {
           selo-build = craneLib.cargoBuild (
             commonArgs
@@ -66,6 +75,13 @@
             // {
               inherit cargoArtifacts;
               cargoTestExtraArgs = "--workspace --all-targets";
+            }
+          );
+          selo-nostd = craneLib.mkCargoDerivation (
+            commonArgs
+            // {
+              inherit cargoArtifacts;
+              buildPhaseCargoCommand = "cargo check --locked -p selo-verify -p selo-core --no-default-features";
             }
           );
           selo-fmt = craneLib.cargoFmt commonArgs;
@@ -97,11 +113,9 @@
 
         formatter = pkgs.nixfmt;
 
-        # Deliberately light: the shell builds no check derivations on entry —
-        # verification is gated by `nix flake check`, and hooks stay silent so
-        # agent and CI shells never block on decoration.
         devShells.default = craneLib.devShell {
           packages = with pkgs; [
+            pkg-config
             fenix.packages.${system}.rust-analyzer
           ];
         };

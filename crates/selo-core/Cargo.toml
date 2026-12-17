@@ -1,0 +1,31 @@
+[package]
+name = "selo-core"
+version = "0.1.0"
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+authors.workspace = true
+repository.workspace = true
+description = "Pure sans-IO KERI controller primitives, canonical CesrFrame, custody port, and wake types (no_std + alloc / wasm32)"
+
+[features]
+default = ["std"]
+std = [
+    "selo-verify/std",
+    "cesr/std",
+    "keri-events/std",
+    "keri-codec/std",
+    "serde/std",
+    "thiserror/std",
+]
+
+[dependencies]
+selo-verify = { workspace = true }
+cesr = { workspace = true, features = ["core", "crypto", "alloc"] }
+keri-events = { workspace = true, features = ["alloc"] }
+keri-codec = { workspace = true, features = ["alloc"] }
+serde = { workspace = true }
+thiserror = { workspace = true }
+
+[lints]
+workspace = true

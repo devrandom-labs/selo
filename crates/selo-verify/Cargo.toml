@@ -1,0 +1,31 @@
+[package]
+name = "selo-verify"
+version = "0.1.0"
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+authors.workspace = true
+repository.workspace = true
+description = "Pure stateless KERI KEL, witness, delegation, and ACDC verifier (no_std + alloc / wasm32)"
+
+[features]
+default = ["std"]
+std = [
+    "cesr/std",
+    "cesr-stream/std",
+    "keri-events/std",
+    "keri-codec/std",
+    "keri/std",
+    "thiserror/std",
+]
+
+[dependencies]
+cesr = { workspace = true, features = ["core", "crypto", "alloc"] }
+cesr-stream = { workspace = true, features = ["alloc"] }
+keri-events = { workspace = true, features = ["alloc"] }
+keri-codec = { workspace = true, features = ["alloc"] }
+keri = { workspace = true, features = ["alloc", "wire"] }
+thiserror = { workspace = true }
+
+[lints]
+workspace = true

@@ -1,0 +1,22 @@
+[package]
+name = "selo-node"
+version = "0.1.0"
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+authors.workspace = true
+repository.workspace = true
+description = "Single multi-role pure-meshed Bombay binary for Selo Witness, Registrar, Relay, Router, and Watcher nodes"
+
+[dependencies]
+selo-core = { workspace = true, features = ["std"] }
+selo-bombay = { workspace = true }
+bombay = { workspace = true, features = ["durable", "remote"] }
+mnesis = { workspace = true }
+mnesis-store = { workspace = true }
+mnesis-fjall = { workspace = true }
+mnesis-postgres = { workspace = true }
+thiserror = { workspace = true, features = ["std"] }
+
+[lints]
+workspace = true
