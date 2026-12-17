@@ -115,6 +115,7 @@
 
         devShells.default = craneLib.devShell {
           packages = with pkgs; [
+            ast-grep
             jq
             just
             pkg-config

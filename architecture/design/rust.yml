@@ -1,0 +1,460 @@
+# Rust syntax used by facts.sh. The report applies names and count thresholds.
+id: primitive
+language: Rust
+rule:
+  any:
+    - kind: parameter
+      inside:
+        kind: parameters
+        inside: {any: [{kind: function_item}, {kind: function_signature_item}]}
+      has:
+        field: pattern
+        any:
+          - {kind: identifier, pattern: $NAME}
+          - {kind: ref_pattern, has: {kind: identifier, pattern: $NAME}}
+    - kind: field_declaration
+      inside:
+        kind: field_declaration_list
+        inside: {kind: struct_item}
+      has: {field: name, pattern: $NAME}
+  has: {field: type, pattern: $TYPE}
+---
+id: column
+language: Rust
+rule:
+  kind: call_expression
+  has:
+    field: function
+    kind: field_expression
+    all:
+      - has:
+          field: value
+          kind: scoped_identifier
+          pattern: $COLUMN
+          has: {field: path, regex: 'Column$'}
+      - has:
+          field: field
+          regex: '^(eq|ne|is_null|is_not_null|is_in|is_not_in|lt|lte|gt|gte)$'
+---
+id: length-comparison
+language: Rust
+utils:
+  length: {kind: call_expression, pattern: '$VALUE.len()'}
+  number: {any: [{kind: integer_literal}, {kind: float_literal}]}
+rule:
+  kind: binary_expression
+  all:
+    - has: {field: operator, regex: '^(==|!=|<=|>=|<|>)$'}
+    - any:
+        - all:
+            - has: {field: left, matches: length}
+            - has: {field: right, matches: number}
+        - all:
+            - has: {field: left, matches: number}
+            - has: {field: right, matches: length}
+---
+id: length-range
+language: Rust
+utils:
+  number: {any: [{kind: integer_literal}, {kind: float_literal}]}
+rule:
+  kind: call_expression
+  any:
+    - pattern: '($LOW..=$HIGH).contains(&$VALUE.len())'
+    - pattern: '($LOW..$HIGH).contains(&$VALUE.len())'
+    - pattern: '(..=$HIGH).contains(&$VALUE.len())'
+    - pattern: '(..$HIGH).contains(&$VALUE.len())'
+    - pattern: '($LOW..).contains(&$VALUE.len())'
+constraints:
+  LOW: {matches: number}
+  HIGH: {matches: number}
+---
+id: state-comparison
+language: Rust
+utils:
+  state-name: {regex: '(?i)(state|status)$'}
+  state:
+    any:
+      - {kind: identifier, matches: state-name}
+      - {kind: field_expression, has: {field: field, matches: state-name}}
+      - kind: scoped_identifier
+        all:
+          - has: {field: name, matches: state-name}
+          - has: {field: path, regex: 'Column$'}
+      - kind: unary_expression
+        regex: '^\*'
+        has: {matches: state}
+      - kind: call_expression
+        all:
+          - has:
+              field: function
+              kind: field_expression
+              all:
+                - has: {field: value, matches: state}
+                - has: {field: field, regex: '^as_str$'}
+          - has: {field: arguments, pattern: {context: 'f()', selector: arguments}}
+  literal:
+    pattern: $LITERAL
+    any: [{kind: string_literal}, {kind: raw_string_literal}]
+  state-arm:
+    kind: match_pattern
+    inside:
+      kind: match_arm
+      field: pattern
+      inside:
+        kind: match_block
+        inside:
+          kind: match_expression
+          has: {field: value, matches: state}
+  arm-literal:
+    inside:
+      any:
+        - all:
+            - matches: state-arm
+            - not: {has: {field: condition, pattern: $LITERAL}}
+        - {kind: or_pattern, matches: arm-literal}
+rule:
+  any:
+    - kind: binary_expression
+      all:
+        - has: {field: operator, regex: '^(==|!=|<=|>=|<|>)$'}
+        - any:
+            - all:
+                - has: {field: left, matches: state}
+                - has: {field: right, matches: literal}
+            - all:
+                - has: {field: left, matches: literal}
+                - has: {field: right, matches: state}
+    - kind: call_expression
+      all:
+        - has:
+            field: function
+            kind: field_expression
+            all:
+              - has: {field: value, matches: state}
+              - has: {field: field, regex: '^(eq|ne|lt|le|lte|gt|ge|gte)$'}
+        - has:
+            field: arguments
+            pattern: {context: 'f($LITERAL)', selector: arguments}
+            has: {any: [{kind: string_literal}, {kind: raw_string_literal}]}
+    - all:
+        - matches: literal
+        - matches: arm-literal
+---
+id: variant
+language: Rust
+rule:
+  kind: enum_variant
+  has: {field: name, pattern: $NAME}
+  inside:
+    kind: enum_variant_list
+    inside:
+      kind: enum_item
+      has: {field: name, pattern: $ENUM}
+---
+id: same-name
+language: Rust
+rule:
+  any: [{kind: struct_item}, {kind: enum_item}, {kind: trait_item}]
+  all:
+    - has: {kind: visibility_modifier, regex: '^pub$'}
+    - has: {field: name, pattern: $NAME}
+---
+id: module
+language: Rust
+rule:
+  kind: mod_item
+  inside: {kind: source_file}
+  all:
+    - has: {kind: visibility_modifier, regex: '^pub$'}
+    - has: {field: name, pattern: $NAME}
+    - not: {has: {field: body, kind: declaration_list}}
+---
+id: module-path
+language: Rust
+utils:
+  crate: {regex: '^(::\s*)?(r#)?[\p{XID_Start}_]\p{XID_Continue}*$'}
+rule:
+  all:
+    - not: {inside: {kind: scoped_use_list, field: list, stopBy: end}}
+    - any:
+        - any: [{kind: scoped_identifier}, {kind: scoped_type_identifier}]
+          all:
+            - has: {field: path, matches: crate, pattern: $CRATE}
+            - has: {field: name, pattern: $NAME}
+        - kind: use_wildcard
+          has: {matches: crate, pattern: $CRATE}
+---
+id: module-group
+language: Rust
+rule:
+  any:
+    - kind: identifier
+    - kind: scoped_identifier
+    - kind: scoped_use_list
+    - kind: use_as_clause
+    - kind: use_wildcard
+  all:
+    - inside: {kind: use_list}
+    - inside:
+        kind: scoped_use_list
+        field: list
+        stopBy: {kind: scoped_use_list}
+        all:
+          - has:
+              field: path
+              regex: '^(::\s*)?(r#)?[\p{XID_Start}_]\p{XID_Continue}*$'
+              pattern: $CRATE
+          - not: {inside: {kind: scoped_use_list, field: list, stopBy: end}}
+---
+id: test-module
+language: Rust
+rule:
+  kind: declaration_list
+  pattern: $BODY
+  inside:
+    kind: mod_item
+    field: body
+    follows:
+      kind: attribute_item
+      has:
+        kind: attribute
+        all:
+          - has: {kind: identifier, regex: '^(r#)?cfg$'}
+          - has:
+              field: arguments
+              kind: token_tree
+              all:
+                - has: {kind: identifier, regex: '^(r#)?test$'}
+                - not:
+                    has:
+                      not:
+                        any:
+                          - {regex: '^(\(|\)|,)$'}
+                          - {kind: 'line_comment, block_comment'}
+                          - {kind: identifier, regex: '^(r#)?test$'}
+      stopBy:
+        not: {any: [{kind: attribute_item}, {kind: line_comment}, {kind: block_comment}]}
+transform:
+  SPACE:
+    replace: {source: $BODY, replace: '[^\n]+', by: ' '}
+fix: '{$SPACE}'
+---
+# Hidden DTOs: positional tuples that stand in for a named domain type.
+# Rust parses () as unit_type. A tuple in a fn(..) or Fn(..) argument list sits
+# in parameters, a tuple in an array length or const block computes a constant,
+# and a PhantomData marker holds no value, so none of those match.
+# A named field reports its name, an unnamed field its struct or variant.
+id: dto-tuple-field
+language: Rust
+utils:
+  phantom-data:
+    kind: generic_type
+    has:
+      field: type
+      any:
+        - {kind: type_identifier, regex: '^(r#)?PhantomData$'}
+        - {kind: scoped_type_identifier, has: {field: name, regex: '^(r#)?PhantomData$'}}
+  tuple:
+    kind: tuple_type
+    pattern: $TUPLE
+    has:
+      nthChild:
+        position: 2
+        ofRule: {not: {kind: 'line_comment, block_comment'}}
+    not:
+      any:
+        - inside:
+            kind: parameters
+            stopBy: {kind: 'field_declaration, ordered_field_declaration_list'}
+        - inside:
+            kind: array_type
+            field: length
+            stopBy: {kind: 'field_declaration, ordered_field_declaration_list'}
+        - inside:
+            kind: block
+            stopBy: {kind: 'field_declaration, ordered_field_declaration_list'}
+        - inside: {matches: phantom-data, stopBy: {kind: 'field_declaration, ordered_field_declaration_list'}}
+  type-boundary:
+    any:
+      - {kind: 'parameters, block, struct_item, enum_item, union_item, function_item, function_signature_item'}
+      - {matches: phantom-data}
+      - {inside: {kind: array_type, field: length}}
+  holds-tuple:
+    any:
+      - {matches: tuple}
+      - {has: {matches: tuple, stopBy: {matches: type-boundary}}}
+rule:
+  any:
+    - kind: field_declaration
+      all:
+        - has: {field: name, pattern: $NAME}
+        - has: {field: type, matches: holds-tuple}
+    - kind: 'tuple_type, generic_type, reference_type, pointer_type, array_type, abstract_type, dynamic_type, bounded_type, function_type, scoped_type_identifier'
+      matches: holds-tuple
+      inside:
+        kind: ordered_field_declaration_list
+        inside: {kind: 'struct_item, enum_variant', field: body, has: {field: name, pattern: $NAME}}
+---
+# Every function returning three or more positional values, and public or trait
+# functions returning two or more.
+id: dto-tuple-return
+language: Rust
+utils:
+  phantom-data:
+    kind: generic_type
+    has:
+      field: type
+      any:
+        - {kind: type_identifier, regex: '^(r#)?PhantomData$'}
+        - {kind: scoped_type_identifier, has: {field: name, regex: '^(r#)?PhantomData$'}}
+  tuple:
+    kind: tuple_type
+    pattern: $TUPLE
+    has:
+      nthChild:
+        position: 2
+        ofRule: {not: {kind: 'line_comment, block_comment'}}
+    not:
+      any:
+        - inside:
+            kind: parameters
+            stopBy: {kind: 'function_item, function_signature_item'}
+        - inside:
+            kind: array_type
+            field: length
+            stopBy: {kind: 'function_item, function_signature_item'}
+        - inside:
+            kind: block
+            stopBy: {kind: 'function_item, function_signature_item'}
+        - inside: {matches: phantom-data, stopBy: {kind: 'function_item, function_signature_item'}}
+  type-boundary:
+    any:
+      - {kind: 'parameters, block, struct_item, enum_item, union_item, function_item, function_signature_item'}
+      - {matches: phantom-data}
+      - {inside: {kind: array_type, field: length}}
+  wide-tuple:
+    matches: tuple
+    has:
+      nthChild:
+        position: 3
+        ofRule: {not: {kind: 'line_comment, block_comment'}}
+rule:
+  kind: 'function_item, function_signature_item'
+  all:
+    - has: {field: name, pattern: $NAME}
+    - any:
+        - has:
+            field: return_type
+            any:
+              - {matches: wide-tuple}
+              - {has: {matches: wide-tuple, stopBy: {matches: type-boundary}}}
+        - all:
+            - any:
+                - has: {kind: visibility_modifier, regex: '^pub'}
+                - inside: {kind: declaration_list, inside: {kind: trait_item}}
+            - has:
+                field: return_type
+                any:
+                  - {matches: tuple}
+                  - {has: {matches: tuple, stopBy: {matches: type-boundary}}}
+---
+# One match per suppressed lint, including cfg_attr(.., allow(..)). $OWNER is
+# the item that an outer attribute decorates, $SCOPE the item whose body holds
+# an inner attribute. Neither is set for an inner attribute of a file.
+id: dto-suppressed-lint
+language: Rust
+utils:
+  non-comment: {not: {kind: 'line_comment, block_comment'}}
+  attribute-prefix: {kind: 'attribute_item, visibility_modifier, line_comment, block_comment'}
+  cfg-attr-tree:
+    kind: token_tree
+    any:
+      - inside: {kind: attribute, field: arguments}
+      - follows:
+          kind: identifier
+          regex: '^(r#)?cfg_attr$'
+          stopBy: {matches: non-comment}
+          follows: {regex: '^,$', stopBy: {matches: non-comment}}
+  allow-tree:
+    kind: token_tree
+    follows:
+      kind: identifier
+      regex: '^(r#)?(allow|expect)$'
+      stopBy: {matches: non-comment}
+      follows: {regex: '^,$', stopBy: {matches: non-comment}}
+  named:
+    any:
+      - has: {field: name, pattern: $OWNER}
+      - {kind: impl_item, has: {field: type, pattern: $OWNER}}
+  scope:
+    any:
+      - has: {field: name, pattern: $SCOPE}
+      - {kind: impl_item, has: {field: type, pattern: $SCOPE}}
+rule:
+  kind: identifier
+  regex: '^(r#)?(type_complexity|too_many_arguments)$'
+  pattern: $LINT
+  all:
+    - follows:
+        regex: '^::$'
+        stopBy: {matches: non-comment}
+        follows:
+          kind: identifier
+          regex: '^(r#)?clippy$'
+          stopBy: {matches: non-comment}
+          follows: {regex: '^(\(|,)$', stopBy: {matches: non-comment}}
+    - any:
+        - inside:
+            kind: token_tree
+            inside:
+              kind: attribute
+              field: arguments
+              all:
+                - has: {kind: identifier, regex: '^(r#)?(allow|expect)$'}
+                - not: {has: {kind: scoped_identifier}}
+        - all:
+            - inside:
+                matches: allow-tree
+                inside: {matches: cfg-attr-tree}
+            - inside:
+                kind: attribute
+                stopBy: end
+                all:
+                  - has: {kind: identifier, regex: '^(r#)?cfg_attr$'}
+                  - not: {has: {kind: scoped_identifier}}
+            - not:
+                inside:
+                  kind: token_tree
+                  stopBy: {kind: attribute}
+                  not: {any: [{matches: cfg-attr-tree}, {matches: allow-tree}]}
+    - inside: {kind: 'attribute_item, inner_attribute_item', stopBy: end}
+    - any:
+        - inside:
+            kind: attribute_item
+            stopBy: end
+            inside:
+              kind: ordered_field_declaration_list
+              inside: {kind: 'struct_item, enum_variant', field: body, has: {field: name, pattern: $OWNER}}
+        - inside:
+            kind: attribute_item
+            stopBy: end
+            precedes:
+              matches: named
+              not: {matches: attribute-prefix}
+              stopBy: {not: {matches: attribute-prefix}}
+        - inside:
+            kind: inner_attribute_item
+            stopBy: end
+            inside: {kind: 'declaration_list, block', inside: {field: body, matches: scope}}
+        - kind: identifier
+---
+# $SCOPE is the closest enclosing function.
+id: dto-tuple-index
+language: Rust
+rule:
+  kind: field_expression
+  has: {field: field, kind: integer_literal, regex: '^([2-9]|[1-9][0-9]+)$', pattern: $IDX}
+  any:
+    - inside: {kind: function_item, stopBy: end, has: {field: name, pattern: $SCOPE}}
+    - kind: field_expression

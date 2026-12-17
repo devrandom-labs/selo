@@ -1,0 +1,3 @@
+# Architecture rules for `ast-grep scan` in Selo.
+ruleDirs:
+  - rules
