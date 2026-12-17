@@ -38,9 +38,9 @@ serde = { version = "1", default-features = false, features = ["derive", "alloc"
 thiserror = { version = "2", default-features = false }
 
 # Internal workspace crates
-selo-verify = { path = "crates/verify", default-features = false }
-selo-core = { path = "crates/core", default-features = false }
-selo-bombay = { path = "crates/bombay" }
+selo-verify = { version = "0.1.0", path = "crates/verify", default-features = false }
+selo-core = { version = "0.1.0", path = "crates/core", default-features = false }
+selo-bombay = { version = "0.1.0", path = "crates/bombay" }
 
 [workspace.lints.rust]
 unsafe_code = "deny"
