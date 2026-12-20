@@ -111,7 +111,7 @@ pub(crate) fn find_active_anchor<'a>(
         .ok_or(VerifyError::Rejected(Rejection::Delegation(
             DelegationError::SealNotFound,
         )))?;
-    if !event_anchors_delegated(anchor.event(), delegated) {
+    if event_anchors_delegated(anchor.event(), delegated) != SealMatchVerdict::Matched {
         return Err(VerifyError::Rejected(Rejection::Delegation(
             DelegationError::SealNotFound,
         )));
@@ -167,6 +167,13 @@ pub(crate) fn build_verified_contest_chain<'a>(
         let Some(chal_coord) = cur_challenger.delegation_anchor() else {
             break;
         };
+        if ancestor.state().prefix() != inc_coord.aid()
+            || ancestor.state().prefix() != chal_coord.aid()
+        {
+            return Err(VerifyError::Rejected(Rejection::Delegation(
+                DelegationError::DelegatorMismatch,
+            )));
+        }
         let Some(next_incumbent) = ancestor.event_by_coordinate(inc_coord) else {
             break;
         };
@@ -189,13 +196,18 @@ pub(crate) fn anchor_coordinate_of(anchor: &VerifiedEvent) -> EventCoordinate {
     anchor.coordinate().clone()
 }
 
-fn event_anchors_delegated(delegating: &KeriEvent<'_>, delegated: &KeriEvent<'_>) -> bool {
+fn event_anchors_delegated(
+    delegating: &KeriEvent<'_>,
+    delegated: &KeriEvent<'_>,
+) -> SealMatchVerdict {
     let target = coordinate_slice_of(delegated.prefix(), delegated.sn().value(), delegated.said());
-    delegating.anchors().iter().any(|seal| match seal {
-        Seal::Event { i, s, d } => {
-            seal_matches_coordinate(coordinate_slice_of(i, s.value(), d), target)
+    for seal in delegating.anchors() {
+        if let Seal::Event { i, s, d } = seal
+            && seal_matches_coordinate(coordinate_slice_of(i, s.value(), d), target)
                 == SealMatchVerdict::Matched
+        {
+            return SealMatchVerdict::Matched;
         }
-        _ => false,
-    })
+    }
+    SealMatchVerdict::NotMatched
 }

@@ -18,10 +18,17 @@ use crate::kel::{
 
 /// Cryptographically authenticated KERI signed message envelope (`exn`).
 ///
-/// Note on trust scope: `VerifiedEnvelope` proves that the signer's verified KEL
-/// authority signed the exact canonical `exn` body (`body_bytes`) and that no
-/// unverified `-L` pathed attachments were present. Application-layer freshness
-/// (`datetime`) and any embedded SADs (`embeds`) remain caller responsibilities.
+/// # Trust Scope
+///
+/// `VerifiedEnvelope` proves that the terminal key state reached by the supplied
+/// KEL stream signed the exact canonical `exn` body (`body_bytes`) and that no
+/// unverified `-L` pathed attachments were present. Because `selo-verify` is
+/// stateless, **KEL completeness and freshness** (defending against an attacker
+/// replaying a truncated historical KEL before a key rotation with compromised
+/// prior keys), exchange timestamp freshness (`datetime`), and embedded SADs
+/// (`embeds`) remain caller responsibilities: callers MUST verify that
+/// [`Self::signer_snapshot`] (sequence number and last-establishment SAID) is
+/// at least as current as their durable or witness-attested key state.
 #[derive(Clone, Debug)]
 pub struct VerifiedEnvelope {
     exn: Exn<'static>,

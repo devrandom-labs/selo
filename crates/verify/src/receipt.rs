@@ -476,6 +476,8 @@ fn verify_receipt_transferables(
         let Some(establishment) = endorser_kel.establishment_at(endorsement.sn.value()) else {
             return Err(VerifyError::Receipt(ReceiptError::EstablishmentMismatch));
         };
+        // Conservatively charge the budget for both upstream `endorsed_by` and the
+        // explicit `Authority::verify` threshold check so neither pass is unbounded.
         budget.consume(endorsement.sigs.len())?;
         receipted
             .endorsed_by(&endorsement, Some(&establishment))

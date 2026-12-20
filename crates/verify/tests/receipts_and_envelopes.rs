@@ -290,6 +290,7 @@ fn detached_rct_couples_and_witness_receipt_set_quorum() -> TestOutcome {
 }
 
 struct TransferableReceiptCases<'a> {
+    subj_icp_frame: &'a [u8],
     subj_event: &'a VerifiedEvent,
     end_kel: &'a VerifiedKel,
     end_aid: &'a Identifier<'static>,
@@ -324,6 +325,13 @@ fn assert_transferable_receipt_cases(
         lax.verify_detached_receipt(cases.subj_event, cases.full_rct),
         Err(VerifyError::Receipt(ReceiptError::EvidenceRequired))
     ));
+    // Inside a KEL stream, an unverified -F transferable receipt MUST fail closed with EvidenceRequired.
+    let mut stream_with_trans_rct = cases.subj_icp_frame.to_vec();
+    stream_with_trans_rct.extend_from_slice(cases.full_rct);
+    assert!(matches!(
+        lax.verify_kel_stream(&stream_with_trans_rct),
+        Err(VerifyError::Receipt(ReceiptError::EvidenceRequired))
+    ));
     assert!(matches!(
         strict.verify_detached_receipt_with_endorsers(
             cases.subj_event,
@@ -356,7 +364,8 @@ fn detached_transferable_receipt_enforces_threshold_establishment_and_policy() -
         .next_threshold(SigningThreshold::Simple(1))
         .build()?;
     let subj_aid = subj_icp.identifier().ok_or("subj aid")?;
-    let subj_kel = lax.verify_kel_stream(&sign_event(&subj_icp, &[(0, &subj_k0.pair)], &[])?)?;
+    let subj_icp_frame = sign_event(&subj_icp, &[(0, &subj_k0.pair)], &[])?;
+    let subj_kel = lax.verify_kel_stream(&subj_icp_frame)?;
 
     let (end_k0, end_k1, end_k2) = (gen_key()?, gen_key()?, gen_key()?);
     let end_icp = InceptionBuilder::new()
@@ -435,6 +444,7 @@ fn detached_transferable_receipt_enforces_threshold_establishment_and_policy() -
         lax,
         strict,
         &TransferableReceiptCases {
+            subj_icp_frame: &subj_icp_frame,
             subj_event: &subj_kel.events()[0],
             end_kel: &end_kel,
             end_aid: &end_aid,

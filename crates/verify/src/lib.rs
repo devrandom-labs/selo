@@ -269,6 +269,12 @@ impl Verifier {
     /// chain bounded by `max_delegation_depth`) and authenticate one canonical signed `exn`
     /// message envelope against the signer's verified terminal key state (HLD §8.1).
     ///
+    /// # Trust Scope
+    ///
+    /// Because verification is stateless, KEL completeness and freshness belong to the caller:
+    /// compare [`VerifiedEnvelope::signer_snapshot`] against durable or witness-attested state
+    /// to reject envelopes signed under keys from a truncated historical KEL.
+    ///
     /// # Errors
     /// Returns [`VerifyError`] if KEL verification, delegation chain validation, envelope
     /// parsing, trailing-byte checks, pathed-attachment refusal, sender matching, or

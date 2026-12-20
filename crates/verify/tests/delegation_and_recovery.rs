@@ -758,6 +758,17 @@ fn delegated_recovery_rule_b3_and_rule_c_multi_level_cascade() -> TestOutcome {
         )?,
         RecoveryVerdict::Supersedes
     );
+    // Unrelated ancestor KEL at level 1 MUST fail loudly with DelegatorMismatch, not silent Undecided.
+    assert!(matches!(
+        verifier.verify_same_sn_contest(
+            &leaf_incumbent_c,
+            &fx.leaf_drt_c_frame,
+            &[&fx.mid_after_c, &leaf_incumbent_c],
+        ),
+        Err(VerifyError::Rejected(Rejection::Delegation(
+            DelegationError::DelegatorMismatch
+        )))
+    ));
     Ok(())
 }
 
@@ -1166,6 +1177,81 @@ fn anchored_unauthenticated_drt_challenger_fails_as_unauthenticated_conflict() -
     assert!(matches!(
         verifier.verify_same_sn_contest(&sub_kel, &forged_earlier_frame, &[&del_kel]),
         Err(VerifyError::UnauthenticatedConflict { sn: 1, .. })
+    ));
+    Ok(())
+}
+
+#[test]
+fn contest_witness_floor_and_plain_rot_precedence_on_delegated_kel() -> TestOutcome {
+    let lax = Verifier::new(VerificationPolicy::standard());
+    let strict = Verifier::new(VerificationPolicy::standard().min_witnesses(1));
+    let (del_k0, del_k1) = (gen_key()?, gen_key()?);
+    let (sub_k0, sub_k1, sub_k2) = (gen_key()?, gen_key()?, gen_key()?);
+    let w0 = gen_witness()?;
+    let fake_w = gen_witness()?;
+
+    // Delegator has 0 witnesses; subordinate has 1 witness (min_verified_toad = 1).
+    let del_icp = build_simple_icp(&del_k0, &del_k1)?;
+    let del_aid = del_icp.identifier().ok_or("del aid")?;
+    let del_icp_frame = sign_event(&del_icp, &del_k0.pair, &[])?;
+
+    let sub_dip = DelegatedInceptionBuilder::new(del_aid.clone())
+        .keys(vec![sub_k0.vk.clone()])
+        .threshold(SigningThreshold::Simple(1))
+        .next_keys(vec![sub_k1.next_digest.clone()])
+        .next_threshold(SigningThreshold::Simple(1))
+        .witnesses(vec![w0.prefix.clone()])
+        .witness_threshold(1)
+        .build()?;
+    let sub_aid = sub_dip.identifier().ok_or("sub aid")?;
+    let sub_dip_frame = sign_event(&sub_dip, &sub_k0.pair, &[(0, &w0.pair)])?;
+
+    let del_ixn_1 = build_anchor_ixn(
+        &del_aid,
+        del_icp.said(),
+        1,
+        vec![event_seal(&sub_dip, &sub_aid, 0)],
+    )?;
+    let del_kel = lax.verify_kel_stream(&concat(&[
+        &del_icp_frame,
+        &sign_event(&del_ixn_1, &del_k0.pair, &[])?,
+    ]))?;
+    let sub_kel = lax.verify_delegated_kel_stream(&sub_dip_frame, &del_kel)?;
+
+    // Contest witness floor: kel has 0 witnesses -> InsufficientWitnessPolicy.
+    assert!(matches!(
+        strict.verify_same_sn_contest(&del_kel, &del_icp_frame, &[]),
+        Err(VerifyError::InsufficientWitnessPolicy)
+    ));
+    // Contest witness floor: sub_kel satisfies min_witnesses(1), but delegator has 0 -> InsufficientWitnessPolicy.
+    assert!(matches!(
+        strict.verify_same_sn_contest(&sub_kel, &sub_dip_frame, &[&del_kel]),
+        Err(VerifyError::InsufficientWitnessPolicy)
+    ));
+
+    // Plain rot with invalid witness removals on a delegated KEL MUST fail with PlainRotationOnDelegatedState.
+    let bad_plain_rot = RotationBuilder::new()
+        .prefix(sub_aid)
+        .prior_event_said(sub_dip.said().clone())
+        .keys(vec![sub_k1.vk.clone()])
+        .prior_witnesses(vec![fake_w.prefix.clone()])
+        .witness_removals(vec![fake_w.prefix])
+        .sn(1)
+        .threshold(SigningThreshold::Simple(1))
+        .next_keys(vec![sub_k2.next_digest.clone()])
+        .next_threshold(SigningThreshold::Simple(1))
+        .build()?;
+    assert!(matches!(
+        lax.verify_delegated_kel_stream(
+            &concat(&[
+                &sub_dip_frame,
+                &sign_event(&bad_plain_rot, &sub_k1.pair, &[])?
+            ]),
+            &del_kel
+        ),
+        Err(VerifyError::Rejected(Rejection::Delegation(
+            DelegationError::PlainRotationOnDelegatedState
+        )))
     ));
     Ok(())
 }

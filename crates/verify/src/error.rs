@@ -46,17 +46,17 @@ pub enum VerifyError {
     #[error("CESR frame contained trailing bytes after a single message")]
     TrailingBytes,
     /// Canonical JSON or CESR attachment decoding failed for a single event frame.
-    #[error("{0}")]
-    EventWire(#[source] EventMessageError),
+    #[error(transparent)]
+    EventWire(EventMessageError),
     /// Canonical JSON or CESR attachment decoding failed for a signed exchange envelope.
-    #[error("{0}")]
-    EnvelopeWire(#[source] EventMessageError),
+    #[error(transparent)]
+    EnvelopeWire(EventMessageError),
     /// Mixed-stream CESR message decoding failed.
-    #[error("{0}")]
-    Message(#[source] MessageError),
+    #[error(transparent)]
+    Message(MessageError),
     /// Detached receipt message decoding failed.
-    #[error("{0}")]
-    ReceiptWire(#[source] ReceiptMessageError),
+    #[error(transparent)]
+    ReceiptWire(ReceiptMessageError),
     /// Stream contained a KERI message kind unsupported in KEL verification.
     #[error("unexpected KERI message type in stream: {kind:?}")]
     UnexpectedMessageKind {
@@ -73,20 +73,20 @@ pub enum VerifyError {
     #[error("conflicting canonical body bytes for identical event coordinate")]
     ConflictingEventBody,
     /// Cryptographic or state-machine verification rejected a KEL event.
-    #[error("{0}")]
-    Rejected(#[source] Rejection),
+    #[error(transparent)]
+    Rejected(Rejection),
     /// Transferable receipt endorser signatures did not satisfy the endorser's signing threshold.
     #[error("transferable receipt endorsement failed endorser threshold: {0}")]
     EndorsementThreshold(#[source] Rejection),
     /// Detached receipt verification rejected the receipt.
-    #[error("{0}")]
-    Receipt(#[source] ReceiptError),
+    #[error(transparent)]
+    Receipt(ReceiptError),
     /// Signed exchange envelope verification rejected the envelope.
-    #[error("{0}")]
-    Exchange(#[source] ExchangeError),
+    #[error(transparent)]
+    Exchange(ExchangeError),
     /// Same-sn contest evidence was inconsistent with the recorded KEL.
-    #[error("{0}")]
-    ContestEvidence(#[source] EvidenceError),
+    #[error(transparent)]
+    ContestEvidence(EvidenceError),
     /// Non-transferable receipt couple signature failed cryptographic verification.
     #[error("non-transferable receipt couple signature verification failed: {0}")]
     CoupleSignature(#[source] VerificationError),

@@ -602,3 +602,104 @@ fn unexpected_message_kind_sig_limit_and_nontransferable_precedence_rejected() -
     ));
     Ok(())
 }
+
+#[test]
+fn nontransferable_sn_gap_and_non_adjacent_duplicate_forged_wig_rejected() -> TestOutcome {
+    let verifier = Verifier::new(VerificationPolicy::standard());
+    let (k0, k1) = (
+        KeyPair::<Ed25519>::generate()?,
+        KeyPair::<Ed25519>::generate()?,
+    );
+    let (w0, attacker) = (
+        KeyPair::<Ed25519>::generate()?,
+        KeyPair::<Ed25519>::generate()?,
+    );
+    let vk0 = VerifyingKey::from_matter(k0.verfer(VerKeyCode::Ed25519)?.into_static());
+    let vk1 = VerifyingKey::from_matter(k1.verfer(VerKeyCode::Ed25519)?.into_static());
+    let d1 = Digest::from_matter(digest(DigestCode::Blake3_512, &vk1.to_qb64b())?);
+    let w0_prefix = BasicPrefix::from_matter(w0.verfer(VerKeyCode::Ed25519N)?.into_static());
+
+    // Non-transferable KEL + sn=2 gap MUST fail terminally with NonTransferableState, not OutOfOrder.
+    let nt_icp = InceptionBuilder::new()
+        .keys(vec![vk0.clone()])
+        .threshold(SigningThreshold::Simple(1))
+        .next_keys(vec![])
+        .next_threshold(SigningThreshold::Simple(0))
+        .build()?;
+    let nt_aid = nt_icp.identifier().ok_or("nt aid")?;
+    let gap_ixn = InteractionBuilder::new()
+        .prefix(nt_aid)
+        .prior_event_said(nt_icp.said().clone())
+        .sn(2)
+        .build()?;
+    let mut nt_gap_stream = sign_ed(&nt_icp, &k0)?;
+    nt_gap_stream.extend_from_slice(&sign_ed(&gap_ixn, &k0)?);
+    assert!(matches!(
+        verifier.verify_kel_stream(&nt_gap_stream),
+        Err(VerifyError::Rejected(Rejection::NonTransferableState))
+    ));
+
+    // Non-adjacent duplicate carrying a valid controller sig + forged -B wig MUST fail closed.
+    let wit_icp = InceptionBuilder::new()
+        .keys(vec![vk0])
+        .threshold(SigningThreshold::Simple(1))
+        .next_keys(vec![d1])
+        .next_threshold(SigningThreshold::Simple(1))
+        .witnesses(vec![w0_prefix])
+        .witness_threshold(1)
+        .build()?;
+    let aid = wit_icp.identifier().ok_or("aid")?;
+    let icp_sig = k0.sign_indexed(wit_icp.as_bytes(), 0, IndexMode::Both)?;
+    let icp_witness_receipt = w0.sign_indexed(wit_icp.as_bytes(), 0, IndexMode::CurrentOnly)?;
+    let icp_frame = wit_icp.frame_v1(
+        &ControllerIdxSigs::from_indexed_signatures(std::slice::from_ref(&icp_sig))?,
+        Some(&WitnessIdxSigs::from_indexed_signatures(
+            std::slice::from_ref(&icp_witness_receipt),
+        )?),
+    )?;
+
+    let ixn_1 = InteractionBuilder::new()
+        .prefix(aid.clone())
+        .prior_event_said(wit_icp.said().clone())
+        .sn(1)
+        .build()?;
+    let ixn_1_sig = k0.sign_indexed(ixn_1.as_bytes(), 0, IndexMode::Both)?;
+    let ixn_1_witness_receipt = w0.sign_indexed(ixn_1.as_bytes(), 0, IndexMode::CurrentOnly)?;
+    let ixn_1_frame = ixn_1.frame_v1(
+        &ControllerIdxSigs::from_indexed_signatures(std::slice::from_ref(&ixn_1_sig))?,
+        Some(&WitnessIdxSigs::from_indexed_signatures(
+            std::slice::from_ref(&ixn_1_witness_receipt),
+        )?),
+    )?;
+    let ixn_2 = InteractionBuilder::new()
+        .prefix(aid)
+        .prior_event_said(ixn_1.said().clone())
+        .sn(2)
+        .build()?;
+    let ixn_2_sig = k0.sign_indexed(ixn_2.as_bytes(), 0, IndexMode::Both)?;
+    let ixn_2_witness_receipt = w0.sign_indexed(ixn_2.as_bytes(), 0, IndexMode::CurrentOnly)?;
+    let ixn_2_frame = ixn_2.frame_v1(
+        &ControllerIdxSigs::from_indexed_signatures(std::slice::from_ref(&ixn_2_sig))?,
+        Some(&WitnessIdxSigs::from_indexed_signatures(
+            std::slice::from_ref(&ixn_2_witness_receipt),
+        )?),
+    )?;
+
+    let forged_wig = attacker.sign_indexed(ixn_1.as_bytes(), 0, IndexMode::CurrentOnly)?;
+    let forged_dup_wig_frame = ixn_1.frame_v1(
+        &ControllerIdxSigs::from_indexed_signatures(std::slice::from_ref(&ixn_1_sig))?,
+        Some(&WitnessIdxSigs::from_indexed_signatures(
+            std::slice::from_ref(&forged_wig),
+        )?),
+    )?;
+    let mut forged_dup_stream = Vec::new();
+    forged_dup_stream.extend_from_slice(&icp_frame);
+    forged_dup_stream.extend_from_slice(&ixn_1_frame);
+    forged_dup_stream.extend_from_slice(&ixn_2_frame);
+    forged_dup_stream.extend_from_slice(&forged_dup_wig_frame);
+    assert!(matches!(
+        verifier.verify_kel_stream(&forged_dup_stream),
+        Err(VerifyError::Receipt(_))
+    ));
+    Ok(())
+}

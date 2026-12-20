@@ -51,11 +51,17 @@ pub(crate) const fn check_sequential_sn(prior_sn: u128, next_sn: u128) -> Result
 ///
 /// Used as the sole key for event coalescence, receipt binding, and delegation anchor
 /// references (never raw signature bytes, honoring the ECDSA P-256 malleability law).
-#[derive(Clone, Debug, Eq, PartialEq)]
+#[derive(Clone, Debug, Eq)]
 pub struct EventCoordinate {
     aid: Identifier<'static>,
     sn: Number,
     said: Said<'static>,
+}
+
+impl PartialEq for EventCoordinate {
+    fn eq(&self, other: &Self) -> bool {
+        self.cmp(other) == Ordering::Equal
+    }
 }
 
 impl EventCoordinate {
@@ -643,6 +649,11 @@ fn resolve_genesis_governing_and_anchor<'a>(
         )),
         (KeriEvent::DelegatedInception(dip), Some(del_kel)) => {
             check_delegator_policy(del_kel, dip.delegator())?;
+            if !matches!(dip.inception().prefix(), Identifier::SelfAddressing(_)) {
+                return Err(VerifyError::Rejected(Rejection::Structural(
+                    StructuralError::DelegatedPrefixNotDigestive,
+                )));
+            }
             let anchor = find_active_anchor(del_kel, event)?;
             Ok(ResolvedGenesis {
                 governing: GoverningWitnesses {
@@ -764,15 +775,17 @@ fn apply_next_event<'a>(
     let cur_sn = kel.snapshot.view().sn().value();
     let next_sn = pending.coordinate.sn().value();
 
-    if check_sequential_sn(cur_sn, next_sn).is_ok() {
-        return apply_sequential_event(policy, kel, pending, parsed, delegator, budget);
-    }
-    if next_sn <= cur_sn {
-        return apply_contested_event(policy, kel, pending, parsed, delegator, budget);
-    }
     match check_sequential_sn(cur_sn, next_sn) {
-        Ok(_) => Ok(()),
-        Err(rejection) => Err(VerifyError::Rejected(rejection)),
+        Ok(_) => apply_sequential_event(policy, kel, pending, parsed, delegator, budget),
+        Err(_) if next_sn <= cur_sn => {
+            apply_contested_event(policy, kel, pending, parsed, delegator, budget)
+        }
+        Err(rejection) => {
+            if !kel.snapshot.view().is_transferable() {
+                return Err(VerifyError::Rejected(Rejection::NonTransferableState));
+            }
+            Err(VerifyError::Rejected(rejection))
+        }
     }
 }
 
@@ -793,14 +806,14 @@ fn apply_sequential_event<'a>(
         delegator,
         budget,
     )?;
-    let is_est = is_establishment(&pending.event);
+    let event_category = classify_event(&pending.event);
     let prefix_min = kel
         .min_verified_toad
         .min(verified.event.governing_toad.value());
     let mut verified_event = verified.event;
     verified_event.prefix_min_toad = prefix_min;
 
-    if is_est {
+    if event_category == EventCategory::Establishment {
         kel.prior_to_last_est_snapshot = Some(prior_snapshot);
         kel.last_est_snapshot = verified.next_snapshot.clone();
     }
@@ -977,6 +990,11 @@ fn validate_event_onto_snapshot<'a>(
         delegator,
         resolved_anchor,
     )?;
+    debug_assert_eq!(
+        governing.witnesses.as_slice(),
+        next_snapshot.view().witnesses(),
+        "pre-ingest witness resolution must stay identical to upstream keri witness state"
+    );
     collect_verified_inline_witnesses(
         &witnessing,
         &pending.body_bytes,
@@ -1007,6 +1025,11 @@ fn check_delegated_step_policy<'a>(
     prior_state: &KeyState<'_>,
     delegator: Option<&'a VerifiedKel>,
 ) -> Result<Option<&'a VerifiedEvent>, VerifyError> {
+    if matches!(event, KeriEvent::Rotation(_)) && prior_state.delegator().is_some() {
+        return Err(VerifyError::Rejected(Rejection::Delegation(
+            DelegationError::PlainRotationOnDelegatedState,
+        )));
+    }
     let KeriEvent::DelegatedRotation(_) = event else {
         return Ok(None);
     };
@@ -1240,7 +1263,7 @@ fn historical_establishment_before(
         .iter()
         .rev()
         .map(VerifiedEvent::event)
-        .find(|ev| is_establishment(ev))
+        .find(|ev| classify_event(ev) == EventCategory::Establishment)
 }
 
 pub(crate) fn establishment_authority<'a>(event: &'a KeriEvent<'a>) -> Option<Authority<'a>> {
@@ -1445,14 +1468,21 @@ fn receipted_from_pending<'a>(pending: &'a PendingEvent<'_>) -> ReceiptedEvent<'
     }
 }
 
-const fn is_establishment(event: &KeriEvent<'_>) -> bool {
-    matches!(
-        event,
+/// Structural category of a KERI event inside a KEL.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum EventCategory {
+    Establishment,
+    Interaction,
+}
+
+const fn classify_event(event: &KeriEvent<'_>) -> EventCategory {
+    match event {
         KeriEvent::Inception(_)
-            | KeriEvent::DelegatedInception(_)
-            | KeriEvent::Rotation(_)
-            | KeriEvent::DelegatedRotation(_)
-    )
+        | KeriEvent::DelegatedInception(_)
+        | KeriEvent::Rotation(_)
+        | KeriEvent::DelegatedRotation(_) => EventCategory::Establishment,
+        KeriEvent::Interaction(_) => EventCategory::Interaction,
+    }
 }
 
 const fn enforce_witness_policy(
