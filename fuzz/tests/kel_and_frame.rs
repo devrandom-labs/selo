@@ -5,7 +5,10 @@
 //! pinned stable toolchain; `cargo bolero test <target> --engine libfuzzer` runs
 //! coverage-guided fuzzing with ASan on the pinned nightly toolchain (`nix develop .#fuzz`).
 
-use selo_core::CesrFrame;
+use selo_core::{
+    CesrFrame, KelCommitProof, PendingRotation, PromotionReceipt, RotationCommandId,
+    RotationLedger, RotationPhase,
+};
 use selo_verify::{VerificationPolicy, Verifier};
 
 const PINNED_ISSUER_ICP: &[u8] =
@@ -76,6 +79,54 @@ fn cesr_frame_validation_never_panics() {
     bolero::check!().for_each(|input: &[u8]| {
         if let Ok(frame) = CesrFrame::from_single_event_default(input.to_vec()) {
             assert_eq!(frame.as_bytes(), input);
+        }
+        let _ = serde_json::from_slice::<CesrFrame>(input);
+    });
+}
+
+#[test]
+fn pending_rotation_and_ledger_never_panic() {
+    bolero::check!().for_each(|input: &[u8]| {
+        if let Ok(pending) = serde_json::from_slice::<PendingRotation>(input) {
+            assert!(pending.next_sn() >= 1);
+            assert!(!pending.promotion_ticket().as_bytes().is_empty());
+        }
+
+        let mut ledger = RotationLedger::at_inception();
+        for chunk in input.chunks_exact(4) {
+            let mut cmd_bytes = [0u8; 16];
+            cmd_bytes[0] = chunk[1].max(1);
+            let Ok(cmd) = RotationCommandId::new(cmd_bytes) else {
+                continue;
+            };
+            let before = ledger;
+            let proof = if chunk[2] & 1 == 0 {
+                KelCommitProof::NotCommitted
+            } else {
+                KelCommitProof::Committed
+            };
+            let sn = before.committed_sn().saturating_add(u128::from(chunk[3] & 3));
+            match chunk[0] & 3 {
+                0 => {
+                    let _ = ledger.prepare(cmd, sn);
+                    assert_eq!(ledger.active_generation(), before.active_generation());
+                }
+                1 => {
+                    if let Ok(PromotionReceipt::Promoted) = ledger.finalize(cmd, sn, proof) {
+                        assert_eq!(proof, KelCommitProof::Committed);
+                        assert_eq!(ledger.active_generation(), before.active_generation() + 1);
+                        assert!(matches!(ledger.phase(), RotationPhase::Idle { .. }));
+                    }
+                }
+                2 => {
+                    let _ = ledger.abandon(cmd, proof);
+                    assert_eq!(ledger.active_generation(), before.active_generation());
+                }
+                _ => {
+                    let _ = ledger.record_verified_interaction(sn);
+                    assert_eq!(ledger.active_generation(), before.active_generation());
+                }
+            }
         }
     });
 }
