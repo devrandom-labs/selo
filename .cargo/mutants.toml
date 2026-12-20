@@ -1,0 +1,2 @@
+# Only mutations proven equivalent or unreachable for selo-verify and selo-core belong here.
+exclude_re = []

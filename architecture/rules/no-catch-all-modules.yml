@@ -7,9 +7,9 @@ note: |
   Martin, Clean Code (2008), ch. 10 "Classes should be small ... single responsibility".
   Fix: put the code in the module that owns its responsibility.
 files:
-  - crates/bombay-engine/src/**/*.rs
-  - crates/bombay-macros/src/**/*.rs
-  - crates/bombay/src/**/*.rs
+  - crates/**/*.rs
+  - tools/**/*.rs
+  - fuzz/**/*.rs
 rule:
   kind: mod_item
   has:

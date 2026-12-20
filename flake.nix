@@ -28,7 +28,8 @@
         pkgs = nixpkgs.legacyPackages.${system};
         compilerTools = pkgs.lib.optionals pkgs.stdenv.hostPlatform.isDarwin [ pkgs.darwin.cctools ];
 
-        # Nix and rustup resolve the same pinned toolchain declaration.
+        # Nix and rustup resolve the same pinned toolchain declaration
+        # (including the wasm32-unknown-unknown target).
         toolchain =
           (fenix.packages.${system}.fromToolchainFile {
             file = ./rust-toolchain.toml;
@@ -38,12 +39,36 @@
               nativeBuildInputs = (previous.nativeBuildInputs or [ ]) ++ compilerTools;
             });
         craneLib = (crane.mkLib pkgs).overrideToolchain toolchain;
+
+        # Pinned nightly toolchain for on-demand Miri and sanitizer-instrumented fuzzing.
+        miriToolchain =
+          (
+            (fenix.packages.${system}.toolchainOf {
+              channel = "nightly";
+              date = "2026-10-02";
+              sha256 = "sha256-UKv9+N9X3oT/ezGItsrSqWgaQWVRhxLJ5QSUi/iW4rM=";
+            }).withComponents
+              [
+                "cargo"
+                "rustc"
+                "rust-src"
+                "rust-std"
+                "miri"
+                "llvm-tools-preview"
+              ]
+          ).overrideAttrs
+            (previous: {
+              nativeBuildInputs = (previous.nativeBuildInputs or [ ]) ++ compilerTools;
+            });
+
         src = pkgs.lib.fileset.toSource {
           root = ./.;
-          fileset = pkgs.lib.fileset.unions [
+          fileset = pkgs.lib.fileset.difference (pkgs.lib.fileset.unions [
             (craneLib.fileset.commonCargoSources ./.)
             ./crates/verify/tests/corpus
-          ];
+            ./.cargo/mutants.toml
+            (pkgs.lib.fileset.maybeMissing ./.cargo/mutants-baseline.json)
+          ]) (pkgs.lib.fileset.maybeMissing ./fuzz);
         };
         commonArgs = {
           inherit src;
@@ -60,9 +85,29 @@
         cargoArtifacts = craneLib.buildDepsOnly commonArgs;
       in
       {
-        # The single gate: `nix flake check` (build, test, fmt, clippy, doc,
-        # doctest, and no_std checks for selo-verify & selo-core).
+        # The single gate: `nix flake check` (build, test, no_std, wasm32,
+        # ast-grep, HLD §3.1 layer isolation, fmt, clippy, doc, and doctest).
         checks = {
+          selo-ast-grep =
+            pkgs.runCommand "selo-ast-grep"
+              {
+                nativeBuildInputs = [ pkgs.ast-grep ];
+                src = pkgs.lib.fileset.toSource {
+                  root = ./.;
+                  fileset = pkgs.lib.fileset.unions [
+                    ./architecture/sgconfig.yml
+                    ./architecture/rules
+                    ./crates
+                    ./tools
+                    ./fuzz
+                  ];
+                };
+              }
+              ''
+                cd "$src"
+                ast-grep scan --config architecture/sgconfig.yml --error crates tools fuzz
+                touch "$out"
+              '';
           selo-build = craneLib.cargoBuild (
             commonArgs
             // {
@@ -81,7 +126,55 @@
             commonArgs
             // {
               inherit cargoArtifacts;
+              pnameSuffix = "-nostd";
+              doInstallCargoArtifacts = false;
               buildPhaseCargoCommand = "cargo check --locked -p selo-verify -p selo-core --no-default-features";
+            }
+          );
+          selo-wasm32 = craneLib.mkCargoDerivation (
+            commonArgs
+            // {
+              cargoArtifacts = null;
+              pnameSuffix = "-wasm32";
+              doInstallCargoArtifacts = false;
+              buildPhaseCargoCommand = "cargo build --locked -p selo-verify -p selo-core --no-default-features --target wasm32-unknown-unknown";
+            }
+          );
+          selo-layer-isolation = craneLib.mkCargoDerivation (
+            commonArgs
+            // {
+              cargoArtifacts = null;
+              pnameSuffix = "-layer-isolation";
+              doInstallCargoArtifacts = false;
+              buildPhaseCargoCommand = ''
+                check_forbidden() {
+                  local crate="$1"
+                  local pattern="$2"
+                  shift 2
+                  local tree
+                  tree="$(cargo tree --locked --offline -p "$crate" --edges normal,build --target all "$@")"
+                  if printf '%s\n' "$tree" | grep -Eq "$pattern"; then
+                    echo "error: HLD §3.1 layer isolation violated for $crate ($*)" >&2
+                    printf '%s\n' "$tree" | grep -E "$pattern" >&2
+                    exit 1
+                  fi
+                }
+
+                verify_core_banned='(^|[[:space:]])(mnesis|tokio|bombay|zenoh|axum|fjall|sqlx|jsonschema)([-_][a-z0-9_-]+)? v'
+                bombay_banned='(^|[[:space:]])(axum|fjall|mnesis[-_]postgres|sqlx)([-_][a-z0-9_-]+)? v'
+                node_banned='(^|[[:space:]])axum([-_][a-z0-9_-]+)? v'
+
+                check_forbidden selo-verify "$verify_core_banned" --no-default-features
+                check_forbidden selo-verify "$verify_core_banned"
+                check_forbidden selo-verify "$verify_core_banned" --all-features
+                check_forbidden selo-core "$verify_core_banned" --no-default-features
+                check_forbidden selo-core "$verify_core_banned"
+                check_forbidden selo-core "$verify_core_banned" --all-features
+                check_forbidden selo-bombay "$bombay_banned"
+                check_forbidden selo-bombay "$bombay_banned" --all-features
+                check_forbidden selo-node "$node_banned"
+                check_forbidden selo-node "$node_banned" --all-features
+              '';
             }
           );
           selo-fmt = craneLib.cargoFmt commonArgs;
@@ -104,23 +197,126 @@
             commonArgs
             // {
               inherit cargoArtifacts;
+              pnameSuffix = "-doctest";
+              doInstallCargoArtifacts = false;
               buildPhaseCargoCommand = "cargo test --locked --workspace --doc";
             }
           );
         };
 
-        packages.default = self.checks.${system}.selo-build;
+        packages = {
+          default = self.checks.${system}.selo-build;
+          mutants = craneLib.mkCargoDerivation (
+            commonArgs
+            // {
+              inherit cargoArtifacts;
+              pnameSuffix = "-mutants";
+              doInstallCargoArtifacts = false;
+              doCheck = false;
+              nativeBuildInputs = (commonArgs.nativeBuildInputs or [ ]) ++ [
+                pkgs.cargo-mutants
+                pkgs.cargo-nextest
+              ];
+              buildPhaseCargoCommand = ''
+                set -o pipefail
+                campaign_status=0
+                PROPTEST_CASES=64 cargo-mutants mutants \
+                  --package selo-verify --package selo-core \
+                  --test-tool nextest --test-workspace false --jobs 2 \
+                  --no-shuffle --colors never \
+                  --minimum-test-timeout 60 \
+                  --output "$out" || campaign_status=$?
+                cargo run --locked --release -p mutants-gate -- \
+                  check "$out/mutants.out" "$PWD/.cargo/mutants-baseline.json" \
+                  | tee "$out/mutants-gate-report.txt"
+                # Exit 2 reports survivors, which mutants-gate judges against the baseline.
+                case "$campaign_status" in
+                  0|2) ;;
+                  *) exit "$campaign_status" ;;
+                esac
+              '';
+            }
+          );
+          mutants-sweep = craneLib.mkCargoDerivation (
+            commonArgs
+            // {
+              inherit cargoArtifacts;
+              pnameSuffix = "-mutants-sweep";
+              doInstallCargoArtifacts = false;
+              doCheck = false;
+              nativeBuildInputs = (commonArgs.nativeBuildInputs or [ ]) ++ [
+                pkgs.cargo-mutants
+                pkgs.cargo-nextest
+              ];
+              buildPhaseCargoCommand = ''
+                PROPTEST_CASES=64 cargo-mutants mutants \
+                  --package selo-verify --package selo-core \
+                  --test-tool nextest --test-workspace false --jobs 2 \
+                  --no-shuffle --colors never \
+                  --minimum-test-timeout 60 \
+                  --output "$out" || true
+                if [ -f "$PWD/.cargo/mutants-baseline.json" ]; then
+                  cargo run --locked --release -p mutants-gate -- \
+                    emit-baseline "$out/mutants.out" "$PWD/.cargo/mutants-baseline.json" \
+                    > "$out/mutants-baseline.json"
+                else
+                  cargo run --locked --release -p mutants-gate -- \
+                    emit-baseline "$out/mutants.out" \
+                    > "$out/mutants-baseline.json"
+                fi
+                cp -f "$out/mutants.out/missed.txt" "$out/missed.txt" 2>/dev/null || true
+                cp -f "$out/mutants.out/timeout.txt" "$out/timeout.txt" 2>/dev/null || true
+              '';
+            }
+          );
+        };
 
         formatter = pkgs.nixfmt;
 
         devShells.default = craneLib.devShell {
           packages = with pkgs; [
             ast-grep
+            cargo-deny
+            cargo-mutants
+            cargo-nextest
             jq
             just
+            nixfmt
             pkg-config
             fenix.packages.${system}.rust-analyzer
           ];
+        };
+
+        # `nix develop .#miri` — pinned nightly toolchain for Miri verification.
+        devShells.miri = pkgs.mkShell {
+          packages = [ miriToolchain ] ++ compilerTools;
+          shellHook = ''
+            echo "selo MIRI shell — nightly-2026-10-02, on-demand only."
+            echo "  cargo miri setup"
+            echo "  MIRIFLAGS=\"-Zmiri-many-seeds=0..4\" cargo miri test --locked -p selo-core -p selo-verify"
+          '';
+        };
+
+        # `nix develop .#fuzz` — pinned nightly toolchain with cargo-bolero and cargo-fuzz.
+        devShells.fuzz = pkgs.mkShell {
+          packages = [
+            miriToolchain
+            pkgs.cargo-bolero
+            pkgs.cargo-fuzz
+          ]
+          ++ compilerTools
+          ++ pkgs.lib.optionals pkgs.stdenv.hostPlatform.isLinux [
+            pkgs.binutils
+            pkgs.libunwind
+          ];
+          LD_LIBRARY_PATH = pkgs.lib.optionalString pkgs.stdenv.hostPlatform.isLinux (
+            pkgs.lib.makeLibraryPath [ pkgs.stdenv.cc.cc.lib ]
+          );
+          shellHook = ''
+            echo "selo fuzz shell — nightly-2026-10-02, on-demand only."
+            echo "  cd fuzz && cargo test --locked --no-fail-fast"
+            echo "  cd fuzz && cargo bolero test verify_kel_stream_never_panics --engine libfuzzer --sanitizer address"
+          '';
         };
       }
     );

@@ -8,14 +8,64 @@ on:
     branches:
       - main
   workflow_dispatch:
+  schedule:
+    - cron: '17 3 * * *'
 
 concurrency:
-  group: ci-${{ github.ref }}
+  group: ci-${{ github.event_name == 'schedule' && github.run_id || github.ref }}
   cancel-in-progress: true
 
 jobs:
   checks:
     name: Nix Flake Check
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    permissions:
+      actions: write
+      contents: read
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          fetch-depth: 0
+
+      - name: Refuse Claude attribution lines in pull request commits
+        if: github.event_name == 'pull_request'
+        shell: bash
+        run: |
+          set -euo pipefail
+          status=0
+          found=$(bash architecture/attribution.sh --commits HEAD^1..HEAD^2) || status=$?
+          if [[ "$status" -eq 1 ]]; then
+            echo "::error::commit(s) carry a Claude co-author or generated-by line: ${found//$'\n'/ }"
+          fi
+          exit "$status"
+
+      - name: Install Nix
+        uses: nixbuild/nix-quick-install-action@9f63be77f412a248c9d9a65a4c82cf066cdf8f0c # v35
+        with:
+          nix_conf: |
+            experimental-features = nix-command flakes
+            accept-flake-config = true
+            keep-env-derivations = true
+            keep-outputs = true
+
+      - name: Restore and save Nix store
+        uses: nix-community/cache-nix-action@7df957e333c1e5da7721f60227dbba6d06080569 # v7
+        with:
+          primary-key: nix-checks-${{ runner.os }}-${{ hashFiles('Cargo.toml', 'crates/*/Cargo.toml', 'tools/*/Cargo.toml', 'Cargo.lock', 'flake.nix', 'flake.lock', 'rust-toolchain.toml') }}
+          restore-prefixes-first-match: nix-checks-${{ runner.os }}-
+          gc-max-store-size-linux: 1G
+          purge: true
+          purge-prefixes: nix-checks-${{ runner.os }}-
+          purge-created: 0
+          purge-primary-key: never
+
+      - name: Flake Check
+        run: nix flake check -L
+
+  fuzz_and_miri:
+    name: Fuzz and Miri
     runs-on: ubuntu-latest
     timeout-minutes: 60
     permissions:
@@ -39,12 +89,114 @@ jobs:
       - name: Restore and save Nix store
         uses: nix-community/cache-nix-action@7df957e333c1e5da7721f60227dbba6d06080569 # v7
         with:
-          primary-key: nix-${{ runner.os }}-${{ hashFiles('Cargo.toml', 'crates/*/Cargo.toml', 'Cargo.lock', 'flake.nix', 'flake.lock', 'rust-toolchain.toml') }}
-          restore-prefixes-first-match: nix-${{ runner.os }}-
+          primary-key: nix-fuzz-miri-${{ runner.os }}-${{ hashFiles('Cargo.toml', 'crates/*/Cargo.toml', 'fuzz/Cargo.toml', 'fuzz/Cargo.lock', 'Cargo.lock', 'flake.nix', 'flake.lock', 'rust-toolchain.toml') }}
+          restore-prefixes-first-match: |
+            nix-fuzz-miri-${{ runner.os }}-
+            nix-checks-${{ runner.os }}-
           gc-max-store-size-linux: 1G
           purge: true
-          purge-prefixes: nix-${{ runner.os }}-
+          purge-prefixes: nix-fuzz-miri-${{ runner.os }}-
           purge-created: 0
           purge-primary-key: never
-      - name: Flake Check
-        run: nix flake check -L
+
+      - name: Bounded Bolero Fuzz campaign
+        id: bolero_fuzz
+        shell: bash
+        env:
+          FUZZ_SECONDS: ${{ github.event_name == 'schedule' && '60' || '15' }}
+        run: |
+          set -euo pipefail
+          mkdir -p target/fuzz-evidence
+          nix develop .#fuzz -c bash -euo pipefail -c '
+            {
+              rustc --version --verbose
+              cargo bolero --version
+              printf "fuzz_seconds=%s\n" "$FUZZ_SECONDS"
+            } > target/fuzz-evidence/environment.txt
+            (
+              cd fuzz
+              cargo test --locked --no-fail-fast
+              for target in verify_kel_stream_never_panics cesr_frame_validation_never_panics; do
+                echo "=== Bolero libFuzzer target=$target seconds=$FUZZ_SECONDS ==="
+                cargo bolero test "$target" \
+                  --engine libfuzzer \
+                  --sanitizer address \
+                  -E=-use_value_profile=1 \
+                  -E=-max_total_time="$FUZZ_SECONDS"
+              done
+            ) 2>&1 | tee target/fuzz-evidence/result.log
+          '
+
+      - name: Retain Fuzz evidence and crashes
+        if: always() && (steps.bolero_fuzz.outcome == 'success' || steps.bolero_fuzz.outcome == 'failure')
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: fuzz-evidence-${{ github.run_id }}-${{ github.run_attempt }}
+          path: |
+            target/fuzz-evidence/
+            fuzz/tests/__fuzz__/
+          if-no-files-found: error
+          retention-days: 14
+
+      - name: Bounded Miri campaign on selo-verify and selo-core
+        id: miri_check
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p target/miri-evidence
+          nix develop .#miri -c bash -euo pipefail -c '
+            {
+              rustc --version --verbose
+              cargo miri --version
+              printf "%s\n" "MIRIFLAGS=-Zmiri-many-seeds=0..2" "packages=selo-core,selo-verify"
+            } > target/miri-evidence/environment.txt
+            cargo miri setup 2>&1 | tee target/miri-evidence/setup.log
+            MIRIFLAGS="-Zmiri-many-seeds=0..2" \
+              cargo miri test --locked -p selo-core -p selo-verify \
+              2>&1 | tee target/miri-evidence/result.log
+          '
+
+      - name: Retain Miri evidence
+        if: always() && (steps.miri_check.outcome == 'success' || steps.miri_check.outcome == 'failure')
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: miri-evidence-${{ github.run_id }}-${{ github.run_attempt }}
+          path: target/miri-evidence/
+          if-no-files-found: error
+          retention-days: 14
+
+  kani:
+    name: Kani Verification
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    permissions:
+      contents: read
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+
+      - name: Cache Kani toolchain and binaries
+        id: kani_cache
+        uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
+        with:
+          path: |
+            ~/.kani
+            ~/.cargo/bin/kani
+            ~/.cargo/bin/cargo-kani
+            ~/.rustup/toolchains/nightly-2026-08-21-x86_64-unknown-linux-gnu
+          key: kani-0.68.0-nightly-2026-08-21-${{ runner.os }}
+
+      - name: Install and set up Kani 0.68.0 (skipped on cache hit)
+        if: steps.kani_cache.outputs.cache-hit != 'true'
+        shell: bash
+        run: |
+          set -euo pipefail
+          (cd "$RUNNER_TEMP" && cargo install --locked --force --version 0.68.0 kani-verifier)
+          cargo-kani setup
+
+      - name: Run targeted Kani proofs on selo-verify and selo-core
+        shell: bash
+        run: |
+          set -euo pipefail
+          kani --version
+          cargo-kani -p selo-verify -p selo-core --no-default-features
