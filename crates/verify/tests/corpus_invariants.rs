@@ -414,7 +414,6 @@ fn pinned_group_rekey_full_split_wrong_ondex_old_receipt_and_old_authority()
 }
 
 #[test]
-#[cfg_attr(miri, ignore)]
 fn pinned_recovery_rot_supersedes_ixn_and_rejects_alternate_rot() -> Result<(), VerifyError> {
     let verifier = Verifier::new(VerificationPolicy::standard().min_witnesses(1));
     let recovered = verifier.verify_kel_stream(&concat_frames(&[

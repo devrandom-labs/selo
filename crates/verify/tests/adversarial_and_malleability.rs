@@ -397,7 +397,10 @@ fn trailing_garbage_bytes_rejected_across_all_entry_points() -> TestOutcome {
 
     let mut trailing_stream = icp_frame.clone();
     trailing_stream.extend_from_slice(b"trailing-garbage");
-    assert!(verifier.verify_kel_stream(&trailing_stream).is_err());
+    assert!(matches!(
+        verifier.verify_kel_stream(&trailing_stream),
+        Err(VerifyError::Message(_))
+    ));
 
     let kel = verifier.verify_kel_stream(&icp_frame)?;
     let rct_body = Receipt::new(aid.clone(), Number::new(0), icp.said().clone()).serialize()?;
@@ -520,6 +523,82 @@ fn dos_bounds_and_non_adjacent_forged_duplicate_rejected() -> TestOutcome {
     assert!(matches!(
         tight_budget.verify_kel_stream(&three_events),
         Err(VerifyError::SignatureVerificationLimitExceeded { limit: 2 })
+    ));
+    Ok(())
+}
+
+#[test]
+#[cfg_attr(miri, ignore)]
+fn unexpected_message_kind_sig_limit_and_nontransferable_precedence_rejected() -> TestOutcome {
+    let k0 = KeyPair::<Ed25519>::generate()?;
+    let k1 = KeyPair::<Ed25519>::generate()?;
+    let attacker = KeyPair::<Ed25519>::generate()?;
+    let vk0 = VerifyingKey::from_matter(k0.verfer(VerKeyCode::Ed25519)?.into_static());
+    let icp = InceptionBuilder::new()
+        .keys(vec![vk0])
+        .threshold(SigningThreshold::Simple(1))
+        .next_keys(vec![])
+        .next_threshold(SigningThreshold::Simple(0))
+        .build()?;
+    let aid = icp.identifier().ok_or("aid")?;
+    let icp_frame = sign_ed(&icp, &k0)?;
+
+    // Coalesced signature limit (max_signatures = 1) rejects 2 adjacent shares of icp.
+    let mut custom_limits = VerificationPolicy::standard().limits();
+    custom_limits.frame.max_signatures = 1;
+    let tight_sigs = Verifier::new(VerificationPolicy::standard().with_limits(custom_limits));
+    let mut two_copies = icp_frame.clone();
+    two_copies.extend_from_slice(&icp_frame);
+    assert!(matches!(
+        tight_sigs.verify_kel_stream(&two_copies),
+        Err(VerifyError::SignatureLimitExceeded { limit: 1 })
+    ));
+
+    // UnexpectedMessageKind: Exn embedded inside a KEL stream MUST fail closed.
+    let schema = Said::from_matter(digest(DigestCode::Blake3_256, b"embed-schema")?);
+    let attrs = SadBlock::new_unchecked(alloc::borrow::Cow::Borrowed("{}"));
+    let exn = Exn::ipex_apply(
+        &aid,
+        "2026-12-20T00:00:00.000000+00:00",
+        "embed",
+        &schema,
+        &attrs,
+        &aid,
+    )?
+    .serialize()?;
+    let exn_sig = k0.sign_indexed(exn.as_bytes(), 0, IndexMode::Both)?;
+    let exn_frame = exn.frame_v1(&ControllerIdxSigs::from_indexed_signatures(
+        std::slice::from_ref(&exn_sig),
+    )?)?;
+    let mut mixed_stream = icp_frame.clone();
+    mixed_stream.extend_from_slice(&exn_frame);
+    assert!(matches!(
+        Verifier::new(VerificationPolicy::standard()).verify_kel_stream(&mixed_stream),
+        Err(VerifyError::UnexpectedMessageKind {
+            kind: keri_events::MessageType::Exn
+        })
+    ));
+
+    // NonTransferableState takes precedence over invalid witness deltas on a non-transferable AID.
+    let fake_wit = BasicPrefix::from_matter(attacker.verfer(VerKeyCode::Ed25519N)?.into_static());
+    let bad_nt_rot = RotationBuilder::new()
+        .prefix(aid)
+        .prior_event_said(icp.said().clone())
+        .keys(vec![VerifyingKey::from_matter(
+            k1.verfer(VerKeyCode::Ed25519)?.into_static(),
+        )])
+        .prior_witnesses(vec![fake_wit.clone()])
+        .witness_removals(vec![fake_wit])
+        .sn(1)
+        .threshold(SigningThreshold::Simple(1))
+        .next_keys(vec![])
+        .next_threshold(SigningThreshold::Simple(0))
+        .build()?;
+    let mut nt_stream = icp_frame;
+    nt_stream.extend_from_slice(&sign_ed(&bad_nt_rot, &k1)?);
+    assert!(matches!(
+        Verifier::new(VerificationPolicy::standard()).verify_kel_stream(&nt_stream),
+        Err(VerifyError::Rejected(Rejection::NonTransferableState))
     ));
     Ok(())
 }

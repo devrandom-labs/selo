@@ -19,13 +19,10 @@ pub mod receipt;
 use cesr_stream::FrameLimits;
 use keri_codec::{JsonLimits, MessageLimits};
 
-pub use delegation::{CoordinateSlice, SealMatchVerdict, seal_matches_coordinate};
 pub use envelope::VerifiedEnvelope;
 pub use error::VerifyError;
-pub use kel::{EventCoordinate, RecoveryVerdict, VerifiedEvent, VerifiedKel, check_sequential_sn};
-pub use receipt::{
-    VerifiedReceipt, WitnessReceiptSet, WitnessThresholdVerdict, check_witness_thresholds,
-};
+pub use kel::{EventCoordinate, RecoveryVerdict, VerifiedEvent, VerifiedKel};
+pub use receipt::{VerifiedReceipt, WitnessReceiptSet};
 
 /// Maximum bounded signed KERI frame size (`1 MiB`) enforced at untrusted wire boundaries.
 pub const MAX_WIRE_FRAME_BYTES: usize = 1_048_576;
@@ -302,6 +299,9 @@ impl Verifier {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::delegation::{CoordinateSlice, SealMatchVerdict, seal_matches_coordinate};
+    use crate::kel::check_sequential_sn;
+    use crate::receipt::{WitnessThresholdVerdict, check_witness_thresholds};
     use keri::{Rejection, StructuralError};
 
     #[test]

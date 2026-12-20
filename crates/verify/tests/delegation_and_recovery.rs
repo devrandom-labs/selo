@@ -1,12 +1,14 @@
 //! Delegated KEL (`dip`/`drt`), multi-level delegation, K4 `DoNotDelegate` order,
 //! superseding recovery (Rules A, B1, B2, B3, C), and authenticated conflict tests.
 
+use cesr::core::counter::CounterCodeV1;
 use cesr::core::indexer::code::IndexMode;
 use cesr::core::matter::code::{DigestCode, VerKeyCode};
 use cesr::core::primitives::Number;
 use cesr::crypto::{Ed25519, KeyPair, digest};
+use cesr_stream::encode::EncodeCount;
 use cesr_stream::group::{ControllerIdxSigs, WitnessIdxSigs};
-use keri::{DelegationError, EvidenceError, Rejection};
+use keri::{DelegationError, EvidenceError, Rejection, StructuralError};
 use keri_codec::{
     DelegatedInceptionBuilder, DelegatedRotationBuilder, InceptionBuilder, InteractionBuilder,
     RotationBuilder, Serialize, SerializedEvent,
@@ -36,10 +38,15 @@ fn gen_key() -> Result<GeneratedKey, Box<dyn std::error::Error>> {
     })
 }
 
-fn gen_witness() -> Result<(KeyPair<Ed25519>, BasicPrefix<'static>), Box<dyn std::error::Error>> {
+struct GeneratedWitness {
+    pair: KeyPair<Ed25519>,
+    prefix: BasicPrefix<'static>,
+}
+
+fn gen_witness() -> Result<GeneratedWitness, Box<dyn std::error::Error>> {
     let pair = KeyPair::<Ed25519>::generate()?;
     let prefix = BasicPrefix::from_matter(pair.verfer(VerKeyCode::Ed25519N)?.into_static());
-    Ok((pair, prefix))
+    Ok(GeneratedWitness { pair, prefix })
 }
 
 fn sign_event(
@@ -212,65 +219,83 @@ fn delegated_dip_drt_ixn_and_multi_level_chain_verify() -> TestOutcome {
 
     assert_delegation_misuse_rejected(
         verifier,
-        &root_kel,
-        &root_aid,
-        root_icp.said(),
-        &root_icp_frame,
-        &root_k1,
-        &mid_aid,
-        mid_ixn_2.said(),
-        &concat(&[&mid_dip_frame, &mid_drt_frame, &mid_ixn_2_frame]),
-        &mid_dip_frame,
-        &mid_k2,
+        &DelegationMisuseCases {
+            root_kel: &root_kel,
+            root_aid: &root_aid,
+            root_icp_said: root_icp.said(),
+            root_icp_frame: &root_icp_frame,
+            root_k1: &root_k1,
+            mid_aid: &mid_aid,
+            mid_tail_said: mid_ixn_2.said(),
+            mid_stream: &concat(&[&mid_dip_frame, &mid_drt_frame, &mid_ixn_2_frame]),
+            mid_dip_frame: &mid_dip_frame,
+            mid_k2: &mid_k2,
+        },
     )
 }
 
-#[allow(
-    clippy::too_many_arguments,
-    reason = "test helper verifying three negative delegation misuse paths"
-)]
+struct DelegationMisuseCases<'a> {
+    root_kel: &'a VerifiedKel,
+    root_aid: &'a Identifier<'static>,
+    root_icp_said: &'a Said<'static>,
+    root_icp_frame: &'a [u8],
+    root_k1: &'a GeneratedKey,
+    mid_aid: &'a Identifier<'static>,
+    mid_tail_said: &'a Said<'static>,
+    mid_stream: &'a [u8],
+    mid_dip_frame: &'a [u8],
+    mid_k2: &'a GeneratedKey,
+}
+
 fn assert_delegation_misuse_rejected(
     verifier: Verifier,
-    root_kel: &VerifiedKel,
-    root_aid: &Identifier<'static>,
-    root_icp_said: &Said<'static>,
-    root_icp_frame: &[u8],
-    root_k1: &GeneratedKey,
-    mid_aid: &Identifier<'static>,
-    mid_tail_said: &Said<'static>,
-    mid_stream: &[u8],
-    mid_dip_frame: &[u8],
-    mid_k2: &GeneratedKey,
+    cases: &DelegationMisuseCases<'_>,
 ) -> TestOutcome {
     assert!(matches!(
-        verifier.verify_kel_stream(mid_dip_frame),
+        verifier.verify_kel_stream(cases.mid_dip_frame),
         Err(VerifyError::Rejected(Rejection::Delegation(
             DelegationError::EvidenceRequired
         )))
     ));
+    assert!(matches!(
+        verifier.verify_delegated_kel_stream(cases.root_icp_frame, cases.root_kel),
+        Err(VerifyError::Rejected(Rejection::Structural(
+            StructuralError::NotDelegatedInception
+        )))
+    ));
 
     let bad_rot = RotationBuilder::new()
-        .prefix(mid_aid.clone())
-        .prior_event_said(mid_tail_said.clone())
-        .keys(vec![mid_k2.vk.clone()])
+        .prefix(cases.mid_aid.clone())
+        .prior_event_said(cases.mid_tail_said.clone())
+        .keys(vec![cases.mid_k2.vk.clone()])
         .prior_witnesses(vec![])
         .sn(3)
         .threshold(SigningThreshold::Simple(1))
         .next_keys(vec![])
         .next_threshold(SigningThreshold::Simple(0))
         .build()?;
-    let bad_rot_frame = sign_event(&bad_rot, &mid_k2.pair, &[])?;
+    let bad_rot_frame = sign_event(&bad_rot, &cases.mid_k2.pair, &[])?;
     assert!(matches!(
-        verifier.verify_delegated_kel_stream(&concat(&[mid_stream, &bad_rot_frame]), root_kel),
+        verifier.verify_delegated_kel_stream(
+            &concat(&[cases.mid_stream, &bad_rot_frame]),
+            cases.root_kel
+        ),
         Err(VerifyError::Rejected(Rejection::Delegation(
             DelegationError::PlainRotationOnDelegatedState
         )))
     ));
 
-    let bad_drt = build_simple_drt(root_aid, root_icp_said, 1, root_k1, root_k1, vec![])?;
-    let bad_drt_frame = sign_event(&bad_drt, &root_k1.pair, &[])?;
+    let bad_drt = build_simple_drt(
+        cases.root_aid,
+        cases.root_icp_said,
+        1,
+        cases.root_k1,
+        cases.root_k1,
+        vec![],
+    )?;
+    let bad_drt_frame = sign_event(&bad_drt, &cases.root_k1.pair, &[])?;
     assert!(matches!(
-        verifier.verify_kel_stream(&concat(&[root_icp_frame, &bad_drt_frame])),
+        verifier.verify_kel_stream(&concat(&[cases.root_icp_frame, &bad_drt_frame])),
         Err(VerifyError::Rejected(Rejection::Delegation(
             DelegationError::DelegatorUnknown
         )))
@@ -364,8 +389,10 @@ fn superseded_delegator_anchor_is_rejected_for_new_delegation() -> TestOutcome {
 fn recovery_with_witness_change_detached_rct_uses_post_cut_add_witness_set() -> TestOutcome {
     let verifier = Verifier::new(VerificationPolicy::standard().min_witnesses(1));
     let (k0, k1, k2) = (gen_key()?, gen_key()?, gen_key()?);
-    let (w0_key, w0_prefix) = gen_witness()?;
-    let (w1_key, w1_prefix) = gen_witness()?;
+    let w0 = gen_witness()?;
+    let w1 = gen_witness()?;
+    let (w0_key, w0_prefix) = (w0.pair, w0.prefix);
+    let (w1_key, w1_prefix) = (w1.pair, w1.prefix);
 
     let icp = InceptionBuilder::new()
         .keys(vec![k0.vk.clone()])
@@ -735,6 +762,343 @@ fn unauthenticated_conflicts_and_bad_prior_digest_never_report_duplicity_or_supe
     assert!(matches!(
         verifier.verify_same_sn_contest(&kel, &bad_p_rot_frame, &[]),
         Err(VerifyError::Rejected(Rejection::PriorDigestMismatch))
+    ));
+    Ok(())
+}
+
+struct BasicIcpFixture {
+    frame: Vec<u8>,
+    aid: Identifier<'static>,
+    said: Said<'static>,
+}
+
+fn build_basic_icp_at_sn(
+    controller: &GeneratedKey,
+    next: Option<&GeneratedKey>,
+    sn_hex: &str,
+) -> Result<BasicIcpFixture, Box<dyn std::error::Error>> {
+    let basic_aid = controller.vk.to_qb64();
+    let placeholder = "#".repeat(44);
+    let (nt, next_field) = match next {
+        Some(n) => ("1", format!("[\"{}\"]", n.next_digest.to_qb64())),
+        None => ("0", "[]".to_string()),
+    };
+    let draft = format!(
+        "{{\"v\":\"KERI10JSON000000_\",\"t\":\"icp\",\"d\":\"{placeholder}\",\"i\":\"{basic_aid}\",\"s\":\"{sn_hex}\",\"kt\":\"1\",\"k\":[\"{basic_aid}\"],\"nt\":\"{nt}\",\"n\":{next_field},\"bt\":\"0\",\"b\":[],\"c\":[],\"a\":[]}}"
+    );
+    let sized = draft.replacen("000000", &format!("{:06x}", draft.len()), 1);
+    let computed_matter = digest(DigestCode::Blake3_256, sized.as_bytes())?;
+    let body = sized.replacen(&placeholder, &computed_matter.to_qb64(), 1);
+    let sig = controller
+        .pair
+        .sign_indexed(body.as_bytes(), 0, IndexMode::Both)?;
+    let mut frame = body.into_bytes();
+    frame.extend_from_slice(&CounterCodeV1::ControllerIdxSigs.encode_count_auto(1)?);
+    frame.extend_from_slice(sig.to_qb64().as_bytes());
+    let aid = Identifier::Basic(BasicPrefix::from_matter(
+        controller.vk.as_matter().clone().into_static(),
+    ));
+    let said = Said::from_matter(computed_matter.into_static());
+    Ok(BasicIcpFixture { frame, aid, said })
+}
+
+#[test]
+#[cfg_attr(miri, ignore)]
+fn revoked_basic_genesis_key_cannot_forge_sn_gt_zero_icp_duplicity() -> TestOutcome {
+    let verifier = Verifier::new(VerificationPolicy::standard());
+    let (k0, k1, k2) = (gen_key()?, gen_key()?, gen_key()?);
+
+    let genesis = build_basic_icp_at_sn(&k0, Some(&k1), "0")?;
+    let (icp_frame, aid, icp_said) = (genesis.frame, genesis.aid, genesis.said);
+
+    let rot = RotationBuilder::new()
+        .prefix(aid.clone())
+        .prior_event_said(icp_said)
+        .keys(vec![k1.vk.clone()])
+        .prior_witnesses(vec![])
+        .sn(1)
+        .threshold(SigningThreshold::Simple(1))
+        .next_keys(vec![k2.next_digest.clone()])
+        .next_threshold(SigningThreshold::Simple(1))
+        .build()?;
+    let rot_frame = sign_event(&rot, &k1.pair, &[])?;
+
+    let ixn_2 = build_anchor_ixn(&aid, rot.said(), 2, vec![])?;
+    let ixn_2_frame = sign_event(&ixn_2, &k1.pair, &[])?;
+
+    // Revoked genesis key k0 crafts an illegal `icp` at sn = 2.
+    let forged_icp_sn2 = build_basic_icp_at_sn(&k0, None, "2")?.frame;
+
+    assert!(matches!(
+        verifier.verify_kel_stream(&concat(&[
+            &icp_frame,
+            &rot_frame,
+            &ixn_2_frame,
+            &forged_icp_sn2
+        ])),
+        Err(VerifyError::UnauthenticatedConflict {
+            sn: 2,
+            cause: Rejection::Structural(StructuralError::NonZeroGenesisSn { sn: 2 })
+        })
+    ));
+
+    let kel = verifier.verify_kel_stream(&concat(&[&icp_frame, &rot_frame, &ixn_2_frame]))?;
+    assert!(matches!(
+        verifier.verify_same_sn_contest(&kel, &forged_icp_sn2, &[]),
+        Err(VerifyError::UnauthenticatedConflict {
+            sn: 2,
+            cause: Rejection::Structural(StructuralError::NonZeroGenesisSn { sn: 2 })
+        })
+    ));
+    Ok(())
+}
+
+struct TwoDrtDelegatedFixture {
+    del_aid: Identifier<'static>,
+    del_k1: GeneratedKey,
+    del_k2: GeneratedKey,
+    del_prefix_through_2: Vec<u8>,
+    del_ixn_2_said: Said<'static>,
+    del_ixn_2_frame: Vec<u8>,
+    del_ixn_3_frame: Vec<u8>,
+    del_kel: VerifiedKel,
+    sub_aid: Identifier<'static>,
+    sub_dip_said: Said<'static>,
+    sub_drt_1_said: Said<'static>,
+    sub_k1: GeneratedKey,
+    sub_k2: GeneratedKey,
+    sub_k3: GeneratedKey,
+    sub_stream: Vec<u8>,
+    sub_drt_2_frame: Vec<u8>,
+    sub_kel: VerifiedKel,
+}
+
+fn build_two_drt_delegated_fixture(
+    verifier: Verifier,
+) -> Result<TwoDrtDelegatedFixture, Box<dyn std::error::Error>> {
+    let (del_k0, del_k1, del_k2) = (gen_key()?, gen_key()?, gen_key()?);
+    let (sub_k0, sub_k1, sub_k2, sub_k3) = (gen_key()?, gen_key()?, gen_key()?, gen_key()?);
+
+    let del_icp = build_simple_icp(&del_k0, &del_k1)?;
+    let del_aid = del_icp.identifier().ok_or("del aid")?;
+    let del_icp_frame = sign_event(&del_icp, &del_k0.pair, &[])?;
+
+    let sub_dip = build_simple_dip(&del_aid, &sub_k0, &sub_k1)?;
+    let sub_aid = sub_dip.identifier().ok_or("sub aid")?;
+    let sub_dip_frame = sign_event(&sub_dip, &sub_k0.pair, &[])?;
+    let del_ixn_1 = build_anchor_ixn(
+        &del_aid,
+        del_icp.said(),
+        1,
+        vec![event_seal(&sub_dip, &sub_aid, 0)],
+    )?;
+    let del_ixn_1_frame = sign_event(&del_ixn_1, &del_k0.pair, &[])?;
+
+    let sub_drt_1 = build_simple_drt(&sub_aid, sub_dip.said(), 1, &sub_k1, &sub_k2, vec![])?;
+    let sub_drt_1_frame = sign_event(&sub_drt_1, &sub_k1.pair, &[])?;
+    let del_ixn_2 = build_anchor_ixn(
+        &del_aid,
+        del_ixn_1.said(),
+        2,
+        vec![event_seal(&sub_drt_1, &sub_aid, 1)],
+    )?;
+    let del_ixn_2_frame = sign_event(&del_ixn_2, &del_k0.pair, &[])?;
+
+    let sub_drt_2 = build_simple_drt(&sub_aid, sub_drt_1.said(), 2, &sub_k2, &sub_k3, vec![])?;
+    let sub_drt_2_frame = sign_event(&sub_drt_2, &sub_k2.pair, &[])?;
+    let del_ixn_3 = build_anchor_ixn(
+        &del_aid,
+        del_ixn_2.said(),
+        3,
+        vec![event_seal(&sub_drt_2, &sub_aid, 2)],
+    )?;
+    let del_ixn_3_frame = sign_event(&del_ixn_3, &del_k0.pair, &[])?;
+
+    let del_prefix_through_2 = concat(&[&del_icp_frame, &del_ixn_1_frame, &del_ixn_2_frame]);
+    let del_kel =
+        verifier.verify_kel_stream(&concat(&[&del_prefix_through_2, &del_ixn_3_frame]))?;
+    let sub_stream = concat(&[&sub_dip_frame, &sub_drt_1_frame, &sub_drt_2_frame]);
+    let sub_kel = verifier.verify_delegated_kel_stream(&sub_stream, &del_kel)?;
+
+    Ok(TwoDrtDelegatedFixture {
+        del_aid,
+        del_k1,
+        del_k2,
+        del_prefix_through_2,
+        del_ixn_2_said: del_ixn_2.said().clone(),
+        del_ixn_2_frame,
+        del_ixn_3_frame,
+        del_kel,
+        sub_aid,
+        sub_dip_said: sub_dip.said().clone(),
+        sub_drt_1_said: sub_drt_1.said().clone(),
+        sub_k1,
+        sub_k2,
+        sub_k3,
+        sub_stream,
+        sub_drt_2_frame,
+        sub_kel,
+    })
+}
+
+#[test]
+#[cfg_attr(miri, ignore)]
+fn historical_drt_duplicity_duplicate_drt_and_contest_policy_checks() -> TestOutcome {
+    let verifier = Verifier::new(VerificationPolicy::standard());
+    let fx = build_two_drt_delegated_fixture(verifier)?;
+
+    // Historical conflicting drt at sn = 1 (< last_est_sn = 2) MUST report Duplicitous, NOT SealNotFound.
+    let sub_drt_1_alt = build_simple_drt(
+        &fx.sub_aid,
+        &fx.sub_dip_said,
+        1,
+        &fx.sub_k1,
+        &fx.sub_k3,
+        vec![Seal::Digest {
+            d: fx.sub_dip_said.clone(),
+        }],
+    )?;
+    let sub_drt_1_alt_frame = sign_event(&sub_drt_1_alt, &fx.sub_k1.pair, &[])?;
+    assert!(matches!(
+        verifier.verify_delegated_kel_stream(
+            &concat(&[&fx.sub_stream, &sub_drt_1_alt_frame]),
+            &fx.del_kel
+        ),
+        Err(VerifyError::DuplicitousEvent { sn: 1, .. })
+    ));
+    assert!(matches!(
+        verifier.verify_same_sn_contest(&fx.sub_kel, &sub_drt_1_alt_frame, &[&fx.del_kel]),
+        Ok(RecoveryVerdict::Duplicitous { .. })
+    ));
+
+    // Duplicate drt_2 after delegator supersedes del_ixn_3 MUST return Duplicate, NOT SealNotFound.
+    let del_rot_3 = RotationBuilder::new()
+        .prefix(fx.del_aid.clone())
+        .prior_event_said(fx.del_ixn_2_said.clone())
+        .keys(vec![fx.del_k1.vk.clone()])
+        .prior_witnesses(vec![])
+        .sn(3)
+        .threshold(SigningThreshold::Simple(1))
+        .next_keys(vec![fx.del_k2.next_digest.clone()])
+        .next_threshold(SigningThreshold::Simple(1))
+        .build()?;
+    let del_kel_superseded = verifier.verify_kel_stream(&concat(&[
+        &fx.del_prefix_through_2,
+        &fx.del_ixn_3_frame,
+        &sign_event(&del_rot_3, &fx.del_k1.pair, &[])?,
+    ]))?;
+    assert_eq!(
+        verifier.verify_same_sn_contest(
+            &fx.sub_kel,
+            &fx.sub_drt_2_frame,
+            &[&del_kel_superseded]
+        )?,
+        RecoveryVerdict::Duplicate
+    );
+
+    // Wrong prefix -> IncomingIdentifierMismatch; wrong delegator -> DelegatorMismatch; depth cap -> DelegationDepthExceeded.
+    assert!(matches!(
+        verifier.verify_same_sn_contest(&fx.sub_kel, &fx.del_ixn_2_frame, &[&fx.del_kel]),
+        Err(VerifyError::ContestEvidence(
+            EvidenceError::IncomingIdentifierMismatch
+        ))
+    ));
+    let other_k0 = gen_key()?;
+    let other_kel = verifier.verify_kel_stream(&sign_event(
+        &build_simple_icp(&other_k0, &fx.del_k2)?,
+        &other_k0.pair,
+        &[],
+    )?)?;
+    let sub_drt_2_alt = build_simple_drt(
+        &fx.sub_aid,
+        &fx.sub_drt_1_said,
+        2,
+        &fx.sub_k2,
+        &fx.sub_k1,
+        vec![Seal::Digest {
+            d: fx.sub_drt_1_said.clone(),
+        }],
+    )?;
+    let sub_drt_2_alt_frame = sign_event(&sub_drt_2_alt, &fx.sub_k2.pair, &[])?;
+    assert!(matches!(
+        verifier.verify_same_sn_contest(&fx.sub_kel, &sub_drt_2_alt_frame, &[&other_kel]),
+        Err(VerifyError::Rejected(Rejection::Delegation(
+            DelegationError::DelegatorMismatch
+        )))
+    ));
+    let depth_1 = Verifier::new(VerificationPolicy::standard().max_delegation_depth(1));
+    assert!(matches!(
+        depth_1.verify_same_sn_contest(
+            &fx.sub_kel,
+            &sub_drt_2_alt_frame,
+            &[&fx.del_kel, &other_kel]
+        ),
+        Err(VerifyError::DelegationDepthExceeded { limit: 1 })
+    ));
+    Ok(())
+}
+
+#[test]
+#[cfg_attr(miri, ignore)]
+fn anchored_unauthenticated_drt_challenger_fails_as_unauthenticated_conflict() -> TestOutcome {
+    let verifier = Verifier::new(VerificationPolicy::standard());
+    let (del_k0, del_k1) = (gen_key()?, gen_key()?);
+    let (sub_k0, sub_k1, sub_k2, attacker) = (gen_key()?, gen_key()?, gen_key()?, gen_key()?);
+
+    let del_icp = build_simple_icp(&del_k0, &del_k1)?;
+    let del_aid = del_icp.identifier().ok_or("del aid")?;
+    let del_icp_frame = sign_event(&del_icp, &del_k0.pair, &[])?;
+
+    let sub_dip = build_simple_dip(&del_aid, &sub_k0, &sub_k1)?;
+    let sub_aid = sub_dip.identifier().ok_or("sub aid")?;
+    let sub_dip_frame = sign_event(&sub_dip, &sub_k0.pair, &[])?;
+
+    // Challenger anchored earlier in the same delegator event (Rule B2 -> Yields),
+    // signed by an unauthenticated attacker key.
+    let drt_earlier = build_simple_drt(&sub_aid, sub_dip.said(), 1, &sub_k1, &sub_k2, vec![])?;
+    let forged_earlier_frame = sign_event(&drt_earlier, &attacker.pair, &[])?;
+
+    // Incumbent anchored later in the same delegator event (higher seal position).
+    let drt_later = build_simple_drt(
+        &sub_aid,
+        sub_dip.said(),
+        1,
+        &sub_k1,
+        &sub_k2,
+        vec![Seal::Digest {
+            d: sub_dip.said().clone(),
+        }],
+    )?;
+    let drt_later_frame = sign_event(&drt_later, &sub_k1.pair, &[])?;
+
+    let del_ixn_1 = build_anchor_ixn(
+        &del_aid,
+        del_icp.said(),
+        1,
+        vec![
+            event_seal(&sub_dip, &sub_aid, 0),
+            event_seal(&drt_earlier, &sub_aid, 1),
+            event_seal(&drt_later, &sub_aid, 1),
+        ],
+    )?;
+    let del_kel = verifier.verify_kel_stream(&concat(&[
+        &del_icp_frame,
+        &sign_event(&del_ixn_1, &del_k0.pair, &[])?,
+    ]))?;
+
+    assert!(matches!(
+        verifier.verify_delegated_kel_stream(
+            &concat(&[&sub_dip_frame, &drt_later_frame, &forged_earlier_frame]),
+            &del_kel
+        ),
+        Err(VerifyError::UnauthenticatedConflict { sn: 1, .. })
+    ));
+
+    let sub_kel = verifier
+        .verify_delegated_kel_stream(&concat(&[&sub_dip_frame, &drt_later_frame]), &del_kel)?;
+    assert!(matches!(
+        verifier.verify_same_sn_contest(&sub_kel, &forged_earlier_frame, &[&del_kel]),
+        Err(VerifyError::UnauthenticatedConflict { sn: 1, .. })
     ));
     Ok(())
 }

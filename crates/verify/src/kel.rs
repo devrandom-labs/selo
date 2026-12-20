@@ -14,7 +14,7 @@ use keri::{
 use keri_codec::{EventMessage, Message, ReceiptMessage};
 use keri_events::member_set::MemberSet;
 use keri_events::{
-    BasicPrefix, Identifier, KeriEvent, MessageType, Receipt, RotationEvent, Said, Toad,
+    BasicPrefix, Identifier, KeriEvent, MessageType, Receipt, RotationEvent, Said, Seal, Toad,
 };
 
 use crate::VerificationPolicy;
@@ -22,14 +22,17 @@ use crate::delegation::{
     anchor_coordinate_of, build_verified_contest_chain, check_delegator_policy, find_active_anchor,
 };
 use crate::error::VerifyError;
-use crate::receipt::{collect_verified_inline_witnesses, verify_stream_detached_receipts};
+use crate::receipt::{
+    WitnessThresholdVerdict, check_witness_thresholds, collect_verified_inline_witnesses,
+    verify_stream_detached_receipts,
+};
 
 /// Pure, heap-free sequence-number monotonicity check shared across verification and Kani proofs.
 ///
 /// # Errors
 /// Returns [`Rejection::Structural`] (`SequenceNumberOverflow`) if `prior_sn == u128::MAX`,
 /// or [`Rejection::OutOfOrder`] if `next_sn != prior_sn + 1`.
-pub const fn check_sequential_sn(prior_sn: u128, next_sn: u128) -> Result<u128, Rejection> {
+pub(crate) const fn check_sequential_sn(prior_sn: u128, next_sn: u128) -> Result<u128, Rejection> {
     let Some(expected) = prior_sn.checked_add(1) else {
         return Err(Rejection::Structural(
             StructuralError::SequenceNumberOverflow,
@@ -73,6 +76,14 @@ impl EventCoordinate {
             aid: receipt.prefix().clone().into_static(),
             sn: receipt.sn(),
             said: receipt.said().clone().into_static(),
+        }
+    }
+
+    pub(crate) fn from_seal(aid: &Identifier<'_>, sn: Number, said: &Said<'_>) -> Self {
+        Self {
+            aid: aid.clone().into_static(),
+            sn,
+            said: said.clone().into_static(),
         }
     }
 
@@ -223,6 +234,7 @@ pub struct VerifiedKel {
     prior_to_last_est_snapshot: Option<KeyStateSnapshot>,
     events: Vec<VerifiedEvent>,
     superseded_events: Vec<VerifiedEvent>,
+    anchor_index: BTreeMap<EventCoordinate, usize>,
     min_verified_toad: u32,
 }
 
@@ -302,6 +314,11 @@ impl VerifiedKel {
     #[must_use]
     pub const fn min_verified_toad(&self) -> u32 {
         self.min_verified_toad
+    }
+
+    /// Look up the first-seen active event index anchoring `coord` in $O(\log N)$.
+    pub(crate) fn active_anchor_event_index(&self, coord: &EventCoordinate) -> Option<usize> {
+        self.anchor_index.get(coord).copied()
     }
 
     /// Compute the $O(1)$ rewound snapshot immediately before `target_sn` for recovery
@@ -597,16 +614,18 @@ fn fold_parsed_stream(
     Ok(kel)
 }
 
-fn verify_genesis<'a>(
-    policy: VerificationPolicy,
-    genesis: &PendingEvent<'a>,
-    parsed: &'a ParsedKelStream<'a>,
-    delegator: Option<&VerifiedKel>,
-    budget: &mut SignatureBudget,
-) -> Result<VerifiedKel, VerifyError> {
-    let (governing, anchor_coord) = match (&genesis.event, delegator) {
-        (KeriEvent::Inception(icp), None) => (
-            GoverningWitnesses {
+struct ResolvedGenesis<'a> {
+    governing: GoverningWitnesses,
+    anchor: Option<&'a VerifiedEvent>,
+}
+
+fn resolve_genesis_governing_and_anchor<'a>(
+    event: &KeriEvent<'_>,
+    delegator: Option<&'a VerifiedKel>,
+) -> Result<ResolvedGenesis<'a>, VerifyError> {
+    match (event, delegator) {
+        (KeriEvent::Inception(icp), None) => Ok(ResolvedGenesis {
+            governing: GoverningWitnesses {
                 witnesses: icp
                     .witnesses()
                     .iter()
@@ -614,18 +633,19 @@ fn verify_genesis<'a>(
                     .collect(),
                 toad: icp.witness_threshold(),
             },
-            None,
-        ),
-        (KeriEvent::DelegatedInception(_), None) => {
-            return Err(VerifyError::Rejected(Rejection::Delegation(
-                DelegationError::EvidenceRequired,
-            )));
-        }
+            anchor: None,
+        }),
+        (KeriEvent::Inception(_), Some(_)) => Err(VerifyError::Rejected(Rejection::Structural(
+            StructuralError::NotDelegatedInception,
+        ))),
+        (KeriEvent::DelegatedInception(_), None) => Err(VerifyError::Rejected(
+            Rejection::Delegation(DelegationError::EvidenceRequired),
+        )),
         (KeriEvent::DelegatedInception(dip), Some(del_kel)) => {
             check_delegator_policy(del_kel, dip.delegator())?;
-            let anchor = find_active_anchor(del_kel, &genesis.event)?;
-            (
-                GoverningWitnesses {
+            let anchor = find_active_anchor(del_kel, event)?;
+            Ok(ResolvedGenesis {
+                governing: GoverningWitnesses {
                     witnesses: dip
                         .inception()
                         .witnesses()
@@ -634,11 +654,24 @@ fn verify_genesis<'a>(
                         .collect(),
                     toad: dip.inception().witness_threshold(),
                 },
-                Some(anchor_coordinate_of(anchor)),
-            )
+                anchor: Some(anchor),
+            })
         }
-        _ => return Err(VerifyError::MissingInception),
-    };
+        _ => Err(VerifyError::MissingInception),
+    }
+}
+
+fn verify_genesis<'a>(
+    policy: VerificationPolicy,
+    genesis: &PendingEvent<'a>,
+    parsed: &'a ParsedKelStream<'a>,
+    delegator: Option<&VerifiedKel>,
+    budget: &mut SignatureBudget,
+) -> Result<VerifiedKel, VerifyError> {
+    let ResolvedGenesis {
+        governing,
+        anchor: resolved_anchor,
+    } = resolve_genesis_governing_and_anchor(&genesis.event, delegator)?;
 
     let receipted = receipted_from_pending(genesis);
     let witnessing = Witnessing::new(&governing.witnesses, governing.toad);
@@ -660,15 +693,14 @@ fn verify_genesis<'a>(
         combined_wigs,
     );
 
-    let snapshot = match delegator {
-        None => {
+    let snapshot = match (delegator, resolved_anchor) {
+        (None, _) => {
             let state = KeyState::incept(&signed).map_err(VerifyError::Rejected)?;
             enforce_witness_policy(&state, policy)?;
             KeyStateSnapshot::from(&state)
         }
-        Some(del_kel) => {
+        (Some(del_kel), Some(anchor)) => {
             let del_state = del_kel.state();
-            let anchor = find_active_anchor(del_kel, &genesis.event)?;
             let evidence = DelegationEvidence::Anchored(AnchoredDelegation {
                 delegator: &del_state,
                 delegating_event: anchor.event(),
@@ -677,6 +709,11 @@ fn verify_genesis<'a>(
                 KeyState::incept_delegated(&signed, &evidence).map_err(VerifyError::Rejected)?;
             enforce_witness_policy(&state, policy)?;
             KeyStateSnapshot::from(&state)
+        }
+        (Some(_), None) => {
+            return Err(VerifyError::Rejected(Rejection::Delegation(
+                DelegationError::SealNotFound,
+            )));
         }
     };
 
@@ -687,6 +724,11 @@ fn verify_genesis<'a>(
         &mut verified_witnesses,
         budget,
     )?;
+    verify_event_witness_thresholds(verified_witnesses.len(), governing.toad.value(), policy)?;
+
+    let anchor_coord = resolved_anchor.map(anchor_coordinate_of);
+    let mut anchor_index = BTreeMap::new();
+    index_event_anchors(&mut anchor_index, &genesis.event, 0);
 
     let toad_value = governing.toad.value();
     let verified_event = VerifiedEvent {
@@ -706,6 +748,7 @@ fn verify_genesis<'a>(
         prior_to_last_est_snapshot: None,
         events: alloc::vec![verified_event],
         superseded_events: Vec::new(),
+        anchor_index,
         min_verified_toad: toad_value,
     })
 }
@@ -761,6 +804,8 @@ fn apply_sequential_event<'a>(
         kel.prior_to_last_est_snapshot = Some(prior_snapshot);
         kel.last_est_snapshot = verified.next_snapshot.clone();
     }
+    let next_index = kel.events.len();
+    index_event_anchors(&mut kel.anchor_index, verified_event.event(), next_index);
     kel.snapshot = verified.next_snapshot;
     kel.min_verified_toad = prefix_min;
     kel.events.push(verified_event);
@@ -788,10 +833,17 @@ fn apply_contested_event<'a>(
     }
 
     let delegator_slice: Vec<&VerifiedKel> = delegator.into_iter().collect();
+    let last_est_sn = kel.snapshot.view().last_establishment().sn.value();
     let contests = if matches!(pending.event, KeriEvent::DelegatedRotation(_))
         && matches!(recorded.event(), KeriEvent::DelegatedRotation(_))
+        && target_sn >= last_est_sn
     {
-        build_verified_contest_chain(recorded, &pending.event, &delegator_slice)?
+        build_verified_contest_chain(
+            recorded,
+            &pending.event,
+            kel.snapshot.view().delegator(),
+            &delegator_slice,
+        )?
     } else {
         Vec::new()
     };
@@ -822,8 +874,14 @@ fn apply_contested_event<'a>(
                 recorded_said: recorded_owned,
             })
         }
-        SameSnVerdict::Yields => Err(VerifyError::InferiorRecovery { sn: target_sn }),
-        SameSnVerdict::Undecided => Err(VerifyError::UndecidedRecovery { sn: target_sn }),
+        SameSnVerdict::Yields => {
+            authenticate_conflict_candidate(kel, pending, budget)?;
+            Err(VerifyError::InferiorRecovery { sn: target_sn })
+        }
+        SameSnVerdict::Undecided => {
+            authenticate_conflict_candidate(kel, pending, budget)?;
+            Err(VerifyError::UndecidedRecovery { sn: target_sn })
+        }
     }
 }
 
@@ -867,6 +925,8 @@ fn apply_superseding_recovery<'a>(
 
     kel.superseded_events
         .extend(kel.events.drain(truncate_at..));
+    kel.anchor_index.retain(|_, idx| *idx < truncate_at);
+    index_event_anchors(&mut kel.anchor_index, recovered_event.event(), truncate_at);
     kel.events.push(recovered_event);
     kel.prior_to_last_est_snapshot = Some(rewound_snapshot);
     kel.last_est_snapshot = validated.next_snapshot.clone();
@@ -890,7 +950,10 @@ fn validate_event_onto_snapshot<'a>(
     budget: &mut SignatureBudget,
 ) -> Result<ValidatedTransition, VerifyError> {
     let prior_state = prior_snapshot.view();
-    let anchor_coord = check_delegated_step_policy(&pending.event, &prior_state, delegator)?;
+    if !prior_state.is_transferable() {
+        return Err(VerifyError::Rejected(Rejection::NonTransferableState));
+    }
+    let resolved_anchor = check_delegated_step_policy(&pending.event, &prior_state, delegator)?;
     let governing = resolve_governing_witnesses(&prior_state, &pending.event)?;
     let receipted = receipted_from_pending(pending);
     let witnessing = Witnessing::new(&governing.witnesses, governing.toad);
@@ -906,8 +969,14 @@ fn validate_event_onto_snapshot<'a>(
     let combined_wigs = combine_wigs(&pending.wigs, &detached_wigs);
     budget.consume(pending.sigs.len().saturating_add(combined_wigs.len()))?;
 
-    let next_snapshot =
-        ingest_with_optional_delegator(policy, prior_snapshot, pending, combined_wigs, delegator)?;
+    let next_snapshot = ingest_with_optional_delegator(
+        policy,
+        prior_snapshot,
+        pending,
+        combined_wigs,
+        delegator,
+        resolved_anchor,
+    )?;
     collect_verified_inline_witnesses(
         &witnessing,
         &pending.body_bytes,
@@ -915,6 +984,7 @@ fn validate_event_onto_snapshot<'a>(
         &mut verified_witnesses,
         budget,
     )?;
+    verify_event_witness_thresholds(verified_witnesses.len(), governing.toad.value(), policy)?;
 
     let toad_value = governing.toad.value();
     Ok(ValidatedTransition {
@@ -926,17 +996,17 @@ fn validate_event_onto_snapshot<'a>(
             governing_witnesses: governing.witnesses,
             governing_toad: governing.toad,
             verified_witnesses,
-            delegation_anchor: anchor_coord,
+            delegation_anchor: resolved_anchor.map(anchor_coordinate_of),
             prefix_min_toad: toad_value,
         },
     })
 }
 
-fn check_delegated_step_policy(
+fn check_delegated_step_policy<'a>(
     event: &KeriEvent<'_>,
     prior_state: &KeyState<'_>,
-    delegator: Option<&VerifiedKel>,
-) -> Result<Option<EventCoordinate>, VerifyError> {
+    delegator: Option<&'a VerifiedKel>,
+) -> Result<Option<&'a VerifiedEvent>, VerifyError> {
     let KeriEvent::DelegatedRotation(_) = event else {
         return Ok(None);
     };
@@ -952,7 +1022,7 @@ fn check_delegated_step_policy(
     };
     check_delegator_policy(del_kel, expected_delegator)?;
     let anchor = find_active_anchor(del_kel, event)?;
-    Ok(Some(anchor_coordinate_of(anchor)))
+    Ok(Some(anchor))
 }
 
 fn ingest_with_optional_delegator(
@@ -961,6 +1031,7 @@ fn ingest_with_optional_delegator(
     pending: &PendingEvent<'_>,
     combined_wigs: Vec<Siger<'_>>,
     delegator: Option<&VerifiedKel>,
+    resolved_anchor: Option<&VerifiedEvent>,
 ) -> Result<KeyStateSnapshot, VerifyError> {
     let signed = Signed::from_host_asserted_parts(
         &pending.event,
@@ -974,8 +1045,12 @@ fn ingest_with_optional_delegator(
                 DelegationError::EvidenceRequired,
             )));
         };
+        let Some(anchor) = resolved_anchor else {
+            return Err(VerifyError::Rejected(Rejection::Delegation(
+                DelegationError::SealNotFound,
+            )));
+        };
         let del_state = del_kel.state();
-        let anchor = find_active_anchor(del_kel, &pending.event)?;
         let evidence = DelegationEvidence::Anchored(AnchoredDelegation {
             delegator: &del_state,
             delegating_event: anchor.event(),
@@ -1111,7 +1186,8 @@ fn authenticate_controller_sigs(
         KeriEvent::Interaction(_) => {
             let prior_est = historical_establishment_before(kel, pending.coordinate.sn().value())
                 .ok_or(Rejection::Structural(StructuralError::NotInception))?;
-            establishment_authority(prior_est)?
+            establishment_authority(prior_est)
+                .ok_or(Rejection::Structural(StructuralError::NotInception))?
                 .verify(&pending.body_bytes, &pending.sigs)
                 .map(|_| ())
         }
@@ -1129,6 +1205,12 @@ fn authenticate_genesis_candidate(
     body_bytes: &[u8],
     sigs: &[Siger<'_>],
 ) -> Result<(), Rejection> {
+    let sn = icp.sn().value();
+    if sn != 0 {
+        return Err(Rejection::Structural(StructuralError::NonZeroGenesisSn {
+            sn,
+        }));
+    }
     icp.check_identity()?;
     icp.authority().well_formed()?;
     icp.authority().verify(body_bytes, sigs).map(|_| ())
@@ -1161,13 +1243,13 @@ fn historical_establishment_before(
         .find(|ev| is_establishment(ev))
 }
 
-fn establishment_authority<'a>(event: &'a KeriEvent<'a>) -> Result<Authority<'a>, Rejection> {
+pub(crate) fn establishment_authority<'a>(event: &'a KeriEvent<'a>) -> Option<Authority<'a>> {
     match event {
-        KeriEvent::Inception(icp) => Ok(icp.authority()),
-        KeriEvent::DelegatedInception(dip) => Ok(dip.inception().authority()),
-        KeriEvent::Rotation(rot) => Ok(rot.authority()),
-        KeriEvent::DelegatedRotation(drt) => Ok(drt.rotation().authority()),
-        KeriEvent::Interaction(_) => Err(Rejection::Structural(StructuralError::NotInception)),
+        KeriEvent::Inception(icp) => Some(icp.authority()),
+        KeriEvent::DelegatedInception(dip) => Some(dip.inception().authority()),
+        KeriEvent::Rotation(rot) => Some(rot.authority()),
+        KeriEvent::DelegatedRotation(drt) => Some(drt.rotation().authority()),
+        KeriEvent::Interaction(_) => None,
     }
 }
 
@@ -1187,14 +1269,11 @@ fn establishment_commitment<'a>(event: &'a KeriEvent<'a>) -> Result<Commitment<'
     }
 }
 
-/// Verify an authenticated single-frame same-sn contest against `kel` and verified
-/// ancestor delegator KELs (Rules A/B1/B2/B3/C).
-pub(crate) fn verify_same_sn_contest_frame(
+fn check_contest_policy(
     policy: VerificationPolicy,
     kel: &VerifiedKel,
-    candidate_frame: &[u8],
     delegator_chain: &[&VerifiedKel],
-) -> Result<RecoveryVerdict, VerifyError> {
+) -> Result<(), VerifyError> {
     if delegator_chain.len() > policy.max_delegation_depth_limit() {
         return Err(VerifyError::DelegationDepthExceeded {
             limit: policy.max_delegation_depth_limit(),
@@ -1208,6 +1287,18 @@ pub(crate) fn verify_same_sn_contest_frame(
             return Err(VerifyError::InsufficientWitnessPolicy);
         }
     }
+    Ok(())
+}
+
+/// Verify an authenticated single-frame same-sn contest against `kel` and verified
+/// ancestor delegator KELs (Rules A/B1/B2/B3/C).
+pub(crate) fn verify_same_sn_contest_frame(
+    policy: VerificationPolicy,
+    kel: &VerifiedKel,
+    candidate_frame: &[u8],
+    delegator_chain: &[&VerifiedKel],
+) -> Result<RecoveryVerdict, VerifyError> {
+    check_contest_policy(policy, kel, delegator_chain)?;
 
     let candidate_msg = parse_single_event_frame(candidate_frame, policy)?;
     let pending = PendingEvent {
@@ -1219,7 +1310,13 @@ pub(crate) fn verify_same_sn_contest_frame(
     };
 
     let target_sn = pending.coordinate.sn().value();
-    let state_sn = kel.state().sn().value();
+    let state = kel.state();
+    if pending.event.prefix() != state.prefix() {
+        return Err(VerifyError::ContestEvidence(
+            EvidenceError::IncomingIdentifierMismatch,
+        ));
+    }
+    let state_sn = state.sn().value();
     if target_sn > state_sn {
         return Err(VerifyError::ContestEvidence(
             EvidenceError::IncomingNotStale {
@@ -1236,16 +1333,22 @@ pub(crate) fn verify_same_sn_contest_frame(
     ))?;
 
     let mut budget = SignatureBudget::new(policy.max_signature_verification_count());
+    if pending.coordinate == *recorded.coordinate() {
+        verify_non_adjacent_duplicate(&pending, recorded, kel, &mut budget)?;
+        return Ok(RecoveryVerdict::Duplicate);
+    }
+
+    let last_est_sn = state.last_establishment().sn.value();
     let contests = if matches!(pending.event, KeriEvent::DelegatedRotation(_))
         && matches!(recorded.event(), KeriEvent::DelegatedRotation(_))
+        && target_sn >= last_est_sn
     {
-        build_verified_contest_chain(recorded, &pending.event, delegator_chain)?
+        build_verified_contest_chain(recorded, &pending.event, state.delegator(), delegator_chain)?
     } else {
         Vec::new()
     };
 
-    let verdict = kel
-        .state()
+    let verdict = state
         .judge_same_sn(&pending.event, recorded.event(), &contests)
         .map_err(VerifyError::ContestEvidence)?;
 
@@ -1283,8 +1386,14 @@ pub(crate) fn verify_same_sn_contest_frame(
                 recorded_said: recorded_owned,
             })
         }
-        SameSnVerdict::Yields => Ok(RecoveryVerdict::Yields),
-        SameSnVerdict::Undecided => Ok(RecoveryVerdict::Undecided),
+        SameSnVerdict::Yields => {
+            authenticate_conflict_candidate(kel, &pending, &mut budget)?;
+            Ok(RecoveryVerdict::Yields)
+        }
+        SameSnVerdict::Undecided => {
+            authenticate_conflict_candidate(kel, &pending, &mut budget)?;
+            Ok(RecoveryVerdict::Undecided)
+        }
     }
 }
 
@@ -1354,4 +1463,35 @@ const fn enforce_witness_policy(
         return Err(VerifyError::InsufficientWitnessPolicy);
     }
     Ok(())
+}
+
+fn verify_event_witness_thresholds(
+    distinct_verified: usize,
+    governing_toad: u32,
+    policy: VerificationPolicy,
+) -> Result<(), VerifyError> {
+    match check_witness_thresholds(
+        distinct_verified,
+        governing_toad,
+        policy.min_witness_count(),
+    ) {
+        WitnessThresholdVerdict::Satisfied => Ok(()),
+        WitnessThresholdVerdict::BelowGoverningToad { valid, required } => Err(
+            VerifyError::Rejected(Rejection::InsufficientWitnessReceipts { valid, required }),
+        ),
+        WitnessThresholdVerdict::BelowPolicyMinimum => Err(VerifyError::InsufficientWitnessPolicy),
+    }
+}
+
+fn index_event_anchors(
+    anchor_index: &mut BTreeMap<EventCoordinate, usize>,
+    event: &KeriEvent<'_>,
+    event_index: usize,
+) {
+    for seal in event.anchors() {
+        if let Seal::Event { i, s, d } = seal {
+            let coord = EventCoordinate::from_seal(i, *s, d);
+            anchor_index.entry(coord).or_insert(event_index);
+        }
+    }
 }

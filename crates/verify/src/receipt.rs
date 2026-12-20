@@ -10,18 +10,20 @@ use cesr::core::matter::code::CesrCode;
 use cesr::core::primitives::Siger;
 use cesr::crypto::verify;
 use keri::{
-    Authority, ReceiptError, ReceiptedEvent, TransferableEndorsement, WitnessIndex, Witnessing,
+    ReceiptError, ReceiptedEvent, Rejection, TransferableEndorsement, WitnessIndex, Witnessing,
 };
 use keri_codec::{MessageLimits, ReceiptMessage, TransferableReceipt};
-use keri_events::{BasicPrefix, Identifier, KeriEvent, Toad};
+use keri_events::{BasicPrefix, Identifier, Toad};
 
 use crate::VerificationPolicy;
 use crate::error::VerifyError;
-use crate::kel::{EventCoordinate, SignatureBudget, VerifiedEvent, VerifiedKel};
+use crate::kel::{
+    EventCoordinate, SignatureBudget, VerifiedEvent, VerifiedKel, establishment_authority,
+};
 
 /// Pure threshold verdict used for witness quorum checks and bounded verification proofs.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub enum WitnessThresholdVerdict {
+pub(crate) enum WitnessThresholdVerdict {
     /// Both the event's governing TOAD and the caller's policy minimum are satisfied.
     Satisfied,
     /// Distinct verified witnesses fell short of the event's governing TOAD.
@@ -37,7 +39,7 @@ pub enum WitnessThresholdVerdict {
 
 /// Pure, heap-free witness threshold check shared across verification and Kani proofs.
 #[must_use]
-pub const fn check_witness_thresholds(
+pub(crate) const fn check_witness_thresholds(
     distinct_verified: usize,
     governing_toad: u32,
     policy_min_witnesses: u32,
@@ -359,8 +361,10 @@ pub(crate) fn collect_verified_inline_witnesses(
     budget: &mut SignatureBudget,
 ) -> Result<(), VerifyError> {
     for wig in wigs {
-        if let Some(existing) = lookup_verified_index(witnessing, wig.index(), verified_indices) {
-            let _ = existing;
+        if verified_indices
+            .iter()
+            .any(|index| index.value() == wig.index())
+        {
             continue;
         }
         budget.consume(1)?;
@@ -474,17 +478,43 @@ fn verify_receipt_transferables(
         let Some(establishment) = endorser_kel.establishment_at(endorsement.sn.value()) else {
             return Err(VerifyError::Receipt(ReceiptError::EstablishmentMismatch));
         };
-        budget.consume(endorsement.sigs.len())?;
-        receipted
-            .endorsed_by(&endorsement, Some(&establishment))
-            .map_err(VerifyError::Receipt)?;
+        check_transferable_endorsement_preconditions(&endorsement, &establishment)?;
         let authority = establishment_authority(recorded.event())
             .ok_or(VerifyError::Receipt(ReceiptError::EstablishmentMismatch))?;
         budget.consume(endorsement.sigs.len())?;
-        authority
-            .verify(receipted.signed_bytes, endorsement.sigs)
-            .map_err(VerifyError::EndorsementThreshold)?;
+        if let Err(err) = authority.verify(receipted.signed_bytes, endorsement.sigs) {
+            return match err {
+                Rejection::MissingSignatures { verified: 0 } => {
+                    Err(VerifyError::Receipt(ReceiptError::NoVerifiedSignatures))
+                }
+                other => Err(VerifyError::EndorsementThreshold(other)),
+            };
+        }
         transferable_set.insert(recorded.coordinate().clone());
+    }
+    Ok(())
+}
+
+fn check_transferable_endorsement_preconditions(
+    endorsement: &TransferableEndorsement<'_>,
+    establishment: &keri::ReceiptorEstablishment<'_>,
+) -> Result<(), VerifyError> {
+    if establishment.said != endorsement.said {
+        return Err(VerifyError::Receipt(ReceiptError::EstablishmentMismatch));
+    }
+    if establishment.keys.is_empty() {
+        return Err(VerifyError::Receipt(ReceiptError::NoAuthorityKeys));
+    }
+    for sig in endorsement.sigs {
+        let index = sig.index();
+        if !usize::try_from(index).is_ok_and(|pos| pos < establishment.keys.len()) {
+            return Err(VerifyError::Receipt(
+                ReceiptError::EndorsementIndexOutOfRange {
+                    index,
+                    count: establishment.keys.len(),
+                },
+            ));
+        }
     }
     Ok(())
 }
@@ -497,34 +527,6 @@ fn find_endorser_kel<'a>(
         .iter()
         .copied()
         .find(|kel| kel.state().prefix() == receiptor)
-}
-
-fn establishment_authority<'a>(event: &'a KeriEvent<'a>) -> Option<Authority<'a>> {
-    match event {
-        KeriEvent::Inception(icp) => Some(Authority::new(icp.keys(), icp.threshold())),
-        KeriEvent::DelegatedInception(dip) => Some(Authority::new(
-            dip.inception().keys(),
-            dip.inception().threshold(),
-        )),
-        KeriEvent::Rotation(rot) => Some(Authority::new(rot.keys(), rot.threshold())),
-        KeriEvent::DelegatedRotation(drt) => Some(Authority::new(
-            drt.rotation().keys(),
-            drt.rotation().threshold(),
-        )),
-        KeriEvent::Interaction(_) => None,
-    }
-}
-
-fn lookup_verified_index(
-    witnessing: &Witnessing<'_>,
-    raw_index: u32,
-    verified_indices: &BTreeSet<WitnessIndex>,
-) -> Option<WitnessIndex> {
-    let _ = witnessing;
-    verified_indices
-        .iter()
-        .copied()
-        .find(|index| index.value() == raw_index)
 }
 
 fn witness_aids_from_indices(

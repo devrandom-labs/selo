@@ -146,8 +146,9 @@ pub(crate) fn verify_signed_message_with_stream(
 ) -> Result<VerifiedEnvelope, VerifyError> {
     let envelope = parse_single_envelope(signed_envelope, policy)?;
     let signer_aid = envelope.exn().issuer().clone().into_static();
-    let signer_kel = verify_kel_chain_for_signer(policy, kel_stream, &signer_aid)?;
-    authenticate_parsed_envelope(policy, &signer_kel, &envelope)
+    let mut budget = SignatureBudget::new(policy.max_signature_verification_count());
+    let signer_kel = verify_kel_chain_for_signer(policy, kel_stream, &signer_aid, &mut budget)?;
+    authenticate_parsed_envelope(policy, &signer_kel, &envelope, &mut budget)
 }
 
 /// Authenticate `signed_envelope` against an already-verified [`VerifiedKel`], re-checking
@@ -158,7 +159,8 @@ pub(crate) fn verify_signed_message_against_kel(
     signed_envelope: &[u8],
 ) -> Result<VerifiedEnvelope, VerifyError> {
     let envelope = parse_single_envelope(signed_envelope, policy)?;
-    authenticate_parsed_envelope(policy, kel, &envelope)
+    let mut budget = SignatureBudget::new(policy.max_signature_verification_count());
+    authenticate_parsed_envelope(policy, kel, &envelope, &mut budget)
 }
 
 fn parse_single_envelope(
@@ -188,6 +190,7 @@ fn authenticate_parsed_envelope(
     policy: VerificationPolicy,
     kel: &VerifiedKel,
     envelope: &ExnMessage<'_>,
+    budget: &mut SignatureBudget,
 ) -> Result<VerifiedEnvelope, VerifyError> {
     if kel.min_verified_toad() < policy.min_witness_count() {
         return Err(VerifyError::InsufficientWitnessPolicy);
@@ -198,7 +201,6 @@ fn authenticate_parsed_envelope(
         .ok_or(VerifyError::MissingEnvelopeSaid)?
         .clone()
         .into_static();
-    let mut budget = SignatureBudget::new(policy.max_signature_verification_count());
     budget.consume(envelope.sigs().len())?;
     let verified = kel
         .state()
@@ -222,9 +224,9 @@ fn verify_kel_chain_for_signer(
     policy: VerificationPolicy,
     kel_stream: &[u8],
     signer_aid: &Identifier<'static>,
+    budget: &mut SignatureBudget,
 ) -> Result<VerifiedKel, VerifyError> {
     let groups = parse_grouped_aid_streams(policy, kel_stream)?;
-    let mut budget = SignatureBudget::new(policy.max_signature_verification_count());
     let mut verified_map: BTreeMap<CanonicalIdentifier, VerifiedKel> = BTreeMap::new();
 
     for group in groups {
@@ -235,12 +237,12 @@ fn verify_kel_chain_for_signer(
         };
         let parent_aid = genesis_delegator(&parsed.events).map(|id| CanonicalIdentifier { id });
         let verified_kel = match parent_aid {
-            None => verify_parsed_single_aid(policy, &parsed, None, &mut budget)?,
+            None => verify_parsed_single_aid(policy, &parsed, None, budget)?,
             Some(parent_key) => {
                 let delegator_kel = verified_map.get(&parent_key).ok_or(VerifyError::Rejected(
                     Rejection::Delegation(DelegationError::EvidenceRequired),
                 ))?;
-                verify_parsed_single_aid(policy, &parsed, Some(delegator_kel), &mut budget)?
+                verify_parsed_single_aid(policy, &parsed, Some(delegator_kel), budget)?
             }
         };
         verified_map.insert(group.aid, verified_kel);

@@ -2,30 +2,31 @@
 //! and verified multi-level Rule B/C contest chain assembly.
 
 use alloc::vec::Vec;
+use cesr::core::matter::code::CesrCode;
 use keri::{DelegationContest, DelegationError, Rejection};
-use keri_events::{ConfigTrait, Identifier, KeriEvent};
+use keri_events::{ConfigTrait, Identifier, KeriEvent, Said, Seal};
 
 use crate::error::VerifyError;
 use crate::kel::{EventCoordinate, VerifiedEvent, VerifiedKel};
 
 /// Borrowed zero-allocation coordinate fields for heap-free seal-anchoring proofs.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub struct CoordinateSlice<'a> {
+pub(crate) struct CoordinateSlice<'a> {
     /// CESR derivation code string of the identifier prefix.
-    pub aid_code: &'a str,
+    pub(crate) aid_code: &'a str,
     /// Raw bytes of the identifier prefix.
-    pub aid_raw: &'a [u8],
+    pub(crate) aid_raw: &'a [u8],
     /// Event sequence number.
-    pub sn: u128,
+    pub(crate) sn: u128,
     /// CESR digest code string of the event SAID.
-    pub said_code: &'a str,
+    pub(crate) said_code: &'a str,
     /// Raw bytes of the event SAID.
-    pub said_raw: &'a [u8],
+    pub(crate) said_raw: &'a [u8],
 }
 
 /// Pure verdict returned by heap-free delegation seal coordinate comparison.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub enum SealMatchVerdict {
+pub(crate) enum SealMatchVerdict {
     /// Seal `(i, s, d)` exactly matches the delegated event coordinate.
     Matched,
     /// Seal does not match the delegated event coordinate.
@@ -34,7 +35,7 @@ pub enum SealMatchVerdict {
 
 /// Pure, heap-free seal coordinate check shared across verification and Kani proofs.
 #[must_use]
-pub fn seal_matches_coordinate(
+pub(crate) fn seal_matches_coordinate(
     seal: CoordinateSlice<'_>,
     target: CoordinateSlice<'_>,
 ) -> SealMatchVerdict {
@@ -47,6 +48,24 @@ pub fn seal_matches_coordinate(
         SealMatchVerdict::Matched
     } else {
         SealMatchVerdict::NotMatched
+    }
+}
+
+fn coordinate_slice_of<'a>(
+    aid: &'a Identifier<'_>,
+    sn: u128,
+    said: &'a Said<'_>,
+) -> CoordinateSlice<'a> {
+    let (aid_code, aid_raw) = match aid {
+        Identifier::Basic(basic) => (basic.as_matter().code().as_str(), basic.as_matter().raw()),
+        Identifier::SelfAddressing(sa) => (sa.as_matter().code().as_str(), sa.as_matter().raw()),
+    };
+    CoordinateSlice {
+        aid_code,
+        aid_raw,
+        sn,
+        said_code: said.as_matter().code().as_str(),
+        said_raw: said.as_matter().raw(),
     }
 }
 
@@ -76,7 +95,8 @@ pub(crate) fn check_delegator_policy(
     Ok(())
 }
 
-/// Locate the first-seen active event in `delegator` that anchors `delegated`.
+/// Locate the first-seen active event in `delegator` that anchors `delegated` in $O(\log N)$
+/// using `delegator`'s active event-seal index, confirmed via [`seal_matches_coordinate`].
 ///
 /// Only active (non-superseded) events in `delegator.events()` can authorize a new
 /// delegated inception or rotation.
@@ -84,30 +104,41 @@ pub(crate) fn find_active_anchor<'a>(
     delegator: &'a VerifiedKel,
     delegated: &KeriEvent<'_>,
 ) -> Result<&'a VerifiedEvent, VerifyError> {
-    delegator
-        .events()
-        .iter()
-        .find(|entry| event_anchors_delegated(entry.event(), delegated))
+    let target_coord = EventCoordinate::from_event(delegated);
+    let anchor = delegator
+        .active_anchor_event_index(&target_coord)
+        .and_then(|event_index| delegator.events().get(event_index))
         .ok_or(VerifyError::Rejected(Rejection::Delegation(
             DelegationError::SealNotFound,
-        )))
+        )))?;
+    if !event_anchors_delegated(anchor.event(), delegated) {
+        return Err(VerifyError::Rejected(Rejection::Delegation(
+            DelegationError::SealNotFound,
+        )));
+    }
+    Ok(anchor)
 }
 
 /// Assemble verified `DelegationContest` pairs from `delegator_chain` (ordered nearest
 /// delegator -> root) for a `drt`-over-`drt` contest.
 ///
-/// Level-0 challenger anchor lookup checks ONLY active `delegator_chain[0].events()`.
-/// Incumbent and level `>= 1` lookups search active plus validated superseded history
-/// (`event_by_coordinate`), enabling Rules B1, B2, B3, and multi-level Rule C purely
-/// over verified KEL material.
+/// Enforces K4 delegator identity and `DoNotDelegate` policy on `delegator_chain[0]`
+/// before resolving anchors. Level-0 challenger anchor lookup checks ONLY active
+/// `delegator_chain[0].events()`. Incumbent and level `>= 1` lookups search active plus
+/// validated superseded history (`event_by_coordinate`), enabling Rules B1, B2, B3, and
+/// multi-level Rule C purely over verified KEL material.
 pub(crate) fn build_verified_contest_chain<'a>(
     incumbent: &VerifiedEvent,
     challenger: &KeriEvent<'_>,
+    expected_delegator: Option<&Identifier<'_>>,
     delegator_chain: &[&'a VerifiedKel],
 ) -> Result<Vec<DelegationContest<'a>>, VerifyError> {
     let Some((first_delegator, ancestors)) = delegator_chain.split_first() else {
         return Ok(Vec::new());
     };
+    if let Some(expected) = expected_delegator {
+        check_delegator_policy(first_delegator, expected)?;
+    }
     let incumbent_anchor_coord =
         incumbent
             .delegation_anchor()
@@ -159,5 +190,12 @@ pub(crate) fn anchor_coordinate_of(anchor: &VerifiedEvent) -> EventCoordinate {
 }
 
 fn event_anchors_delegated(delegating: &KeriEvent<'_>, delegated: &KeriEvent<'_>) -> bool {
-    delegating.anchor_position(delegated).is_some()
+    let target = coordinate_slice_of(delegated.prefix(), delegated.sn().value(), delegated.said());
+    delegating.anchors().iter().any(|seal| match seal {
+        Seal::Event { i, s, d } => {
+            seal_matches_coordinate(coordinate_slice_of(i, s.value(), d), target)
+                == SealMatchVerdict::Matched
+        }
+        _ => false,
+    })
 }

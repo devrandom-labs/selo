@@ -47,10 +47,15 @@ fn gen_key() -> Result<GeneratedKey, Box<dyn std::error::Error>> {
     })
 }
 
-fn gen_witness() -> Result<(KeyPair<Ed25519>, BasicPrefix<'static>), Box<dyn std::error::Error>> {
+struct GeneratedWitness {
+    pair: KeyPair<Ed25519>,
+    prefix: BasicPrefix<'static>,
+}
+
+fn gen_witness() -> Result<GeneratedWitness, Box<dyn std::error::Error>> {
     let pair = KeyPair::<Ed25519>::generate()?;
     let prefix = BasicPrefix::from_matter(pair.verfer(VerKeyCode::Ed25519N)?.into_static());
-    Ok((pair, prefix))
+    Ok(GeneratedWitness { pair, prefix })
 }
 
 fn sign_event(
@@ -112,8 +117,10 @@ struct TwoWitnessFixture {
 fn build_two_witness_kel() -> Result<TwoWitnessFixture, Box<dyn std::error::Error>> {
     let k0 = gen_key()?;
     let k1 = gen_key()?;
-    let (w0_key, w0_prefix) = gen_witness()?;
-    let (w1_key, w1_prefix) = gen_witness()?;
+    let w0 = gen_witness()?;
+    let w1 = gen_witness()?;
+    let (w0_key, w0_prefix) = (w0.pair, w0.prefix);
+    let (w1_key, w1_prefix) = (w1.pair, w1.prefix);
     let icp = InceptionBuilder::new()
         .keys(vec![k0.vk.clone()])
         .threshold(SigningThreshold::Simple(1))
@@ -202,7 +209,8 @@ fn detached_rct_interleaved_stream_stale_and_orphan_checks() -> TestOutcome {
 fn detached_rct_couples_and_witness_receipt_set_quorum() -> TestOutcome {
     let verifier = Verifier::new(VerificationPolicy::standard().min_witnesses(2));
     let fx = build_two_witness_kel()?;
-    let (watcher_key, watcher_prefix) = gen_witness()?;
+    let watcher = gen_witness()?;
+    let (watcher_key, watcher_prefix) = (watcher.pair, watcher.prefix);
     let icp_frame = sign_event(
         &fx.icp,
         &[(0, &fx.k0.pair)],
@@ -597,7 +605,7 @@ fn hld_8_1_verify_signed_message_delegated_chain_and_unreferenced_aid_rejection(
         .threshold(SigningThreshold::Simple(1))
         .next_keys(vec![])
         .next_threshold(SigningThreshold::Simple(0))
-        .witnesses(vec![fx.w0_prefix, fx.w1_prefix])
+        .witnesses(vec![fx.w0_prefix.clone(), fx.w1_prefix.clone()])
         .witness_threshold(2)
         .build()?;
     let mut bloated = chain_stream;
@@ -610,5 +618,191 @@ fn hld_8_1_verify_signed_message_delegated_chain_and_unreferenced_aid_rejection(
         Verifier::new(policy).verify_signed_message(&bloated, &sub_envelope),
         Err(VerifyError::UnreferencedDelegatorKel)
     ));
+    assert_depth_1_rejects_two_level_chain(
+        &fx,
+        &root_icp_frame,
+        &root_anchor,
+        &sub_aid,
+        &sub_dip,
+        &sub_dip_frame,
+        &sub_k0,
+    )
+}
+
+fn assert_depth_1_rejects_two_level_chain(
+    fx: &TwoWitnessFixture,
+    root_icp_frame: &[u8],
+    root_anchor: &SerializedEvent,
+    sub_aid: &Identifier<'static>,
+    sub_dip: &SerializedEvent,
+    sub_dip_frame: &[u8],
+    sub_k0: &GeneratedKey,
+) -> TestOutcome {
+    let (leaf_k0, leaf_k1) = (gen_key()?, gen_key()?);
+    let leaf_dip = DelegatedInceptionBuilder::new(sub_aid.clone())
+        .keys(vec![leaf_k0.vk.clone()])
+        .threshold(SigningThreshold::Simple(1))
+        .next_keys(vec![leaf_k1.next_digest.clone()])
+        .next_threshold(SigningThreshold::Simple(1))
+        .build()?;
+    let leaf_aid = leaf_dip.identifier().ok_or("leaf aid")?;
+    let sub_anchor = InteractionBuilder::new()
+        .prefix(sub_aid.clone())
+        .prior_event_said(sub_dip.said().clone())
+        .sn(1)
+        .anchors(vec![Seal::Event {
+            i: leaf_aid.clone(),
+            s: Number::new(0),
+            d: leaf_dip.said().clone(),
+        }])
+        .build()?;
+    let mut depth_stream = root_icp_frame.to_vec();
+    depth_stream.extend_from_slice(&sign_event(
+        root_anchor,
+        &[(0, &fx.k0.pair)],
+        &[(0, &fx.w0_key), (1, &fx.w1_key)],
+    )?);
+    depth_stream.extend_from_slice(sub_dip_frame);
+    depth_stream.extend_from_slice(&sign_event(
+        &sub_anchor,
+        &[(0, &sub_k0.pair)],
+        &[(0, &fx.w0_key), (1, &fx.w1_key)],
+    )?);
+    depth_stream.extend_from_slice(&sign_event(&leaf_dip, &[(0, &leaf_k0.pair)], &[])?);
+    let leaf_env = build_signed_exn(&leaf_aid, &fx.aid, &[(0, &leaf_k0.pair)])?;
+    let depth_1 = Verifier::new(VerificationPolicy::standard().max_delegation_depth(1));
+    assert!(matches!(
+        depth_1.verify_signed_message(&depth_stream, &leaf_env),
+        Err(VerifyError::DelegationDepthExceeded { limit: 1 })
+    ));
+    Ok(())
+}
+
+#[test]
+#[cfg_attr(miri, ignore)]
+fn forged_couple_in_stream_or_detached_rct_and_cumulative_envelope_budget_fail_closed()
+-> TestOutcome {
+    let verifier = Verifier::new(VerificationPolicy::standard());
+    let (k0, k1) = (gen_key()?, gen_key()?);
+    let watcher = gen_witness()?;
+    let attacker = gen_witness()?;
+
+    let icp = InceptionBuilder::new()
+        .keys(vec![k0.vk.clone()])
+        .threshold(SigningThreshold::Simple(1))
+        .next_keys(vec![k1.next_digest.clone()])
+        .next_threshold(SigningThreshold::Simple(1))
+        .build()?;
+    let aid = icp.identifier().ok_or("aid")?;
+    let icp_frame = sign_event(&icp, &[(0, &k0.pair)], &[])?;
+
+    // Forged -C couple: names watcher_prefix, signed by attacker key.
+    let rct_body = Receipt::new(aid.clone(), Number::new(0), icp.said().clone()).serialize()?;
+    let forged_couple = NonTransReceiptCouples::from_couples(&[(
+        watcher.prefix.as_matter().clone(),
+        attacker.pair.sign(icp.as_bytes())?,
+    )])?;
+    let forged_rct_frame = rct_body.frame_v1(None, None, Some(&forged_couple))?;
+
+    // 1. Inside a KEL stream, invalid -C couple MUST fail closed with CoupleSignature.
+    let mut stream_with_forged_couple = icp_frame.clone();
+    stream_with_forged_couple.extend_from_slice(&forged_rct_frame);
+    assert!(matches!(
+        verifier.verify_kel_stream(&stream_with_forged_couple),
+        Err(VerifyError::CoupleSignature(_))
+    ));
+
+    // 2. Directly via verify_detached_receipt, invalid -C couple MUST fail closed with CoupleSignature.
+    let kel = verifier.verify_kel_stream(&icp_frame)?;
+    assert!(matches!(
+        verifier.verify_detached_receipt(&kel.events()[0], &forged_rct_frame),
+        Err(VerifyError::CoupleSignature(_))
+    ));
+
+    // 3. Single cumulative SignatureBudget across KEL + envelope in verify_signed_message.
+    // KEL consumes 1 sig verification; envelope consumes 1 more -> budget of 1 MUST fail.
+    let envelope = build_signed_exn(&aid, &aid, &[(0, &k0.pair)])?;
+    let tight_budget = Verifier::new(VerificationPolicy::standard().max_signature_verifications(1));
+    assert!(matches!(
+        tight_budget.verify_signed_message(&icp_frame, &envelope),
+        Err(VerifyError::SignatureVerificationLimitExceeded { limit: 1 })
+    ));
+    let exact_budget = Verifier::new(VerificationPolicy::standard().max_signature_verifications(2));
+    assert_eq!(
+        exact_budget
+            .verify_signed_message(&icp_frame, &envelope)?
+            .verified_signature_count(),
+        1
+    );
+    Ok(())
+}
+
+#[test]
+fn miri_exercised_delegation_receipt_and_envelope_smoke() -> TestOutcome {
+    let verifier = Verifier::new(VerificationPolicy::standard());
+    let root_pair = KeyPair::<Ed25519>::generate()?;
+    let root_vk = VerifyingKey::from_matter(root_pair.verfer(VerKeyCode::Ed25519)?.into_static());
+    let sub_pair = KeyPair::<Ed25519>::generate()?;
+    let sub_vk = VerifyingKey::from_matter(sub_pair.verfer(VerKeyCode::Ed25519)?.into_static());
+    let wit_pair = KeyPair::<Ed25519>::generate()?;
+    let wit_prefix = BasicPrefix::from_matter(wit_pair.verfer(VerKeyCode::Ed25519N)?.into_static());
+
+    let root_next = Digest::from_matter(digest(DigestCode::Blake3_512, &root_vk.to_qb64b())?);
+    let root_icp = InceptionBuilder::new()
+        .keys(vec![root_vk])
+        .threshold(SigningThreshold::Simple(1))
+        .next_keys(vec![root_next])
+        .next_threshold(SigningThreshold::Simple(1))
+        .build()?;
+    let root_aid = root_icp.identifier().ok_or("root aid")?;
+    let root_icp_frame = sign_event(&root_icp, &[(0, &root_pair)], &[])?;
+
+    let sub_dip = DelegatedInceptionBuilder::new(root_aid.clone())
+        .keys(vec![sub_vk])
+        .threshold(SigningThreshold::Simple(1))
+        .next_keys(vec![])
+        .next_threshold(SigningThreshold::Simple(0))
+        .witnesses(vec![wit_prefix.clone()])
+        .witness_threshold(1)
+        .build()?;
+    let sub_aid = sub_dip.identifier().ok_or("sub aid")?;
+    let sub_dip_frame = sign_event(&sub_dip, &[(0, &sub_pair)], &[(0, &wit_pair)])?;
+
+    let root_anchor = InteractionBuilder::new()
+        .prefix(root_aid.clone())
+        .prior_event_said(root_icp.said().clone())
+        .sn(1)
+        .anchors(vec![Seal::Event {
+            i: sub_aid.clone(),
+            s: Number::new(0),
+            d: sub_dip.said().clone(),
+        }])
+        .build()?;
+    let root_anchor_frame = sign_event(&root_anchor, &[(0, &root_pair)], &[])?;
+
+    let mut root_stream = root_icp_frame;
+    root_stream.extend_from_slice(&root_anchor_frame);
+    let root_kel = verifier.verify_kel_stream(&root_stream)?;
+    let sub_kel = verifier.verify_delegated_kel_stream(&sub_dip_frame, &root_kel)?;
+    assert_eq!(sub_kel.event_count(), 1);
+
+    let rct_body =
+        Receipt::new(sub_aid.clone(), Number::new(0), sub_dip.said().clone()).serialize()?;
+    let couple = NonTransReceiptCouples::from_couples(&[(
+        wit_prefix.as_matter().clone(),
+        wit_pair.sign(sub_dip.as_bytes())?,
+    )])?;
+    let rct_frame = rct_body.frame_v1(None, None, Some(&couple))?;
+    let verified_rct = verifier.verify_detached_receipt(&sub_kel.events()[0], &rct_frame)?;
+    let mut set = WitnessReceiptSet::empty_for_event(&sub_kel.events()[0]);
+    assert_eq!(set.record(&verified_rct)?, 1);
+    set.verify_quorum(1)?;
+
+    let mut chain = root_stream;
+    chain.extend_from_slice(&sub_dip_frame);
+    let env = build_signed_exn(&sub_aid, &root_aid, &[(0, &sub_pair)])?;
+    let verified_env = verifier.verify_signed_message(&chain, &env)?;
+    assert_eq!(verified_env.signer_aid(), &sub_aid);
+    assert_eq!(verified_env.verified_signature_count(), 1);
     Ok(())
 }
