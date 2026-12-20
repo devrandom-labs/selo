@@ -19,9 +19,14 @@ use bombay::remote::{
 };
 use bombay::{App, MethodCalls, Registrations, RunningApp};
 use cesr::core::indexer::code::IndexMode;
-use cesr::crypto::{Ed25519, KeyPair};
-use keri_codec::{EventMessage, RoutedBody, Serialize as KeriSerialize};
-use keri_events::{BasicPrefix, Identifier, KeriEvent, Receipt};
+use cesr::core::matter::code::DigestCode;
+use cesr::core::primitives::Number;
+use cesr::crypto::{Ed25519, KeyPair, digest};
+use keri_codec::{
+    DelegatedInceptionBuilder, DelegatedRotationBuilder, EventMessage, InteractionBuilder,
+    RotationBuilder, RoutedBody, Serialize as KeriSerialize,
+};
+use keri_events::{BasicPrefix, Digest, Identifier, KeriEvent, Receipt, SigningThreshold};
 use p256::ecdsa::signature::Signer as P256Signer;
 use p256::ecdsa::{Signature as P256Signature, SigningKey as P256SigningKey};
 use selo_bombay::{
@@ -895,7 +900,7 @@ impl MeshAuthority for AllowAllAuthority {
 #[derive(Default)]
 struct InMemoryWitnessPort {
     events: Mutex<BTreeMap<PrincipalAid, Vec<WitnessKelRecord>>>,
-    seen_callers: Mutex<Vec<PrincipalAid>>,
+    seen_contexts: Mutex<Vec<RpcCallerContext>>,
     witness_aid: Option<InfraNodeAid>,
     witness_key: Option<SoftwareKeyPair>,
 }
@@ -904,14 +909,16 @@ impl InMemoryWitnessPort {
     fn new(witness_key: SoftwareKeyPair, witness_aid: InfraNodeAid) -> Self {
         Self {
             events: Mutex::new(BTreeMap::new()),
-            seen_callers: Mutex::new(Vec::new()),
+            seen_contexts: Mutex::new(Vec::new()),
             witness_aid: Some(witness_aid),
             witness_key: Some(witness_key),
         }
     }
 
-    fn caller_count(&self) -> usize {
-        self.seen_callers.lock().map_or(0, |g| g.len())
+    fn seen_contexts(&self) -> Vec<RpcCallerContext> {
+        self.seen_contexts
+            .lock()
+            .map_or_else(|_| Vec::new(), |g| g.clone())
     }
 }
 
@@ -922,8 +929,8 @@ impl WitnessPort for InMemoryWitnessPort {
         request: WitnessSubmitRequest,
     ) -> RpcFuture<'_, WitnessSubmitOutcome> {
         Box::pin(async move {
-            if let Ok(mut callers) = self.seen_callers.lock() {
-                callers.push(ctx.caller.principal);
+            if let Ok(mut contexts) = self.seen_contexts.lock() {
+                contexts.push(ctx);
             }
             let (Some(w_key), Some(w_aid)) = (&self.witness_key, &self.witness_aid) else {
                 return WitnessSubmitOutcome::Unavailable;
@@ -1287,6 +1294,16 @@ fn operation_policies_match_spec() {
         RelayRpc::operation_mutability("ack"),
         Some(OperationMutability::Mutating)
     );
+}
+
+#[test]
+fn local_port_method_is_not_remotely_exposed() {
+    assert_eq!(WitnessRpc::operation_permission("port"), None);
+    assert_eq!(WitnessRpc::operation_mutability("port"), None);
+    assert_eq!(RegistrarRpc::operation_permission("port"), None);
+    assert_eq!(RegistrarRpc::operation_mutability("port"), None);
+    assert_eq!(RelayRpc::operation_permission("port"), None);
+    assert_eq!(RelayRpc::operation_mutability("port"), None);
 }
 
 #[test]
@@ -2380,7 +2397,10 @@ async fn live_bombay_mesh_round_trips_and_caller_context_auth() -> TestOutcome {
         return Err(format!("expected Receipted, got {submit_out:?}").into());
     };
     assert_eq!(receipt_resp.witness_aid(), &host_infra);
-    assert_eq!(witness_port.caller_count(), 1);
+    let recorded_contexts = witness_port.seen_contexts();
+    assert_eq!(recorded_contexts.len(), 1);
+    assert_eq!(recorded_contexts[0].caller.principal, client_principal);
+    assert!(recorded_contexts[0].forwarding.is_none());
 
     let ks_out = witness_client
         .get_key_state(WitnessKeyStateRequest {
@@ -2568,6 +2588,16 @@ async fn live_bombay_mesh_round_trips_and_caller_context_auth() -> TestOutcome {
         item.encrypted_envelope(),
     )?;
     assert_eq!(opened.plaintext(), b"ping");
+
+    // RelayFanOutClient::fetch over live mTLS
+    let relay_fan_out = app.remote_fan_out::<RelayRpc>(vec![host_aid.clone()])?;
+    let fan_relay = relay_fan_out
+        .fetch(RelayFetchRequest::default_after(
+            client_principal.clone(),
+            0,
+        ))
+        .await?;
+    assert_eq!(fan_relay.replies.len(), 1);
 
     let ack_out = relay_client
         .ack(RelayAckRequest::new(client_principal, item.seq_id())?)
@@ -3120,5 +3150,841 @@ fn relay_fetch_page_rejects_ordering_zero_seq_max_cursor_count_and_size() -> Tes
         RelayFetchPage::new(recipient_aid, vec![q_a, q_b], RelayFetchCursor::Complete),
         Err(RpcWireError::PageBudgetExceeded)
     ));
+    Ok(())
+}
+
+fn sign_event_body_frame<S: Signer>(
+    signer: &S,
+    body: &[u8],
+) -> Result<CesrFrame, Box<dyn std::error::Error>>
+where
+    S::Error: std::error::Error + 'static,
+{
+    let sig = signer.sign_indexed(body, 0, None)?;
+    let mut framed = body.to_vec();
+    framed.extend_from_slice(b"-AAB");
+    framed.extend_from_slice(sig.to_qb64().as_bytes());
+    Ok(CesrFrame::from_single_event_default(framed)?)
+}
+
+fn build_said_stamped_event_frame<S: Signer>(
+    signer: &S,
+    event_type: &str,
+    rest_fields: &str,
+) -> Result<CesrFrame, Box<dyn std::error::Error>>
+where
+    S::Error: std::error::Error + 'static,
+{
+    const DUMMY_SAID: &str = "############################################";
+    let with_dummy_v = format!(
+        "{{\"v\":\"KERI10JSON000000_\",\"t\":\"{event_type}\",\"d\":\"{DUMMY_SAID}\",{rest_fields}}}"
+    );
+    let len_hex = format!("{:06x}", with_dummy_v.len());
+    let dummy_body = format!(
+        "{{\"v\":\"KERI10JSON{len_hex}_\",\"t\":\"{event_type}\",\"d\":\"{DUMMY_SAID}\",{rest_fields}}}"
+    );
+    let said_matter = digest(DigestCode::Blake3_256, dummy_body.as_bytes())?;
+    let body = dummy_body.replace(DUMMY_SAID, &said_matter.to_qb64());
+    sign_event_body_frame(signer, body.as_bytes())
+}
+
+fn format_json_str_array(items: &[String]) -> String {
+    let mut out = String::from("[");
+    for (idx, item) in items.iter().enumerate() {
+        if idx > 0 {
+            out.push(',');
+        }
+        let _ = write!(out, "\"{item}\"");
+    }
+    out.push(']');
+    out
+}
+
+#[derive(Clone, Copy)]
+struct CustomKsn<'a> {
+    subject: &'a str,
+    sn_hex: &'a str,
+    said: &'a str,
+    event_type: &'a str,
+    kt: &'a str,
+    keys: &'a [String],
+    nt: &'a str,
+    next_keys: &'a [String],
+    bt_hex: &'a str,
+    witnesses: &'a [String],
+    config: &'a [String],
+    est_sn_hex: &'a str,
+    est_said: &'a str,
+    delegator: &'a str,
+}
+
+fn build_custom_ksn_reply(
+    witness_key: &SoftwareKeyPair,
+    witness_aid: &InfraNodeAid,
+    ksn: &CustomKsn<'_>,
+) -> Result<ReplyFrame, Box<dyn std::error::Error>> {
+    let payload = format!(
+        "{{\"vn\":[1,0],\"i\":\"{}\",\"s\":\"{}\",\"p\":\"\",\"d\":\"{}\",\"f\":\"0\",\"dt\":\"2026-12-20T15:00:00.000000+00:00\",\"et\":\"{}\",\"kt\":\"{}\",\"k\":{},\"nt\":\"{}\",\"n\":{},\"bt\":\"{}\",\"b\":{},\"c\":{},\"ee\":{{\"s\":\"{}\",\"d\":\"{}\",\"br\":[],\"ba\":[]}},\"di\":\"{}\"}}",
+        ksn.subject,
+        ksn.sn_hex,
+        ksn.said,
+        ksn.event_type,
+        ksn.kt,
+        format_json_str_array(ksn.keys),
+        ksn.nt,
+        format_json_str_array(ksn.next_keys),
+        ksn.bt_hex,
+        format_json_str_array(ksn.witnesses),
+        format_json_str_array(ksn.config),
+        ksn.est_sn_hex,
+        ksn.est_said,
+        ksn.delegator,
+    );
+    let route = format!("/ksn/{}", ksn.subject);
+    build_signed_nontrans_reply_frame(witness_key, witness_aid.as_basic_prefix(), &route, &payload)
+}
+
+fn assert_ksn_cases_rejected(
+    witness_key: &SoftwareKeyPair,
+    witness_aid: &InfraNodeAid,
+    est: &KelCoordinate,
+    event_frame: &CesrFrame,
+    cases: &[CustomKsn<'_>],
+) -> TestOutcome {
+    for case in cases {
+        let bad_ksn = build_custom_ksn_reply(witness_key, witness_aid, case)?;
+        assert!(matches!(
+            WitnessKeyState::new(
+                witness_aid.clone(),
+                est.clone(),
+                event_frame.clone(),
+                Some(bad_ksn)
+            ),
+            Err(RpcWireError::MetadataFrameMismatch)
+        ));
+    }
+    Ok(())
+}
+
+struct RotationFixture {
+    frame: CesrFrame,
+    said: EventSaid,
+    verkey_qb64: String,
+    next_digest_qb64: String,
+}
+
+fn build_rotation_frame_with_witnesses(
+    fx: &TestControllerFixture,
+    next_kp: &SoftwareKeyPair,
+    w_keep: &InfraNodeAid,
+    w_cut: &InfraNodeAid,
+    w_add_a: &InfraNodeAid,
+    w_add_b: &InfraNodeAid,
+) -> Result<RotationFixture, Box<dyn std::error::Error>> {
+    let next_vk = next_kp.current_verifying_key()?;
+    let next_digest = Digest::from_matter(
+        digest(DigestCode::Blake3_256, next_vk.to_qb64().as_bytes())?.into_static(),
+    );
+    let rot_event = RotationBuilder::new()
+        .prefix(fx.aid.as_ref().clone())
+        .prior_event_said(fx.inception_said.as_said().clone())
+        .keys(vec![next_vk.clone()])
+        .prior_witnesses(vec![
+            w_keep.as_basic_prefix().clone(),
+            w_cut.as_basic_prefix().clone(),
+        ])
+        .sn(1u128)
+        .threshold(SigningThreshold::Simple(1))
+        .next_keys(vec![next_digest.clone()])
+        .next_threshold(SigningThreshold::Simple(1))
+        .witness_removals(vec![w_cut.as_basic_prefix().clone()])
+        .witness_additions(vec![
+            w_add_a.as_basic_prefix().clone(),
+            w_add_b.as_basic_prefix().clone(),
+        ])
+        .witness_threshold(2)
+        .build()?;
+    let frame = sign_event_body_frame(next_kp, rot_event.as_bytes())?;
+    let (rot_msg, _) = EventMessage::parse(frame.as_bytes(), DEFAULT_MESSAGE_LIMITS)?;
+    let said = EventSaid::from_said(rot_msg.event().said().clone().into_static());
+    Ok(RotationFixture {
+        frame,
+        said,
+        verkey_qb64: next_vk.to_qb64(),
+        next_digest_qb64: next_digest.as_matter().to_qb64(),
+    })
+}
+
+#[test]
+fn witness_ksn_validates_rotation_witness_deltas_and_delegator_rules() -> TestOutcome {
+    let fx = build_controller_fixture(0xC1)?;
+    let (w_key, w_aid) = build_witness_pair(0xC2)?;
+    let (_, w_keep) = build_witness_pair(0xC3)?;
+    let (_, w_cut) = build_witness_pair(0xC4)?;
+    let (_, w_add_a) = build_witness_pair(0xC5)?;
+    let (_, w_add_b) = build_witness_pair(0xC6)?;
+    let next_kp = make_keypair(
+        KeyAlgorithm::Ed25519,
+        KeyTransferability::Transferable,
+        0xC7,
+    )?;
+    let rot =
+        build_rotation_frame_with_witnesses(&fx, &next_kp, &w_keep, &w_cut, &w_add_a, &w_add_b)?;
+    let rot_est = KelCoordinate {
+        sn: 1,
+        said: rot.said.clone(),
+    };
+    let (aid_str, said_str, del_str) = (fx.aid.to_qb64(), rot.said.to_qb64(), w_keep.to_qb64());
+    let (keys, next_keys) = (vec![rot.verkey_qb64], vec![rot.next_digest_qb64]);
+    let valid_wits = vec![w_keep.to_qb64(), w_add_a.to_qb64(), w_add_b.to_qb64()];
+    let swapped_wits = vec![w_keep.to_qb64(), w_add_b.to_qb64(), w_add_a.to_qb64()];
+    let missing_add = vec![w_keep.to_qb64(), w_add_a.to_qb64()];
+    let retained_cut = vec![
+        w_cut.to_qb64(),
+        w_keep.to_qb64(),
+        w_add_a.to_qb64(),
+        w_add_b.to_qb64(),
+    ];
+    let base = CustomKsn {
+        subject: &aid_str,
+        sn_hex: "1",
+        said: &said_str,
+        event_type: "rot",
+        kt: "1",
+        keys: &keys,
+        nt: "1",
+        next_keys: &next_keys,
+        bt_hex: "2",
+        witnesses: &valid_wits,
+        config: &[],
+        est_sn_hex: "1",
+        est_said: &said_str,
+        delegator: "",
+    };
+
+    let valid_ksn = build_custom_ksn_reply(&w_key, &w_aid, &base)?;
+    let state = WitnessKeyState::new(
+        w_aid.clone(),
+        rot_est.clone(),
+        rot.frame.clone(),
+        Some(valid_ksn),
+    )?;
+    assert_eq!(state.latest_sn(), 1);
+    assert_ksn_cases_rejected(
+        &w_key,
+        &w_aid,
+        &rot_est,
+        &rot.frame,
+        &[
+            CustomKsn {
+                bt_hex: "1",
+                ..base
+            },
+            CustomKsn {
+                witnesses: &swapped_wits,
+                ..base
+            },
+            CustomKsn {
+                witnesses: &missing_add,
+                ..base
+            },
+            CustomKsn {
+                witnesses: &retained_cut,
+                ..base
+            },
+            CustomKsn {
+                delegator: &del_str,
+                ..base
+            },
+        ],
+    )
+}
+
+#[test]
+fn witness_ksn_validates_dip_delegator_rules() -> TestOutcome {
+    let delegator = build_controller_fixture(0xC8)?;
+    let other_del = build_controller_fixture(0xC9)?;
+    let (w_key, w_aid) = build_witness_pair(0xCA)?;
+    let (_, w_one) = build_witness_pair(0xCB)?;
+    let kp0 = make_keypair(
+        KeyAlgorithm::Ed25519,
+        KeyTransferability::Transferable,
+        0xCD,
+    )?;
+    let vk0 = kp0.current_verifying_key()?;
+    let d1 = Digest::from_matter(
+        digest(DigestCode::Blake3_256, vk0.to_qb64().as_bytes())?.into_static(),
+    );
+
+    let dip_event = DelegatedInceptionBuilder::new(delegator.aid.as_ref().clone())
+        .keys(vec![vk0.clone()])
+        .threshold(SigningThreshold::Simple(1))
+        .next_keys(vec![d1.clone()])
+        .next_threshold(SigningThreshold::Simple(1))
+        .witnesses(vec![w_one.as_basic_prefix().clone()])
+        .witness_threshold(1)
+        .build()?;
+    let dip_frame = sign_event_body_frame(&kp0, dip_event.as_bytes())?;
+    let (dip_msg, _) = EventMessage::parse(dip_frame.as_bytes(), DEFAULT_MESSAGE_LIMITS)?;
+    let dip_prefix = PrincipalAid::try_from(dip_msg.event().prefix().clone().into_static())?;
+    let dip_digest = EventSaid::from_said(dip_msg.event().said().clone().into_static());
+    let dip_est = KelCoordinate {
+        sn: 0,
+        said: dip_digest.clone(),
+    };
+    let dip_prefix_str = dip_prefix.to_qb64();
+    let dip_digest_str = dip_digest.to_qb64();
+    let del_str = delegator.aid.to_qb64();
+    let other_del_str = other_del.aid.to_qb64();
+    let keys0 = vec![vk0.to_qb64()];
+    let next0 = vec![d1.as_matter().to_qb64()];
+    let wits0 = vec![w_one.to_qb64()];
+    let dip_base = CustomKsn {
+        subject: &dip_prefix_str,
+        sn_hex: "0",
+        said: &dip_digest_str,
+        event_type: "dip",
+        kt: "1",
+        keys: &keys0,
+        nt: "1",
+        next_keys: &next0,
+        bt_hex: "1",
+        witnesses: &wits0,
+        config: &[],
+        est_sn_hex: "0",
+        est_said: &dip_digest_str,
+        delegator: &del_str,
+    };
+
+    let valid_dip_ksn = build_custom_ksn_reply(&w_key, &w_aid, &dip_base)?;
+    assert!(
+        WitnessKeyState::new(
+            w_aid.clone(),
+            dip_est.clone(),
+            dip_frame.clone(),
+            Some(valid_dip_ksn)
+        )
+        .is_ok()
+    );
+    for bad_di in ["", other_del_str.as_str(), dip_prefix_str.as_str()] {
+        let bad_ksn = build_custom_ksn_reply(
+            &w_key,
+            &w_aid,
+            &CustomKsn {
+                delegator: bad_di,
+                ..dip_base
+            },
+        )?;
+        assert!(matches!(
+            WitnessKeyState::new(
+                w_aid.clone(),
+                dip_est.clone(),
+                dip_frame.clone(),
+                Some(bad_ksn)
+            ),
+            Err(RpcWireError::MetadataFrameMismatch)
+        ));
+    }
+    Ok(())
+}
+
+struct DelegatedRotationFixture {
+    prefix: PrincipalAid,
+    frame: CesrFrame,
+    digest: EventSaid,
+    verkey_qb64: String,
+    next_digest_qb64: String,
+}
+
+fn build_delegated_inception_and_rotation(
+    delegator: &PrincipalAid,
+    w_one: &InfraNodeAid,
+    w_two: &InfraNodeAid,
+) -> Result<DelegatedRotationFixture, Box<dyn std::error::Error>> {
+    let kp0 = make_keypair(
+        KeyAlgorithm::Ed25519,
+        KeyTransferability::Transferable,
+        0xCD,
+    )?;
+    let kp1 = make_keypair(
+        KeyAlgorithm::Ed25519,
+        KeyTransferability::Transferable,
+        0xCE,
+    )?;
+    let vk0 = kp0.current_verifying_key()?;
+    let vk1 = kp1.current_verifying_key()?;
+    let d1 = Digest::from_matter(
+        digest(DigestCode::Blake3_256, vk1.to_qb64().as_bytes())?.into_static(),
+    );
+    let dip_event = DelegatedInceptionBuilder::new(delegator.as_ref().clone())
+        .keys(vec![vk0])
+        .threshold(SigningThreshold::Simple(1))
+        .next_keys(vec![d1.clone()])
+        .next_threshold(SigningThreshold::Simple(1))
+        .witnesses(vec![w_one.as_basic_prefix().clone()])
+        .witness_threshold(1)
+        .build()?;
+    let dip_frame = sign_event_body_frame(&kp0, dip_event.as_bytes())?;
+    let (dip_msg, _) = EventMessage::parse(dip_frame.as_bytes(), DEFAULT_MESSAGE_LIMITS)?;
+    let prefix = PrincipalAid::try_from(dip_msg.event().prefix().clone().into_static())?;
+    let dip_digest = EventSaid::from_said(dip_msg.event().said().clone().into_static());
+    let drt_event = DelegatedRotationBuilder::new()
+        .prefix(prefix.as_ref().clone())
+        .prior_event_said(dip_digest.as_said().clone())
+        .keys(vec![vk1.clone()])
+        .prior_witnesses(vec![w_one.as_basic_prefix().clone()])
+        .sn(1u128)
+        .threshold(SigningThreshold::Simple(1))
+        .next_keys(vec![d1.clone()])
+        .next_threshold(SigningThreshold::Simple(1))
+        .witness_removals(vec![w_one.as_basic_prefix().clone()])
+        .witness_additions(vec![w_two.as_basic_prefix().clone()])
+        .witness_threshold(1)
+        .build()?;
+    let frame = sign_event_body_frame(&kp1, drt_event.as_bytes())?;
+    let (drt_msg, _) = EventMessage::parse(frame.as_bytes(), DEFAULT_MESSAGE_LIMITS)?;
+    let drt_digest = EventSaid::from_said(drt_msg.event().said().clone().into_static());
+    Ok(DelegatedRotationFixture {
+        prefix,
+        frame,
+        digest: drt_digest,
+        verkey_qb64: vk1.to_qb64(),
+        next_digest_qb64: d1.as_matter().to_qb64(),
+    })
+}
+
+#[test]
+fn witness_ksn_validates_drt_delegator_and_witness_rules() -> TestOutcome {
+    let delegator = build_controller_fixture(0xC8)?;
+    let (w_key, w_aid) = build_witness_pair(0xCA)?;
+    let (_, w_one) = build_witness_pair(0xCB)?;
+    let (_, w_two) = build_witness_pair(0xCC)?;
+    let drt = build_delegated_inception_and_rotation(&delegator.aid, &w_one, &w_two)?;
+    let drt_est = KelCoordinate {
+        sn: 1,
+        said: drt.digest.clone(),
+    };
+    let (dip_prefix_str, drt_digest_str, del_str) = (
+        drt.prefix.to_qb64(),
+        drt.digest.to_qb64(),
+        delegator.aid.to_qb64(),
+    );
+    let (keys1, next0) = (vec![drt.verkey_qb64], vec![drt.next_digest_qb64]);
+    let wits1 = vec![w_two.to_qb64()];
+    let retained_wits = vec![w_one.to_qb64(), w_two.to_qb64()];
+    let drt_base = CustomKsn {
+        subject: &dip_prefix_str,
+        sn_hex: "1",
+        said: &drt_digest_str,
+        event_type: "drt",
+        kt: "1",
+        keys: &keys1,
+        nt: "1",
+        next_keys: &next0,
+        bt_hex: "1",
+        witnesses: &wits1,
+        config: &[],
+        est_sn_hex: "1",
+        est_said: &drt_digest_str,
+        delegator: &del_str,
+    };
+
+    let valid_drt_ksn = build_custom_ksn_reply(&w_key, &w_aid, &drt_base)?;
+    assert!(
+        WitnessKeyState::new(
+            w_aid.clone(),
+            drt_est.clone(),
+            drt.frame.clone(),
+            Some(valid_drt_ksn)
+        )
+        .is_ok()
+    );
+    assert_ksn_cases_rejected(
+        &w_key,
+        &w_aid,
+        &drt_est,
+        &drt.frame,
+        &[
+            CustomKsn {
+                delegator: "",
+                ..drt_base
+            },
+            CustomKsn {
+                delegator: &dip_prefix_str,
+                ..drt_base
+            },
+            CustomKsn {
+                witnesses: &retained_wits,
+                ..drt_base
+            },
+        ],
+    )
+}
+
+#[test]
+fn witness_ksn_rejects_malformed_ixn_well_formedness() -> TestOutcome {
+    let fx = build_controller_fixture(0xCF)?;
+    let (w_key, w_aid) = build_witness_pair(0xCA)?;
+    let (_, w_one) = build_witness_pair(0xCB)?;
+    let kp0 = make_keypair(
+        KeyAlgorithm::Ed25519,
+        KeyTransferability::Transferable,
+        0xCD,
+    )?;
+    let vk0 = kp0.current_verifying_key()?;
+    let d1 = Digest::from_matter(
+        digest(DigestCode::Blake3_256, vk0.to_qb64().as_bytes())?.into_static(),
+    );
+    let fx_est = KelCoordinate {
+        sn: 0,
+        said: fx.inception_said.clone(),
+    };
+    let fx_aid_str = fx.aid.to_qb64();
+    let fx_ixn_said = fx.ixn_said.to_qb64();
+    let fx_est_said = fx.inception_said.to_qb64();
+    let keys0 = vec![vk0.to_qb64()];
+    let next0 = vec![d1.as_matter().to_qb64()];
+    let wits0 = vec![w_one.to_qb64()];
+    let eo = vec!["EO".to_owned()];
+    let dup_wits = vec![w_one.to_qb64(), w_one.to_qb64()];
+    let trans_wits = vec![vk0.to_qb64()];
+    let base = CustomKsn {
+        subject: &fx_aid_str,
+        sn_hex: "1",
+        said: &fx_ixn_said,
+        event_type: "ixn",
+        kt: "1",
+        keys: &keys0,
+        nt: "1",
+        next_keys: &next0,
+        bt_hex: "0",
+        witnesses: &[],
+        config: &[],
+        est_sn_hex: "0",
+        est_said: &fx_est_said,
+        delegator: "",
+    };
+
+    let ixn_bad = [
+        CustomKsn {
+            config: &eo,
+            ..base
+        },
+        CustomKsn { kt: "0", ..base },
+        CustomKsn { kt: "2", ..base },
+        CustomKsn {
+            next_keys: &[],
+            ..base
+        },
+        CustomKsn {
+            bt_hex: "1",
+            witnesses: &dup_wits,
+            ..base
+        },
+        CustomKsn {
+            bt_hex: "1",
+            witnesses: &trans_wits,
+            ..base
+        },
+        CustomKsn {
+            delegator: &fx_aid_str,
+            ..base
+        },
+    ];
+    for case in ixn_bad {
+        let bad_ksn = build_custom_ksn_reply(&w_key, &w_aid, &case)?;
+        assert!(matches!(
+            WitnessKeyState::new(
+                w_aid.clone(),
+                fx_est.clone(),
+                fx.ixn_frame.clone(),
+                Some(bad_ksn)
+            ),
+            Err(RpcWireError::MetadataFrameMismatch)
+        ));
+    }
+    for bad_bt in ["0", "2"] {
+        let bad_ksn = build_custom_ksn_reply(
+            &w_key,
+            &w_aid,
+            &CustomKsn {
+                bt_hex: bad_bt,
+                witnesses: &wits0,
+                ..base
+            },
+        )?;
+        assert!(matches!(
+            WitnessKeyState::new(
+                w_aid.clone(),
+                fx_est.clone(),
+                fx.ixn_frame.clone(),
+                Some(bad_ksn)
+            ),
+            Err(RpcWireError::DiscoveryClaimParse { .. })
+        ));
+    }
+    Ok(())
+}
+
+#[test]
+fn witness_sn_domain_and_kel_prior_chaining_fail_closed() -> TestOutcome {
+    let fx = build_controller_fixture(0xD1)?;
+    let (_, w_aid) = build_witness_pair(0xD2)?;
+    let (icp_msg, _) = EventMessage::parse(fx.inception_frame.as_bytes(), DEFAULT_MESSAGE_LIMITS)?;
+    let KeriEvent::Inception(icp) = icp_msg.event() else {
+        return Err("expected inception".into());
+    };
+    let vk = icp.keys()[0].to_qb64();
+    let nxt = icp.next_keys()[0].to_qb64();
+    let aid_str = fx.aid.to_qb64();
+    let icp_said_str = fx.inception_said.to_qb64();
+
+    let bad_icp_sn1 = build_said_stamped_event_frame(
+        &fx.custody,
+        "icp",
+        &format!(
+            "\"i\":\"############################################\",\"s\":\"1\",\"kt\":\"1\",\"k\":[\"{vk}\"],\"nt\":\"1\",\"n\":[\"{nxt}\"],\"bt\":\"0\",\"b\":[],\"c\":[],\"a\":[]"
+        ),
+    )?;
+    assert!(matches!(
+        WitnessSubmitRequest::new(bad_icp_sn1.clone()),
+        Err(RpcWireError::MetadataFrameMismatch)
+    ));
+    let (bad_icp_msg, _) = EventMessage::parse(bad_icp_sn1.as_bytes(), DEFAULT_MESSAGE_LIMITS)?;
+    let bad_icp_said = EventSaid::from_said(bad_icp_msg.event().said().clone().into_static());
+    assert!(matches!(
+        WitnessKeyState::new(
+            w_aid.clone(),
+            KelCoordinate {
+                sn: 1,
+                said: bad_icp_said,
+            },
+            bad_icp_sn1.clone(),
+            None
+        ),
+        Err(RpcWireError::MetadataFrameMismatch)
+    ));
+    assert!(matches!(
+        WitnessKelRecord::new(1, bad_icp_sn1, vec![]),
+        Err(RpcWireError::MetadataFrameMismatch)
+    ));
+
+    let bad_rot_sn0 = build_said_stamped_event_frame(
+        &fx.custody,
+        "rot",
+        &format!(
+            "\"i\":\"{aid_str}\",\"s\":\"0\",\"p\":\"{icp_said_str}\",\"kt\":\"1\",\"k\":[\"{vk}\"],\"nt\":\"1\",\"n\":[\"{nxt}\"],\"bt\":\"0\",\"br\":[],\"ba\":[],\"a\":[]"
+        ),
+    )?;
+    assert!(matches!(
+        WitnessSubmitRequest::new(bad_rot_sn0.clone()),
+        Err(RpcWireError::MetadataFrameMismatch)
+    ));
+    assert!(matches!(
+        WitnessKelRecord::new(0, bad_rot_sn0, vec![]),
+        Err(RpcWireError::MetadataFrameMismatch)
+    ));
+
+    let bad_ixn_sn0 = build_said_stamped_event_frame(
+        &fx.custody,
+        "ixn",
+        &format!("\"i\":\"{aid_str}\",\"s\":\"0\",\"p\":\"{icp_said_str}\",\"a\":[]"),
+    )?;
+    assert!(matches!(
+        WitnessSubmitRequest::new(bad_ixn_sn0),
+        Err(RpcWireError::MetadataFrameMismatch)
+    ));
+
+    let forked_ixn = InteractionBuilder::new()
+        .prefix(fx.aid.as_ref().clone())
+        .prior_event_said(fx.ixn_said.as_said().clone())
+        .sn(1u128)
+        .build()?;
+    let forked_frame = sign_event_body_frame(&fx.custody, forked_ixn.as_bytes())?;
+    let rec0 = WitnessKelRecord::new(0, fx.inception_frame.clone(), vec![])?;
+    let forked_rec1 = WitnessKelRecord::new(1, forked_frame, vec![])?;
+    assert!(matches!(
+        WitnessKelPage::new(
+            w_aid,
+            fx.aid,
+            vec![rec0, forked_rec1],
+            KelPageCursor::Complete
+        ),
+        Err(RpcWireError::MetadataFrameMismatch)
+    ));
+    Ok(())
+}
+
+#[test]
+fn receipt_overflow_and_conflicting_claim_seals_fail_closed() -> TestOutcome {
+    let fx = build_controller_fixture(0xD3)?;
+    let (w_key, w_aid) = build_witness_pair(0xD8)?;
+    let aid_str = fx.aid.to_qb64();
+    let icp_said_str = fx.inception_said.to_qb64();
+
+    let overflow_sn = Number::new(u128::from(u64::MAX) + 1);
+    let overflow_rct_body = Receipt::new(
+        fx.aid.as_ref().clone(),
+        overflow_sn,
+        fx.inception_said.as_said().clone(),
+    )
+    .serialize()?;
+    let cigar = w_key.sign_unindexed(overflow_rct_body.as_bytes())?;
+    let mut overflow_rct = overflow_rct_body.as_bytes().to_vec();
+    overflow_rct.extend_from_slice(b"-CAB");
+    overflow_rct.extend_from_slice(w_aid.to_qb64().as_bytes());
+    overflow_rct.extend_from_slice(cigar.to_qb64().as_bytes());
+    let overflow_frame = ReceiptFrame::from_single_receipt_default(overflow_rct)?;
+    assert!(matches!(
+        WitnessReceiptResponse::new(w_aid, overflow_frame),
+        Err(RpcWireError::InvalidSequenceNumber)
+    ));
+
+    let handle = NormalizedHandle::parse("alice@selo.id")?;
+    let attrs = format!("{{\"i\":\"{aid_str}\",\"handle\":\"{}\"}}", handle.as_str());
+    let body = RoutedBody::write_reply(
+        "2026-12-20T15:00:00.000000+00:00",
+        HANDLE_CLAIM_ROUTE,
+        &attrs,
+        DEFAULT_MESSAGE_LIMITS.json,
+    )?;
+    let sig = fx.custody.sign_indexed(&body, 0, None)?;
+    let mut conflict_f = body.clone();
+    conflict_f.extend_from_slice(b"-FAC");
+    conflict_f.extend_from_slice(aid_str.as_bytes());
+    conflict_f.extend_from_slice(b"0AAAAAAAAAAAAAAAAAAAAAAA");
+    conflict_f.extend_from_slice(icp_said_str.as_bytes());
+    conflict_f.extend_from_slice(b"-AAB");
+    conflict_f.extend_from_slice(sig.to_qb64().as_bytes());
+    conflict_f.extend_from_slice(aid_str.as_bytes());
+    conflict_f.extend_from_slice(b"0AAAAAAAAAAAAAAAAAAAAAAB");
+    conflict_f.extend_from_slice(fx.ixn_said.to_qb64().as_bytes());
+    conflict_f.extend_from_slice(b"-AAB");
+    conflict_f.extend_from_slice(sig.to_qb64().as_bytes());
+    let conflict_reply = ReplyFrame::from_single_reply_default(conflict_f)?;
+    assert!(matches!(
+        HandleClaimRequest::new(handle.clone(), fx.aid.clone(), conflict_reply),
+        Err(RpcWireError::MetadataFrameMismatch)
+    ));
+
+    let mut overflow_f = body;
+    overflow_f.extend_from_slice(b"-FAB");
+    overflow_f.extend_from_slice(aid_str.as_bytes());
+    overflow_f.extend_from_slice(b"0AAAAAAAAAAABAAAAAAAAAAA");
+    overflow_f.extend_from_slice(icp_said_str.as_bytes());
+    overflow_f.extend_from_slice(b"-AAB");
+    overflow_f.extend_from_slice(sig.to_qb64().as_bytes());
+    let overflow_reply = ReplyFrame::from_single_reply_default(overflow_f)?;
+    assert!(matches!(
+        HandleClaimRequest::new(handle, fx.aid, overflow_reply),
+        Err(RpcWireError::InvalidSequenceNumber)
+    ));
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn live_two_hop_forwarding_propagates_caller_context_forwarding() -> TestOutcome {
+    let (router_key, router_infra) = build_witness_pair(0xD4)?;
+    let (host_key, host_infra) = build_witness_pair(0xD5)?;
+    let (host_key_witness, _) = build_witness_pair(0xD5)?;
+    let (host_key_grant, _) = build_witness_pair(0xD5)?;
+    let (client_key, client_infra) = build_witness_pair(0xD6)?;
+    let router_aid = router_infra.as_node_aid().clone();
+    let host_aid = host_infra.as_node_aid().clone();
+    let client_principal = PrincipalAid::from(client_infra.as_node_aid().clone());
+    let fx = build_controller_fixture(0xD7)?;
+
+    let mut trusted = BTreeSet::new();
+    trusted.insert(router_infra.clone());
+    trusted.insert(host_infra.clone());
+    trusted.insert(client_infra);
+
+    let dir = Arc::new(VerifiedKelDirectory::new(
+        Verifier::new(VerificationPolicy::standard()),
+        trusted.clone(),
+        VerificationEpoch(1),
+        AuthorityTime(10),
+    ));
+    let _ = dir.register_kel(&fx.kel_stream)?;
+    let mtls = build_loopback_mtls_material(0x49)?;
+    let port = free_loopback_port()?;
+    let make_config = |network: Network| -> Result<SeloMeshConfig, Box<dyn std::error::Error>> {
+        Ok(SeloMeshConfig {
+            deployment: name("selo-fwd-test")?,
+            tenant: name("selo-tenant")?,
+            network,
+            discovery_epoch: DiscoveryEpoch::Volatile,
+            discovery_ttl_millis: NonZeroU64::new(30_000).ok_or("nonzero")?,
+            proof_ttl_ticks: PROOF_TTL,
+            wire_limits: SELO_RPC_WIRE_LIMITS,
+        })
+    };
+
+    let router_identity = SeloMeshIdentity::bootstrap_infra(
+        router_key,
+        Arc::clone(&dir),
+        Arc::new(StaticDelegationSource::empty()),
+        AllowAllAuthority,
+        make_config(loopback_peer_network(&mtls, port))?,
+        &trusted,
+    )?;
+    let router_app = App::new()
+        .identity(router_identity)
+        .enable_forwarding()
+        .start()
+        .await?;
+
+    let server_identity = SeloMeshIdentity::bootstrap_infra(
+        host_key,
+        Arc::clone(&dir),
+        Arc::new(StaticDelegationSource::empty()),
+        AllowAllAuthority,
+        make_config(loopback_client_network(&mtls, port))?,
+        &trusted,
+    )?;
+    let witness_port = Arc::new(InMemoryWitnessPort::new(
+        host_key_witness,
+        host_infra.clone(),
+    ));
+    let server_app = App::new()
+        .identity(server_identity)
+        .actor(WitnessRpc::new(Arc::clone(&witness_port) as Arc<dyn WitnessPort>).expose())
+        .start()
+        .await?;
+
+    let client_identity = SeloMeshIdentity::bootstrap_infra(
+        client_key,
+        dir,
+        Arc::new(HostGrantSource {
+            host_key: host_key_grant,
+        }),
+        AllowAllAuthority,
+        make_config(loopback_client_network(&mtls, port))?,
+        &trusted,
+    )?;
+    let client_app = App::new().identity(client_identity).start().await?;
+
+    let witness_client = client_app
+        .selo_witness(host_aid)
+        .via(router_aid.clone())
+        .with_timeout(Duration::from_secs(5));
+    let out = witness_client
+        .submit_event(WitnessSubmitRequest::new(fx.inception_frame)?)
+        .await?;
+    assert!(matches!(out, WitnessSubmitOutcome::Receipted(_)));
+
+    let contexts = witness_port.seen_contexts();
+    assert_eq!(contexts.len(), 1);
+    assert_eq!(contexts[0].caller.principal, client_principal);
+    let forwarding = contexts[0]
+        .forwarding
+        .as_ref()
+        .ok_or("expected two-hop forwarding provenance")?;
+    assert_eq!(forwarding.hops().len(), 1);
+    assert_eq!(forwarding.hops()[0].gateway, router_aid);
+
+    client_app.shutdown().await?;
+    server_app.shutdown().await?;
+    router_app.shutdown().await?;
     Ok(())
 }

@@ -20,8 +20,10 @@ use keri_codec::{
     CodecError, DiscoveryClaim, EventMessage, EventMessageError, KeyStateNotice, MessageLimits,
     ReceiptMessage, ReceiptMessageError, RoutedMessage,
 };
+use keri_events::member_set::MemberSet;
 use keri_events::{
-    BasicPrefix, Identifier, InceptionEvent, KeriEvent, MessageType, RotationEvent, Said,
+    BasicPrefix, ConfigTrait, Identifier, InceptionEvent, KeriEvent, MessageType, RotationEvent,
+    Said, SigningThreshold, Toad,
 };
 use selo_core::{
     CesrFrame, CommandId, EnvelopeContext, SealedPushTeaser, SealedRelayEnvelope, WakeClass,
@@ -601,6 +603,12 @@ impl NormalizedHandle {
 }
 
 /// Validated submission request carrying one signed KERI event frame to `WitnessRpc`.
+///
+/// # Trust Scope
+/// Enforces CESR event framing, canonical SAID/JSON structure, byte bounds, sequence-number
+/// domain (`icp`/`dip` at `sn == 0`; `rot`/`drt`/`ixn` at `sn >= 1`), and presence of controller
+/// signatures. Domain ports and callers own cryptographic signature verification and KEL validation
+/// via `selo_verify::Verifier`.
 #[derive(Clone, Debug, Eq, PartialEq, Serialize)]
 pub struct WitnessSubmitRequest {
     event_frame: CesrFrame,
@@ -644,6 +652,12 @@ impl WitnessSubmitRequest {
 }
 
 /// Validated witness receipt response issued only after durable commit (`SyncAll` / `synchronous_commit = on`).
+///
+/// # Trust Scope
+/// Enforces detached `rct` CESR framing, byte bounds, `u64` sequence-number bounds, valid
+/// subject AID, absence of `-F` transferable receipts, and `-C` receiptor prefix matching
+/// `witness_aid` (or `-B` witness indexed signatures). Callers own cryptographic receipt
+/// signature verification against the pinned witness key (`selo_verify::Verifier`).
 #[derive(Clone, Debug, Eq, PartialEq, Serialize)]
 pub struct WitnessReceiptResponse {
     witness_aid: InfraNodeAid,
@@ -676,6 +690,10 @@ impl WitnessReceiptResponse {
     ) -> Result<Self, RpcWireError> {
         validate_frame_bounds(receipt_frame.as_bytes(), MAX_RECEIPT_RPC_BYTES)?;
         let parsed = receipt_frame.parse_default()?;
+        let _sn = u64::try_from(parsed.receipt().sn().value())
+            .map_err(|_overflow| RpcWireError::InvalidSequenceNumber)?;
+        let _aid = PrincipalAid::try_from(parsed.receipt().prefix().clone().into_static())
+            .map_err(|source| RpcWireError::IdentifierValidation { source })?;
         if !parsed.trans_receipts().is_empty() {
             return Err(RpcWireError::MetadataFrameMismatch);
         }
@@ -777,6 +795,12 @@ pub struct WitnessKeyStateRequest {
 }
 
 /// Validated witness key-state response anchored by the exact signed latest event frame.
+///
+/// # Trust Scope
+/// Enforces CESR framing, byte bounds, metadata-to-frame agreement, KERI sequence-number and
+/// establishment-vs-`ixn` consistency, and `/ksn/{aid}` witness-prefix / state-field /
+/// well-formedness binding. Callers own cryptographic signature verification of `latest_event`
+/// and `key_state_notice` (`selo_verify::Verifier` / `keri::DiscoveryJudge`) and quorum checks.
 #[derive(Clone, Debug, Eq, PartialEq, Serialize)]
 pub struct WitnessKeyState {
     witness_aid: InfraNodeAid,
@@ -1025,6 +1049,11 @@ pub enum KelPageCursor {
 }
 
 /// One committed KERI event and its detached witness receipts inside a [`WitnessKelPage`].
+///
+/// # Trust Scope
+/// Enforces CESR framing, byte/count budgets, sequence-number domain, and `(prefix, sn, said)`
+/// binding across the event frame and every attached detached receipt. Callers own cryptographic
+/// event, KEL, and witness receipt verification (`selo_verify::Verifier`).
 #[derive(Clone, Debug, Eq, PartialEq, Serialize)]
 pub struct WitnessKelRecord {
     sn: u64,
@@ -1166,17 +1195,12 @@ impl WitnessKelPage {
         }
         let mut total_bytes: usize = 0;
         let mut prev_sn: Option<u64> = None;
+        let mut prev_said: Option<EventSaid> = None;
         for record in &events {
-            let summary = parse_signed_rpc_event(&record.event_frame)?;
-            if summary.aid != aid {
-                return Err(RpcWireError::MetadataFrameMismatch);
-            }
-            if let Some(prev) = prev_sn
-                && prev.checked_add(1) != Some(record.sn)
-            {
-                return Err(RpcWireError::MetadataFrameMismatch);
-            }
+            let parsed = parse_signed_rpc_event_message(&record.event_frame)?;
+            validate_kel_page_record(&aid, record.sn, &parsed, prev_sn, prev_said.as_ref())?;
             prev_sn = Some(record.sn);
+            prev_said = Some(parsed.summary.said);
             total_bytes = total_bytes.saturating_add(record.raw_byte_len());
             if total_bytes > MAX_KEL_PAGE_RAW_BYTES as usize {
                 return Err(RpcWireError::PageBudgetExceeded);
@@ -1232,6 +1256,12 @@ pub enum WitnessKelPageOutcome {
 }
 
 /// Validated handle-claim request binding `(handle, owner_aid)` to a signed BADA `rpy` frame.
+///
+/// # Trust Scope
+/// Enforces `ReplyFrame` framing, byte bounds, [`HANDLE_CLAIM_ROUTE`], canonical
+/// `{"i":"...","handle":"..."}` attributes, and owner signer-prefix / establishment-seal
+/// consistency (`-C` for non-transferable basic prefixes, `-F` for transferable AIDs). Registrar
+/// ports and callers own cryptographic signature verification against the owner's key state.
 #[derive(Clone, Debug, Eq, PartialEq, Serialize)]
 pub struct HandleClaimRequest {
     handle: NormalizedHandle,
@@ -1303,6 +1333,11 @@ pub struct HandleResolveRequest {
 }
 
 /// Validated handle registration record returned by `RegistrarRpc`.
+///
+/// # Trust Scope
+/// Enforces `revision >= 1` plus all [`HandleClaimRequest`] structural framing, route, attribute,
+/// and signer-prefix invariants. Callers own cryptographic signature verification of `signed_reply`
+/// against `owner_aid`'s verified key state (`selo_verify::Verifier` / `keri::DiscoveryJudge`).
 #[derive(Clone, Debug, Eq, PartialEq, Serialize)]
 pub struct HandleRecord {
     registrar_aid: InfraNodeAid,
@@ -2360,6 +2395,7 @@ fn parse_signed_rpc_event_message(frame: &CesrFrame) -> Result<ParsedRpcEvent<'_
     let event = parsed.event();
     let sn = u64::try_from(event.sn().value())
         .map_err(|_overflow| RpcWireError::InvalidSequenceNumber)?;
+    validate_event_sn_domain(event.message_type(), sn)?;
     let aid = PrincipalAid::try_from(event.prefix().clone().into_static())
         .map_err(|source| RpcWireError::IdentifierValidation { source })?;
     let said = EventSaid::from_said(event.said().clone().into_static());
@@ -2375,18 +2411,76 @@ fn parse_signed_rpc_event_message(frame: &CesrFrame) -> Result<ParsedRpcEvent<'_
     })
 }
 
+fn validate_event_sn_domain(message_type: MessageType, sn: u64) -> Result<(), RpcWireError> {
+    let valid = match message_type {
+        MessageType::Icp | MessageType::Dip => sn == 0,
+        MessageType::Rot | MessageType::Drt | MessageType::Ixn => sn >= 1,
+        _ => false,
+    };
+    if !valid {
+        return Err(RpcWireError::MetadataFrameMismatch);
+    }
+    Ok(())
+}
+
+fn event_prior_said<'a>(event: &'a KeriEvent<'a>) -> Option<&'a Said<'a>> {
+    match event {
+        KeriEvent::Inception(_) | KeriEvent::DelegatedInception(_) => None,
+        KeriEvent::Rotation(rot) => Some(rot.prior_event_said()),
+        KeriEvent::DelegatedRotation(drt) => Some(drt.rotation().prior_event_said()),
+        KeriEvent::Interaction(ixn) => Some(ixn.prior_event_said()),
+    }
+}
+
+fn validate_kel_page_record(
+    aid: &PrincipalAid,
+    record_sn: u64,
+    parsed: &ParsedRpcEvent<'_>,
+    prev_sn: Option<u64>,
+    prev_said: Option<&EventSaid>,
+) -> Result<(), RpcWireError> {
+    if &parsed.summary.aid != aid {
+        return Err(RpcWireError::MetadataFrameMismatch);
+    }
+    if let Some(prev) = prev_sn
+        && prev.checked_add(1) != Some(record_sn)
+    {
+        return Err(RpcWireError::MetadataFrameMismatch);
+    }
+    if let Some(expected_prior) = prev_said
+        && event_prior_said(parsed.message.event()) != Some(expected_prior.as_said())
+    {
+        return Err(RpcWireError::MetadataFrameMismatch);
+    }
+    Ok(())
+}
+
 fn validate_establishment_consistency(
     summary: &ParsedEventSummary,
     last_establishment: &KelCoordinate,
 ) -> Result<(), RpcWireError> {
     match summary.message_type {
-        MessageType::Icp | MessageType::Rot | MessageType::Dip | MessageType::Drt => {
-            if last_establishment.sn != summary.sn || last_establishment.said != summary.said {
+        MessageType::Icp | MessageType::Dip => {
+            if summary.sn != 0
+                || last_establishment.sn != 0
+                || last_establishment.said != summary.said
+            {
+                return Err(RpcWireError::MetadataFrameMismatch);
+            }
+        }
+        MessageType::Rot | MessageType::Drt => {
+            if summary.sn == 0
+                || last_establishment.sn != summary.sn
+                || last_establishment.said != summary.said
+            {
                 return Err(RpcWireError::MetadataFrameMismatch);
             }
         }
         MessageType::Ixn => {
-            if last_establishment.sn >= summary.sn || last_establishment.said == summary.said {
+            if summary.sn == 0
+                || last_establishment.sn >= summary.sn
+                || last_establishment.said == summary.said
+            {
                 return Err(RpcWireError::MetadataFrameMismatch);
             }
         }
@@ -2422,6 +2516,7 @@ fn validate_key_state_notice(
     let Some(DiscoveryClaim::KeyState { notice }) = claim else {
         return Err(RpcWireError::MetadataFrameMismatch);
     };
+    validate_ksn_well_formed(&notice)?;
     let notice_sn =
         u64::try_from(notice.sn).map_err(|_overflow| RpcWireError::InvalidSequenceNumber)?;
     let notice_est_sn = u64::try_from(notice.last_est_sn)
@@ -2436,6 +2531,36 @@ fn validate_key_state_notice(
         return Err(RpcWireError::MetadataFrameMismatch);
     }
     validate_ksn_establishment_state(&notice, event)
+}
+
+fn validate_ksn_well_formed(notice: &KeyStateNotice<'_>) -> Result<(), RpcWireError> {
+    if MemberSet::check_witnesses(&notice.witnesses, "b").is_err()
+        || Toad::exact(notice.witness_threshold.value(), notice.witnesses.len()).is_err()
+        || notice
+            .threshold
+            .check_well_formed(notice.keys.len())
+            .is_err()
+    {
+        return Err(RpcWireError::MetadataFrameMismatch);
+    }
+    if notice.next_keys.is_empty() {
+        if notice.next_threshold != SigningThreshold::Simple(0) {
+            return Err(RpcWireError::MetadataFrameMismatch);
+        }
+    } else if notice
+        .next_threshold
+        .check_well_formed(notice.next_keys.len())
+        .is_err()
+    {
+        return Err(RpcWireError::MetadataFrameMismatch);
+    }
+    if matches!(notice.subject, Identifier::Basic(_)) && notice.delegator.is_some() {
+        return Err(RpcWireError::MetadataFrameMismatch);
+    }
+    if notice.delegator.as_ref() == Some(&notice.subject) {
+        return Err(RpcWireError::MetadataFrameMismatch);
+    }
+    Ok(())
 }
 
 fn validate_ksn_establishment_state(
@@ -2456,7 +2581,7 @@ fn validate_ksn_establishment_state(
         KeriEvent::DelegatedRotation(drt) => {
             validate_ksn_rotation_fields(notice, drt.rotation()) && notice.delegator.is_some()
         }
-        KeriEvent::Interaction(_) => true,
+        KeriEvent::Interaction(_) => !notice.config.contains(&ConfigTrait::EstOnly),
     };
     if !matches {
         return Err(RpcWireError::MetadataFrameMismatch);
@@ -2479,6 +2604,12 @@ fn validate_ksn_rotation_fields(notice: &KeyStateNotice<'_>, rot: &RotationEvent
         && notice.keys == rot.keys()
         && notice.next_threshold == *rot.next_threshold()
         && notice.next_keys == rot.next_keys()
+        && notice.witness_threshold == rot.witness_threshold()
+        && notice.witnesses.ends_with(rot.witness_additions())
+        && rot
+            .witness_removals()
+            .iter()
+            .all(|cut| !notice.witnesses.contains(cut))
 }
 
 fn validate_kel_cursor(prev_sn: Option<u64>, cursor: KelPageCursor) -> Result<(), RpcWireError> {
@@ -2557,12 +2688,20 @@ fn validate_transferable_owner_signers(
     parsed: &RoutedMessage<'_>,
 ) -> Result<(), RpcWireError> {
     let transferable = parsed.transferable_signers();
-    if !parsed.nontransferable_signers().is_empty()
-        || transferable.is_empty()
-        || !transferable
-            .iter()
-            .all(|group| group.receiptor() == owner && !group.signatures().is_empty())
-    {
+    let Some(first) = transferable.first() else {
+        return Err(RpcWireError::MetadataFrameMismatch);
+    };
+    if !parsed.nontransferable_signers().is_empty() {
+        return Err(RpcWireError::MetadataFrameMismatch);
+    }
+    let _est_sn = u64::try_from(first.sn().value())
+        .map_err(|_overflow| RpcWireError::InvalidSequenceNumber)?;
+    if !transferable.iter().all(|group| {
+        group.receiptor() == owner
+            && !group.signatures().is_empty()
+            && group.sn() == first.sn()
+            && group.said() == first.said()
+    }) {
         return Err(RpcWireError::MetadataFrameMismatch);
     }
     Ok(())
