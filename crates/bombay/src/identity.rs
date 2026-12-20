@@ -4,6 +4,8 @@
 
 use std::cmp::Ordering;
 use std::collections::{BTreeMap, BTreeSet};
+use std::fmt;
+use std::hash::{Hash, Hasher};
 use std::num::NonZeroU64;
 use std::sync::{Arc, RwLock};
 
@@ -24,6 +26,7 @@ use keri::{Authority, Rejection};
 use keri_events::{BasicPrefix, Identifier, SigningThreshold, SigningThresholdError, VerifyingKey};
 use selo_core::{RelayCryptoError, Signer, parse_non_transferable_basic_prefix};
 use selo_verify::{VerifiedEvent, VerifiedKel, Verifier, VerifyError};
+use serde::{Deserialize, Deserializer, Serialize, Serializer, de};
 
 use crate::proof_wire::{
     MAX_DELEGATION_DEPTH, MAX_PROOF_ENVELOPE_BYTES, MAX_PROTECTED_BYTES, MAX_SCOPES_PER_GRANT,
@@ -49,6 +52,31 @@ impl Ord for InfraNodeAid {
 impl PartialOrd for InfraNodeAid {
     fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
         Some(self.cmp(other))
+    }
+}
+
+impl Hash for InfraNodeAid {
+    fn hash<H: Hasher>(&self, state: &mut H) {
+        self.to_qb64().hash(state);
+    }
+}
+
+impl fmt::Display for InfraNodeAid {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(&self.to_qb64())
+    }
+}
+
+impl Serialize for InfraNodeAid {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        serializer.serialize_str(&self.to_qb64())
+    }
+}
+
+impl<'de> Deserialize<'de> for InfraNodeAid {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let raw = String::deserialize(deserializer)?;
+        Self::parse(&raw).map_err(de::Error::custom)
     }
 }
 
@@ -1343,8 +1371,10 @@ pub struct SeloMeshConfig {
     pub proof_ttl_ticks: NonZeroU64,
     /// Wire size and JSON depth bounds enforced on mesh messages.
     ///
-    /// Production callers should default to `bombay::remote::DEFAULT_MESH_WIRE_LIMITS`
-    /// (`proof_bytes = 16_384`), not `json::Limits::standard()` (`proof_bytes = 64`).
+    /// Selo RPC nodes should default to [`crate::SELO_RPC_WIRE_LIMITS`]
+    /// (`input_bytes = 45_056`, `proof_bytes = 16_384`, `nesting = 12`), not
+    /// `bombay::remote::DEFAULT_MESH_WIRE_LIMITS` (`input_bytes = 8_192`, `nesting = 8`)
+    /// or `json::Limits::standard()` (`proof_bytes = 64`).
     pub wire_limits: json::Limits,
 }
 
