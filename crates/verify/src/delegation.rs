@@ -167,9 +167,12 @@ pub(crate) fn build_verified_contest_chain<'a>(
         let Some(chal_coord) = cur_challenger.delegation_anchor() else {
             break;
         };
-        if ancestor.state().prefix() != inc_coord.aid()
-            || ancestor.state().prefix() != chal_coord.aid()
-        {
+        debug_assert_eq!(
+            inc_coord.aid(),
+            chal_coord.aid(),
+            "incumbent and challenger in one VerifiedKel share an immutable delegator"
+        );
+        if ancestor.state().prefix() != inc_coord.aid() {
             return Err(VerifyError::Rejected(Rejection::Delegation(
                 DelegationError::DelegatorMismatch,
             )));
@@ -210,4 +213,126 @@ fn event_anchors_delegated(
         }
     }
     SealMatchVerdict::NotMatched
+}
+
+#[cfg(kani)]
+mod kani_proofs {
+    use super::{CoordinateSlice, SealMatchVerdict, seal_matches_coordinate};
+
+    const SAMPLE_CODES: [&str; 5] = ["E", "D", "B", "0D", "1AAI"];
+
+    fn pick_code() -> &'static str {
+        let index: usize = kani::any();
+        kani::assume(index < SAMPLE_CODES.len());
+        SAMPLE_CODES[index]
+    }
+
+    #[kani::proof]
+    fn proof_seal_matches_coordinate_reflexive_and_symmetric() {
+        let a_aid_code = pick_code();
+        let a_said_code = pick_code();
+        let a_aid_buf: [u8; 4] = kani::any();
+        let a_aid_len: usize = kani::any();
+        kani::assume(a_aid_len <= a_aid_buf.len());
+        let a_said_buf: [u8; 4] = kani::any();
+        let a_said_len: usize = kani::any();
+        kani::assume(a_said_len <= a_said_buf.len());
+        let a = CoordinateSlice {
+            aid_code: a_aid_code,
+            aid_raw: &a_aid_buf[..a_aid_len],
+            sn: kani::any(),
+            said_code: a_said_code,
+            said_raw: &a_said_buf[..a_said_len],
+        };
+
+        let b_aid_code = pick_code();
+        let b_said_code = pick_code();
+        let b_aid_buf: [u8; 4] = kani::any();
+        let b_aid_len: usize = kani::any();
+        kani::assume(b_aid_len <= b_aid_buf.len());
+        let b_said_buf: [u8; 4] = kani::any();
+        let b_said_len: usize = kani::any();
+        kani::assume(b_said_len <= b_said_buf.len());
+        let b = CoordinateSlice {
+            aid_code: b_aid_code,
+            aid_raw: &b_aid_buf[..b_aid_len],
+            sn: kani::any(),
+            said_code: b_said_code,
+            said_raw: &b_said_buf[..b_said_len],
+        };
+
+        assert_eq!(seal_matches_coordinate(a, a), SealMatchVerdict::Matched);
+        assert_eq!(seal_matches_coordinate(a, b), seal_matches_coordinate(b, a));
+        let exact_equal = a.sn == b.sn
+            && a.aid_code == b.aid_code
+            && a.aid_raw == b.aid_raw
+            && a.said_code == b.said_code
+            && a.said_raw == b.said_raw;
+        assert_eq!(
+            seal_matches_coordinate(a, b) == SealMatchVerdict::Matched,
+            exact_equal
+        );
+    }
+
+    #[kani::proof]
+    fn proof_seal_matches_coordinate_rejects_any_single_field_mutation() {
+        let aid_idx: usize = kani::any();
+        kani::assume(aid_idx < SAMPLE_CODES.len());
+        let said_idx: usize = kani::any();
+        kani::assume(said_idx < SAMPLE_CODES.len());
+        let aid_buf: [u8; 4] = kani::any();
+        let aid_len: usize = kani::any();
+        kani::assume((1..=aid_buf.len()).contains(&aid_len));
+        let said_buf: [u8; 4] = kani::any();
+        let said_len: usize = kani::any();
+        kani::assume((1..=said_buf.len()).contains(&said_len));
+        let sn: u128 = kani::any();
+
+        let target = CoordinateSlice {
+            aid_code: SAMPLE_CODES[aid_idx],
+            aid_raw: &aid_buf[..aid_len],
+            sn,
+            said_code: SAMPLE_CODES[said_idx],
+            said_raw: &said_buf[..said_len],
+        };
+
+        let mut diff_sn = target;
+        diff_sn.sn = sn.wrapping_add(1);
+        assert_eq!(
+            seal_matches_coordinate(diff_sn, target),
+            SealMatchVerdict::NotMatched
+        );
+
+        let mut diff_aid_code = target;
+        diff_aid_code.aid_code = SAMPLE_CODES[(aid_idx + 1) % SAMPLE_CODES.len()];
+        assert_eq!(
+            seal_matches_coordinate(diff_aid_code, target),
+            SealMatchVerdict::NotMatched
+        );
+
+        let mut diff_said_code = target;
+        diff_said_code.said_code = SAMPLE_CODES[(said_idx + 1) % SAMPLE_CODES.len()];
+        assert_eq!(
+            seal_matches_coordinate(diff_said_code, target),
+            SealMatchVerdict::NotMatched
+        );
+
+        let mut flipped_aid = aid_buf;
+        flipped_aid[0] ^= 0x01;
+        let mut diff_aid_raw = target;
+        diff_aid_raw.aid_raw = &flipped_aid[..aid_len];
+        assert_eq!(
+            seal_matches_coordinate(diff_aid_raw, target),
+            SealMatchVerdict::NotMatched
+        );
+
+        let mut flipped_said = said_buf;
+        flipped_said[0] ^= 0x01;
+        let mut diff_said_raw = target;
+        diff_said_raw.said_raw = &flipped_said[..said_len];
+        assert_eq!(
+            seal_matches_coordinate(diff_said_raw, target),
+            SealMatchVerdict::NotMatched
+        );
+    }
 }

@@ -26,5 +26,8 @@ keri-codec = { workspace = true, features = ["alloc"] }
 keri = { workspace = true, features = ["alloc", "wire"] }
 thiserror = { workspace = true }
 
+[dev-dependencies]
+proptest = { workspace = true }
+
 [lints]
 workspace = true

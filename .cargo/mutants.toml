@@ -1,2 +1,5 @@
 # Only mutations proven equivalent or unreachable for selo-verify and selo-core belong here.
-exclude_re = []
+# `#[cfg(kani)] mod kani_proofs` harnesses are compiled only under Kani Verification, not cargo-nextest.
+exclude_re = [
+    "kani_proofs::",
+]

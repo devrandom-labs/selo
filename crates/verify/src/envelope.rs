@@ -407,3 +407,37 @@ fn ensure_all_kels_in_signer_chain(
     }
     Ok(())
 }
+
+#[cfg(test)]
+mod tests {
+    use alloc::vec;
+    use cesr::core::matter::builder::MatterBuilder;
+    use cesr::core::matter::code::DigestCode;
+    use cesr::core::matter::error::MatterBuildError;
+    use core::cmp::Ordering;
+    use keri_events::{Identifier, Said};
+
+    use super::CanonicalIdentifier;
+
+    fn sample_id(byte: u8) -> Result<Identifier<'static>, MatterBuildError> {
+        let matter = MatterBuilder::new()
+            .with_code(DigestCode::Blake3_256)
+            .with_raw(alloc::borrow::Cow::Owned(vec![byte; 32]))?
+            .build()?;
+        Ok(Identifier::SelfAddressing(Said::from_matter(matter)))
+    }
+
+    #[test]
+    fn canonical_identifier_partial_ord_matches_ord() -> Result<(), MatterBuildError> {
+        let low = CanonicalIdentifier {
+            id: sample_id(0x01)?,
+        };
+        let high = CanonicalIdentifier {
+            id: sample_id(0x02)?,
+        };
+        assert_eq!(low.partial_cmp(&high), Some(Ordering::Less));
+        assert_eq!(high.partial_cmp(&low), Some(Ordering::Greater));
+        assert_eq!(low.partial_cmp(&low), Some(Ordering::Equal));
+        Ok(())
+    }
+}

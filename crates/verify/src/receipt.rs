@@ -514,3 +514,163 @@ fn witness_aids_from_indices(
         .cloned()
         .collect()
 }
+
+#[cfg(test)]
+mod tests {
+    use alloc::collections::BTreeSet;
+    use alloc::vec;
+    use alloc::vec::Vec;
+    use cesr::core::matter::builder::MatterBuilder;
+    use cesr::core::matter::code::{DigestCode, VerKeyCode};
+    use cesr::core::matter::error::MatterBuildError;
+    use cesr::core::primitives::Number;
+    use core::cmp::Ordering;
+    use keri::Witnessing;
+    use keri_events::{BasicPrefix, Identifier, Said, Toad};
+
+    use super::{CanonicalBasicPrefix, VerifiedReceipt, WitnessReceiptSet};
+    use crate::kel::EventCoordinate;
+
+    fn sample_prefix(byte: u8) -> Result<BasicPrefix<'static>, MatterBuildError> {
+        let matter = MatterBuilder::new()
+            .with_code(VerKeyCode::Ed25519N)
+            .with_raw(alloc::borrow::Cow::Owned(vec![byte; 32]))?
+            .build()?;
+        Ok(BasicPrefix::from_matter(matter))
+    }
+
+    fn sample_said(byte: u8) -> Result<Said<'static>, MatterBuildError> {
+        let matter = MatterBuilder::new()
+            .with_code(DigestCode::Blake3_256)
+            .with_raw(alloc::borrow::Cow::Owned(vec![byte; 32]))?
+            .build()?;
+        Ok(Said::from_matter(matter))
+    }
+
+    #[test]
+    fn canonical_basic_prefix_partial_ord_matches_ord() -> Result<(), MatterBuildError> {
+        let low = CanonicalBasicPrefix {
+            prefix: sample_prefix(0x01)?,
+        };
+        let high = CanonicalBasicPrefix {
+            prefix: sample_prefix(0x02)?,
+        };
+        assert_eq!(low.partial_cmp(&high), Some(Ordering::Less));
+        assert_eq!(high.partial_cmp(&low), Some(Ordering::Greater));
+        assert_eq!(low.partial_cmp(&low), Some(Ordering::Equal));
+        Ok(())
+    }
+
+    #[test]
+    fn witness_receipt_set_ignores_out_of_bounds_witness_index_at_len_boundary()
+    -> Result<(), MatterBuildError> {
+        let w0 = sample_prefix(0x10)?;
+        let w1 = sample_prefix(0x11)?;
+        let two_witnesses = [w0.clone(), w1.clone()];
+        let idx_one = Witnessing::new(&two_witnesses, Toad::from_wire(1)).witness_index(&w1);
+        assert!(idx_one.is_some());
+
+        let said = sample_said(0x20)?;
+        let coord = EventCoordinate::from_seal(
+            &Identifier::SelfAddressing(said.clone()),
+            Number::new(0),
+            &said,
+        );
+        let mut set = WitnessReceiptSet {
+            coordinate: coord.clone(),
+            governing_witnesses: vec![w0],
+            governing_toad: Toad::from_wire(1),
+            verified_indices: BTreeSet::new(),
+        };
+        let mut out_of_bounds = BTreeSet::new();
+        if let Some(index) = idx_one {
+            out_of_bounds.insert(index);
+        }
+        let synthetic_receipt = VerifiedReceipt {
+            coordinate: coord,
+            witness_indices: out_of_bounds,
+            witness_aids: Vec::new(),
+            non_witness_endorsers: Vec::new(),
+            transferable_endorsers: Vec::new(),
+        };
+        let added = set.record(&synthetic_receipt);
+        assert_eq!(added.ok(), Some(0));
+        assert_eq!(set.verified_count(), 0);
+        Ok(())
+    }
+}
+
+#[cfg(kani)]
+mod kani_proofs {
+    use super::{WitnessThresholdVerdict, check_witness_thresholds};
+
+    #[kani::proof]
+    fn proof_check_witness_thresholds_soundness_and_precedence() {
+        let distinct_verified: usize = kani::any();
+        let governing_toad: u32 = kani::any();
+        let policy_min_witnesses: u32 = kani::any();
+
+        let verdict =
+            check_witness_thresholds(distinct_verified, governing_toad, policy_min_witnesses);
+        let verified_u128 = distinct_verified as u128;
+        let toad_u128 = governing_toad as u128;
+        let policy_u128 = policy_min_witnesses as u128;
+
+        match verdict {
+            WitnessThresholdVerdict::Satisfied => {
+                assert!(verified_u128 >= toad_u128);
+                assert!(verified_u128 >= policy_u128);
+                assert!(governing_toad >= policy_min_witnesses);
+            }
+            WitnessThresholdVerdict::BelowGoverningToad { valid, required } => {
+                assert!(verified_u128 < toad_u128);
+                assert_eq!(valid, distinct_verified);
+                assert_eq!(required, governing_toad);
+            }
+            WitnessThresholdVerdict::BelowPolicyMinimum => {
+                assert!(verified_u128 >= toad_u128);
+                assert!(governing_toad < policy_min_witnesses || verified_u128 < policy_u128);
+            }
+        }
+    }
+
+    #[kani::proof]
+    fn proof_check_witness_thresholds_monotonicity() {
+        let distinct_verified: usize = kani::any();
+        let governing_toad: u32 = kani::any();
+        let policy_min_witnesses: u32 = kani::any();
+
+        let base =
+            check_witness_thresholds(distinct_verified, governing_toad, policy_min_witnesses);
+        if base == WitnessThresholdVerdict::Satisfied && distinct_verified < usize::MAX {
+            assert_eq!(
+                check_witness_thresholds(
+                    distinct_verified + 1,
+                    governing_toad,
+                    policy_min_witnesses
+                ),
+                WitnessThresholdVerdict::Satisfied
+            );
+        }
+        if base != WitnessThresholdVerdict::Satisfied && policy_min_witnesses < u32::MAX {
+            assert_ne!(
+                check_witness_thresholds(
+                    distinct_verified,
+                    governing_toad,
+                    policy_min_witnesses + 1
+                ),
+                WitnessThresholdVerdict::Satisfied
+            );
+        }
+        if base != WitnessThresholdVerdict::Satisfied && governing_toad < u32::MAX {
+            assert_ne!(
+                check_witness_thresholds(
+                    distinct_verified,
+                    governing_toad + 1,
+                    policy_min_witnesses
+                ),
+                WitnessThresholdVerdict::Satisfied
+            );
+        }
+    }
+}

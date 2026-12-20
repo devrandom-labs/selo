@@ -147,11 +147,87 @@ pub fn pq_pre_rotation_commitment(
 
 #[cfg(test)]
 mod tests {
+    use alloc::boxed::Box;
+    use alloc::vec;
+    use cesr::core::indexer::code::IndexMode;
+    use cesr::core::matter::code::{CesrCode, DigestCode, VerKeyCode};
+    use cesr::crypto::{Ed25519, KeyPair, digest};
+    use keri_codec::InceptionBuilder;
+    use keri_events::{Digest, SigningThreshold, VerifyingKey};
+
     use super::*;
+
+    fn build_valid_inception_frame() -> Result<Vec<u8>, Box<dyn core::error::Error>> {
+        let current = KeyPair::<Ed25519>::generate()?;
+        let next = KeyPair::<Ed25519>::generate()?;
+        let vk = VerifyingKey::from_matter(current.verfer(VerKeyCode::Ed25519)?.into_static());
+        let next_vk = VerifyingKey::from_matter(next.verfer(VerKeyCode::Ed25519)?.into_static());
+        let next_digest = pq_pre_rotation_commitment(&next_vk)?;
+        let icp = InceptionBuilder::new()
+            .keys(vec![vk])
+            .threshold(SigningThreshold::Simple(1))
+            .next_keys(vec![next_digest])
+            .next_threshold(SigningThreshold::Simple(1))
+            .build()?;
+        let sig = current.sign_indexed(icp.as_bytes(), 0, IndexMode::Both)?;
+        let mut framed = icp.as_bytes().to_vec();
+        framed.extend_from_slice(b"-AAB");
+        framed.extend_from_slice(sig.to_qb64().as_bytes());
+        Ok(framed)
+    }
 
     #[test]
     fn empty_cesr_frame_is_rejected() {
         let result = CesrFrame::from_single_event_default(Vec::new());
         assert!(matches!(result, Err(FrameValidationError::SizeBound)));
+    }
+
+    #[test]
+    fn cesr_frame_accepts_valid_event_and_preserves_exact_bytes()
+    -> Result<(), Box<dyn core::error::Error>> {
+        let raw = build_valid_inception_frame()?;
+        let frame = CesrFrame::from_single_event_default(raw.clone())?;
+        assert_eq!(frame.as_bytes(), raw.as_slice());
+        assert_eq!(frame.into_bytes(), raw);
+        Ok(())
+    }
+
+    #[test]
+    fn cesr_frame_rejects_trailing_bytes() -> Result<(), Box<dyn core::error::Error>> {
+        let single = build_valid_inception_frame()?;
+        let mut with_trailing = single.clone();
+        with_trailing.extend_from_slice(&single);
+        assert!(matches!(
+            CesrFrame::from_single_event_default(with_trailing),
+            Err(FrameValidationError::TrailingBytes)
+        ));
+        Ok(())
+    }
+
+    #[test]
+    #[cfg_attr(miri, ignore)]
+    fn cesr_frame_enforces_exact_max_wire_frame_boundary() {
+        let at_exact_limit = vec![b'x'; MAX_WIRE_FRAME_BYTES];
+        assert!(matches!(
+            CesrFrame::from_single_event_default(at_exact_limit),
+            Err(FrameValidationError::Wire(_))
+        ));
+
+        let over_limit = vec![b'x'; MAX_WIRE_FRAME_BYTES + 1];
+        assert!(matches!(
+            CesrFrame::from_single_event_default(over_limit),
+            Err(FrameValidationError::SizeBound)
+        ));
+    }
+
+    #[test]
+    fn pq_pre_rotation_commitment_uses_blake3_512() -> Result<(), Box<dyn core::error::Error>> {
+        let pair = KeyPair::<Ed25519>::generate()?;
+        let vk = VerifyingKey::from_matter(pair.verfer(VerKeyCode::Ed25519)?.into_static());
+        let committed = pq_pre_rotation_commitment(&vk)?;
+        let expected = Digest::from_matter(digest(DigestCode::Blake3_512, &vk.to_qb64b())?);
+        assert_eq!(committed, expected);
+        assert_eq!(committed.as_matter().code().as_str(), "0D");
+        Ok(())
     }
 }

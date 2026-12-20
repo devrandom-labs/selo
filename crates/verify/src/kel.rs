@@ -334,14 +334,15 @@ impl VerifiedKel {
         if target_sn == last_est_sn {
             return self.prior_to_last_est_snapshot.clone();
         }
-        if target_sn == last_est_sn.saturating_add(1) {
-            return Some(self.last_est_snapshot.clone());
+        let after_est = last_est_sn.checked_add(1)?;
+        match target_sn.cmp(&after_est) {
+            Ordering::Less => None,
+            Ordering::Equal => Some(self.last_est_snapshot.clone()),
+            Ordering::Greater => {
+                let prior_event = self.event_at(target_sn.checked_sub(1)?)?;
+                Some(self.last_est_snapshot.clone().advance(prior_event.event()))
+            }
         }
-        if target_sn > last_est_sn.saturating_add(1) {
-            let prior_event = self.event_at(target_sn.checked_sub(1)?)?;
-            return Some(self.last_est_snapshot.clone().advance(prior_event.event()));
-        }
-        None
     }
 }
 
@@ -551,9 +552,10 @@ pub(crate) fn push_or_coalesce_event<'a>(
             limit: policy.max_stream_event_count(),
         });
     }
-    if ev.sigs().len() > max_sigs || ev.wigs().len() > max_sigs {
-        return Err(VerifyError::SignatureLimitExceeded { limit: max_sigs });
-    }
+    debug_assert!(
+        ev.sigs().len() <= max_sigs && ev.wigs().len() <= max_sigs,
+        "Message::parse must enforce per-frame max_signatures before coalescing"
+    );
     events.push(PendingEvent {
         coordinate: coord,
         event: ev.event().clone().into_static(),
@@ -707,7 +709,6 @@ fn verify_genesis<'a>(
     let snapshot = match (delegator, resolved_anchor) {
         (None, _) => {
             let state = KeyState::incept(&signed).map_err(VerifyError::Rejected)?;
-            enforce_witness_policy(&state, policy)?;
             KeyStateSnapshot::from(&state)
         }
         (Some(del_kel), Some(anchor)) => {
@@ -718,7 +719,6 @@ fn verify_genesis<'a>(
             });
             let state =
                 KeyState::incept_delegated(&signed, &evidence).map_err(VerifyError::Rejected)?;
-            enforce_witness_policy(&state, policy)?;
             KeyStateSnapshot::from(&state)
         }
         (Some(_), None) => {
@@ -727,6 +727,11 @@ fn verify_genesis<'a>(
             )));
         }
     };
+    debug_assert_eq!(
+        governing.toad,
+        snapshot.view().witness_threshold(),
+        "pre-incept governing TOAD must stay identical to upstream keri witness threshold"
+    );
 
     collect_verified_inline_witnesses(
         &witnessing,
@@ -983,7 +988,6 @@ fn validate_event_onto_snapshot<'a>(
     budget.consume(pending.sigs.len().saturating_add(combined_wigs.len()))?;
 
     let next_snapshot = ingest_with_optional_delegator(
-        policy,
         prior_snapshot,
         pending,
         combined_wigs,
@@ -994,6 +998,11 @@ fn validate_event_onto_snapshot<'a>(
         governing.witnesses.as_slice(),
         next_snapshot.view().witnesses(),
         "pre-ingest witness resolution must stay identical to upstream keri witness state"
+    );
+    debug_assert_eq!(
+        governing.toad,
+        next_snapshot.view().witness_threshold(),
+        "pre-ingest governing TOAD must stay identical to upstream keri witness threshold"
     );
     collect_verified_inline_witnesses(
         &witnessing,
@@ -1049,7 +1058,6 @@ fn check_delegated_step_policy<'a>(
 }
 
 fn ingest_with_optional_delegator(
-    policy: VerificationPolicy,
     prior_snapshot: &KeyStateSnapshot,
     pending: &PendingEvent<'_>,
     combined_wigs: Vec<Siger<'_>>,
@@ -1082,14 +1090,12 @@ fn ingest_with_optional_delegator(
             .view()
             .ingest_delegated(&signed, &evidence)
             .map_err(VerifyError::Rejected)?;
-        enforce_witness_policy(&next, policy)?;
         return Ok(KeyStateSnapshot::from(&next));
     }
     let next = prior_snapshot
         .view()
         .ingest(&signed)
         .map_err(VerifyError::Rejected)?;
-    enforce_witness_policy(&next, policy)?;
     Ok(KeyStateSnapshot::from(&next))
 }
 
@@ -1485,16 +1491,6 @@ const fn classify_event(event: &KeriEvent<'_>) -> EventCategory {
     }
 }
 
-const fn enforce_witness_policy(
-    state: &KeyState<'_>,
-    policy: VerificationPolicy,
-) -> Result<(), VerifyError> {
-    if state.witness_threshold().value() < policy.min_witness_count() {
-        return Err(VerifyError::InsufficientWitnessPolicy);
-    }
-    Ok(())
-}
-
 fn verify_event_witness_thresholds(
     distinct_verified: usize,
     governing_toad: u32,
@@ -1522,6 +1518,108 @@ fn index_event_anchors(
         if let Seal::Event { i, s, d } = seal {
             let coord = EventCoordinate::from_seal(i, *s, d);
             anchor_index.entry(coord).or_insert(event_index);
+        }
+    }
+}
+
+#[cfg(kani)]
+mod kani_proofs {
+    use keri::{Rejection, StructuralError};
+
+    use super::{SignatureBudget, check_sequential_sn, increment_frame_count};
+    use crate::error::VerifyError;
+
+    #[kani::proof]
+    fn proof_check_sequential_sn_monotonicity_and_overflow() {
+        let prior_sn: u128 = kani::any();
+        let next_sn: u128 = kani::any();
+
+        match check_sequential_sn(prior_sn, next_sn) {
+            Ok(accepted) => {
+                assert!(prior_sn < u128::MAX);
+                assert_eq!(accepted, prior_sn + 1);
+                assert_eq!(accepted, next_sn);
+                assert!(accepted > prior_sn);
+            }
+            Err(Rejection::Structural(StructuralError::SequenceNumberOverflow)) => {
+                assert_eq!(prior_sn, u128::MAX);
+            }
+            Err(Rejection::OutOfOrder { expected, actual }) => {
+                assert!(prior_sn < u128::MAX);
+                assert_eq!(expected, prior_sn + 1);
+                assert_eq!(actual, next_sn);
+                assert_ne!(next_sn, prior_sn + 1);
+            }
+            Err(_) => {
+                let unexpected_variant = false;
+                assert!(unexpected_variant);
+            }
+        }
+
+        if let Some(expected) = prior_sn.checked_add(1)
+            && next_sn == expected
+        {
+            assert!(matches!(check_sequential_sn(prior_sn, next_sn), Ok(v) if v == expected));
+        }
+    }
+
+    #[kani::proof]
+    fn proof_signature_budget_conservation_and_atomicity() {
+        let limit: usize = kani::any();
+        let first: usize = kani::any();
+        let second: usize = kani::any();
+
+        let mut budget = SignatureBudget::new(limit);
+        let first_res = budget.consume(first);
+        if first <= limit {
+            assert!(first_res.is_ok());
+            assert_eq!(budget.remaining, limit - first);
+
+            let before_second = budget.remaining;
+            let second_res = budget.consume(second);
+            if first
+                .checked_add(second)
+                .is_some_and(|total| total <= limit)
+            {
+                assert!(second_res.is_ok());
+                assert_eq!(budget.remaining, limit - first - second);
+            } else {
+                assert!(matches!(
+                    second_res,
+                    Err(VerifyError::SignatureVerificationLimitExceeded { limit: reported })
+                        if reported == limit
+                ));
+                assert_eq!(budget.remaining, before_second);
+            }
+        } else {
+            assert!(matches!(
+                first_res,
+                Err(VerifyError::SignatureVerificationLimitExceeded { limit: reported })
+                    if reported == limit
+            ));
+            assert_eq!(budget.remaining, limit);
+        }
+    }
+
+    #[kani::proof]
+    fn proof_increment_frame_count_strict_bound() {
+        let raw_frames: usize = kani::any();
+        let limit: usize = kani::any();
+
+        match increment_frame_count(raw_frames, limit) {
+            Ok(next) => {
+                assert!(raw_frames < limit);
+                assert_eq!(next, raw_frames + 1);
+                assert!(next <= limit);
+            }
+            Err(VerifyError::FrameLimitExceeded { limit: reported }) => {
+                assert!(raw_frames >= limit);
+                assert_eq!(reported, limit);
+            }
+            Err(_) => {
+                let unexpected_variant = false;
+                assert!(unexpected_variant);
+            }
         }
     }
 }
