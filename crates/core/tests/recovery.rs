@@ -624,6 +624,7 @@ fn argon2_params_boundaries_and_serde_fail_closed() -> TestOutcome {
         .is_ok()
     );
     assert!(Argon2Params::new(MAX_ARGON2_MEMORY_KIB, 4, MAX_ARGON2_PARALLELISM).is_ok());
+    assert!(Argon2Params::new(65_536, MAX_ARGON2_ITERATIONS, 1).is_ok());
 
     for (mem, iters, par) in [
         (MIN_ARGON2_MEMORY_KIB - 1, MIN_ARGON2_ITERATIONS, 1),
@@ -637,6 +638,7 @@ fn argon2_params_boundaries_and_serde_fail_closed() -> TestOutcome {
             MAX_ARGON2_PARALLELISM + 1,
         ),
         (MAX_ARGON2_MEMORY_KIB, 5, 1),
+        (65_537, MAX_ARGON2_ITERATIONS, 1),
     ] {
         assert!(matches!(
             Argon2Params::new(mem, iters, par),

@@ -1364,7 +1364,7 @@ fn verify_decrypted_recovery_card(
     plaintext: &SecretBox<[u8; RECOVERY_PLAINTEXT_BYTES]>,
 ) -> Result<RecoveryCard, RecoveryError> {
     let raw = plaintext.expose_secret();
-    if raw[0] != RECOVERY_KIT_VERSION_V1 || raw[1] != kit.key_algorithm.domain_tag() {
+    if raw[0] != RECOVERY_CARD_VERSION_V1 || raw[1] != kit.key_algorithm.domain_tag() {
         return Err(RecoveryError::DecryptionFailed);
     }
     let seed_box = SecretBox::init_with_mut(|dst: &mut [u8; RECOVERY_SEED_BYTES]| {
