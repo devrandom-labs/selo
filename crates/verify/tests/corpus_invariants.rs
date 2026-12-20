@@ -4,16 +4,64 @@ use cesr::core::indexer::code::IndexMode;
 use cesr::core::matter::code::{DigestCode, VerKeyCode};
 use cesr::crypto::{Ed25519, KeyPair, digest};
 use cesr_stream::group::ControllerIdxSigs;
+use keri::Rejection;
 use keri_codec::{InceptionBuilder, RotationBuilder};
 use keri_events::{Digest, SigningThreshold, VerifyingKey};
 use selo_verify::{VerificationPolicy, Verifier, VerifyError};
 
+const GROUP_REKEY_ICP_FULL: &[u8] = include_bytes!("corpus/group-rekey-icp-full.cesr");
+const GROUP_REKEY_IXN_FULL: &[u8] = include_bytes!("corpus/group-rekey-ixn-full.cesr");
+const GROUP_REKEY_IXN_OLD_AUTHORITY: &[u8] =
+    include_bytes!("corpus/group-rekey-ixn-old-authority.cesr");
+const GROUP_REKEY_ROT_FULL: &[u8] = include_bytes!("corpus/group-rekey-rot-full.cesr");
+const GROUP_REKEY_ROT_NEW_RECEIPT: &[u8] =
+    include_bytes!("corpus/group-rekey-rot-new-receipt.cesr");
+const GROUP_REKEY_ROT_OLD_RECEIPT: &[u8] =
+    include_bytes!("corpus/group-rekey-rot-old-receipt.cesr");
+const GROUP_REKEY_ROT_SHARE_0: &[u8] = include_bytes!("corpus/group-rekey-rot-share-0.cesr");
+const GROUP_REKEY_ROT_SHARE_1: &[u8] = include_bytes!("corpus/group-rekey-rot-share-1.cesr");
+const GROUP_REKEY_ROT_WRONG_ONDEX: &[u8] =
+    include_bytes!("corpus/group-rekey-rot-wrong-ondex.cesr");
+const HOLDER_ICP: &[u8] = include_bytes!("corpus/holder-icp.cesr");
+const HOLDER_IXN: &[u8] = include_bytes!("corpus/holder-ixn.cesr");
 const INVALID_BASIC_KEY: &[u8] = include_bytes!("corpus/invalid-basic-key.cesr");
 const ISSUER_ICP: &[u8] = include_bytes!("corpus/issuer-icp.cesr");
 const ISSUER_IXN: &[u8] = include_bytes!("corpus/issuer-ixn.cesr");
 const ISSUER_IXN_2: &[u8] = include_bytes!("corpus/issuer-ixn-2.cesr");
+const ISSUER_IXN_ALT: &[u8] = include_bytes!("corpus/issuer-ixn-alt.cesr");
 const ISSUER_ROT: &[u8] = include_bytes!("corpus/issuer-rot.cesr");
+const MULTISIG_ICP_FULL: &[u8] = include_bytes!("corpus/multisig-icp-full.cesr");
+const MULTISIG_ICP_SHARE_0: &[u8] = include_bytes!("corpus/multisig-icp-share-0.cesr");
+const MULTISIG_ICP_SHARE_1: &[u8] = include_bytes!("corpus/multisig-icp-share-1.cesr");
+const RECOVERY_IXN_1: &[u8] = include_bytes!("corpus/recovery-ixn-1.cesr");
+const RECOVERY_IXN_2: &[u8] = include_bytes!("corpus/recovery-ixn-2.cesr");
+const RECOVERY_NEW_IXN_2: &[u8] = include_bytes!("corpus/recovery-new-ixn-2.cesr");
+const RECOVERY_ROT_ALTERNATE: &[u8] = include_bytes!("corpus/recovery-rot-alternate.cesr");
+const RECOVERY_ROT_FULL: &[u8] = include_bytes!("corpus/recovery-rot-full.cesr");
+const WITNESS_CHANGE_ICP: &[u8] = include_bytes!("corpus/witness-change-icp.cesr");
+const WITNESS_CHANGE_ROT_CONTROLLER: &[u8] =
+    include_bytes!("corpus/witness-change-rot-controller.cesr");
+const WITNESS_CHANGE_ROT_FULL: &[u8] = include_bytes!("corpus/witness-change-rot-full.cesr");
+const WITNESS_CHANGE_ROT_NEW_RECEIPT: &[u8] =
+    include_bytes!("corpus/witness-change-rot-new-receipt.cesr");
+const WITNESS_CHANGE_ROT_OLD_RECEIPT: &[u8] =
+    include_bytes!("corpus/witness-change-rot-old-receipt.cesr");
+const WITNESS_ICP_CONTROLLER: &[u8] = include_bytes!("corpus/witness-icp-controller.cesr");
+const WITNESS_ICP_FORGED_RECEIPT: &[u8] = include_bytes!("corpus/witness-icp-forged-receipt.cesr");
+const WITNESS_ICP_FULL: &[u8] = include_bytes!("corpus/witness-icp-full.cesr");
+const WITNESS_ICP_RECEIPT: &[u8] = include_bytes!("corpus/witness-icp-receipt.cesr");
+const WITNESS_QUORUM_CONTROLLER: &[u8] = include_bytes!("corpus/witness-quorum-controller.cesr");
 const WITNESS_QUORUM_FULL: &[u8] = include_bytes!("corpus/witness-quorum-full.cesr");
+const WITNESS_QUORUM_RECEIPT_0: &[u8] = include_bytes!("corpus/witness-quorum-receipt-0.cesr");
+const WITNESS_QUORUM_RECEIPT_2: &[u8] = include_bytes!("corpus/witness-quorum-receipt-2.cesr");
+
+fn concat_frames(frames: &[&[u8]]) -> Vec<u8> {
+    let mut out = Vec::new();
+    for frame in frames {
+        out.extend_from_slice(frame);
+    }
+    out
+}
 
 /// A21 security gate: a basic AID belonging to one key must NEVER be accepted
 /// when controlled and signed by a different key (previously ignored on keri-rs 0.0.15).
@@ -113,5 +161,284 @@ fn blake3_512_pre_rotation_commitment_opens_cleanly() -> Result<(), Box<dyn std:
     let kel = verifier.verify_kel_stream(&stream)?;
     assert_eq!(kel.event_count(), 2);
     assert_eq!(kel.state().sn().value(), 1);
+    Ok(())
+}
+
+#[test]
+#[cfg_attr(miri, ignore)]
+fn pinned_holder_nontransferable_accepts_icp_and_rejects_ixn() -> Result<(), VerifyError> {
+    let verifier = Verifier::new(VerificationPolicy::standard());
+    let icp = verifier.verify_kel_stream(HOLDER_ICP)?;
+    assert_eq!(icp.event_count(), 1);
+    assert!(!icp.state().is_transferable());
+
+    let err = verifier.verify_kel_stream(&concat_frames(&[HOLDER_ICP, HOLDER_IXN]));
+    assert!(matches!(
+        err,
+        Err(VerifyError::Rejected(Rejection::NonTransferableState))
+    ));
+    Ok(())
+}
+
+#[test]
+#[cfg_attr(miri, ignore)]
+fn pinned_issuer_conflicting_ixn_is_authenticated_duplicity() {
+    let verifier = Verifier::new(VerificationPolicy::standard());
+    let stream = concat_frames(&[ISSUER_ICP, ISSUER_IXN, ISSUER_IXN_ALT]);
+    let err = verifier.verify_kel_stream(&stream);
+    assert!(matches!(
+        err,
+        Err(VerifyError::DuplicitousEvent { sn: 1, .. })
+    ));
+}
+
+#[test]
+#[cfg_attr(miri, ignore)]
+fn pinned_multisig_full_and_split_shares_verify() -> Result<(), VerifyError> {
+    let verifier = Verifier::new(VerificationPolicy::standard());
+    let full = verifier.verify_kel_stream(MULTISIG_ICP_FULL)?;
+    assert_eq!(full.event_count(), 1);
+
+    let single_0 = verifier.verify_kel_stream(MULTISIG_ICP_SHARE_0);
+    assert!(matches!(
+        single_0,
+        Err(VerifyError::Rejected(Rejection::MissingSignatures {
+            verified: 1
+        }))
+    ));
+    let single_1 = verifier.verify_kel_stream(MULTISIG_ICP_SHARE_1);
+    assert!(matches!(
+        single_1,
+        Err(VerifyError::Rejected(Rejection::MissingSignatures {
+            verified: 1
+        }))
+    ));
+
+    let combined = verifier.verify_kel_stream(&concat_frames(&[
+        MULTISIG_ICP_SHARE_0,
+        MULTISIG_ICP_SHARE_1,
+    ]))?;
+    assert_eq!(combined.event_count(), 1);
+    assert_eq!(combined.state().latest_said(), full.state().latest_said());
+    Ok(())
+}
+
+#[test]
+#[cfg_attr(miri, ignore)]
+fn pinned_single_witness_full_split_and_forged_receipt() -> Result<(), VerifyError> {
+    let verifier = Verifier::new(VerificationPolicy::standard().min_witnesses(1));
+    let full = verifier.verify_kel_stream(WITNESS_ICP_FULL)?;
+    assert_eq!(full.event_count(), 1);
+    assert_eq!(full.events()[0].verified_witness_count(), 1);
+
+    let controller_only = verifier.verify_kel_stream(WITNESS_ICP_CONTROLLER);
+    assert!(matches!(
+        controller_only,
+        Err(VerifyError::Rejected(
+            Rejection::InsufficientWitnessReceipts {
+                valid: 0,
+                required: 1
+            }
+        ))
+    ));
+
+    let receipt_only = verifier.verify_kel_stream(WITNESS_ICP_RECEIPT);
+    assert!(matches!(
+        receipt_only,
+        Err(VerifyError::Rejected(Rejection::MissingSignatures {
+            verified: 0
+        }))
+    ));
+
+    let split = verifier.verify_kel_stream(&concat_frames(&[
+        WITNESS_ICP_CONTROLLER,
+        WITNESS_ICP_RECEIPT,
+    ]))?;
+    assert_eq!(split.events()[0].verified_witness_count(), 1);
+
+    let forged = verifier.verify_kel_stream(&concat_frames(&[
+        WITNESS_ICP_CONTROLLER,
+        WITNESS_ICP_FORGED_RECEIPT,
+    ]));
+    assert!(matches!(
+        forged,
+        Err(VerifyError::Rejected(
+            Rejection::InsufficientWitnessReceipts {
+                valid: 0,
+                required: 1
+            }
+        ))
+    ));
+    Ok(())
+}
+
+#[test]
+#[cfg_attr(miri, ignore)]
+fn pinned_witness_quorum_split_and_duplicate_index_rejected() -> Result<(), VerifyError> {
+    let verifier = Verifier::new(VerificationPolicy::standard().min_witnesses(2));
+    let single = verifier.verify_kel_stream(&concat_frames(&[
+        WITNESS_QUORUM_CONTROLLER,
+        WITNESS_QUORUM_RECEIPT_0,
+    ]));
+    assert!(matches!(
+        single,
+        Err(VerifyError::Rejected(
+            Rejection::InsufficientWitnessReceipts {
+                valid: 1,
+                required: 2
+            }
+        ))
+    ));
+
+    // Duplicate witness index 0 must never satisfy toad=2.
+    let duplicate = verifier.verify_kel_stream(&concat_frames(&[
+        WITNESS_QUORUM_CONTROLLER,
+        WITNESS_QUORUM_RECEIPT_0,
+        WITNESS_QUORUM_RECEIPT_0,
+    ]));
+    assert!(matches!(
+        duplicate,
+        Err(VerifyError::Rejected(
+            Rejection::InsufficientWitnessReceipts {
+                valid: 1,
+                required: 2
+            }
+        ))
+    ));
+
+    let quorum = verifier.verify_kel_stream(&concat_frames(&[
+        WITNESS_QUORUM_CONTROLLER,
+        WITNESS_QUORUM_RECEIPT_0,
+        WITNESS_QUORUM_RECEIPT_2,
+    ]))?;
+    assert_eq!(quorum.events()[0].verified_witness_count(), 2);
+    Ok(())
+}
+
+#[test]
+#[cfg_attr(miri, ignore)]
+fn pinned_witness_change_accepts_new_and_rejects_old_receipt() -> Result<(), VerifyError> {
+    let verifier = Verifier::new(VerificationPolicy::standard().min_witnesses(1));
+    let full = verifier.verify_kel_stream(&concat_frames(&[
+        WITNESS_CHANGE_ICP,
+        WITNESS_CHANGE_ROT_FULL,
+    ]))?;
+    assert_eq!(full.event_count(), 2);
+    assert_eq!(full.events()[1].verified_witness_count(), 1);
+
+    let split_new = verifier.verify_kel_stream(&concat_frames(&[
+        WITNESS_CHANGE_ICP,
+        WITNESS_CHANGE_ROT_CONTROLLER,
+        WITNESS_CHANGE_ROT_NEW_RECEIPT,
+    ]))?;
+    assert_eq!(split_new.state().latest_said(), full.state().latest_said());
+
+    let split_old = verifier.verify_kel_stream(&concat_frames(&[
+        WITNESS_CHANGE_ICP,
+        WITNESS_CHANGE_ROT_CONTROLLER,
+        WITNESS_CHANGE_ROT_OLD_RECEIPT,
+    ]));
+    assert!(matches!(
+        split_old,
+        Err(VerifyError::Rejected(
+            Rejection::InsufficientWitnessReceipts {
+                valid: 0,
+                required: 1
+            }
+        ))
+    ));
+    Ok(())
+}
+
+#[test]
+#[cfg_attr(miri, ignore)]
+fn pinned_group_rekey_full_split_wrong_ondex_old_receipt_and_old_authority()
+-> Result<(), VerifyError> {
+    let verifier = Verifier::new(VerificationPolicy::standard().min_witnesses(1));
+    let full = verifier.verify_kel_stream(&concat_frames(&[
+        GROUP_REKEY_ICP_FULL,
+        GROUP_REKEY_ROT_FULL,
+        GROUP_REKEY_IXN_FULL,
+    ]))?;
+    assert_eq!(full.event_count(), 3);
+    assert_eq!(full.state().sn().value(), 2);
+
+    let split = verifier.verify_kel_stream(&concat_frames(&[
+        GROUP_REKEY_ICP_FULL,
+        GROUP_REKEY_ROT_SHARE_0,
+        GROUP_REKEY_ROT_SHARE_1,
+        GROUP_REKEY_ROT_NEW_RECEIPT,
+        GROUP_REKEY_IXN_FULL,
+    ]))?;
+    assert_eq!(split.state().latest_said(), full.state().latest_said());
+
+    let old_receipt = verifier.verify_kel_stream(&concat_frames(&[
+        GROUP_REKEY_ICP_FULL,
+        GROUP_REKEY_ROT_SHARE_0,
+        GROUP_REKEY_ROT_SHARE_1,
+        GROUP_REKEY_ROT_OLD_RECEIPT,
+    ]));
+    assert!(matches!(
+        old_receipt,
+        Err(VerifyError::Rejected(
+            Rejection::InsufficientWitnessReceipts {
+                valid: 0,
+                required: 1
+            }
+        ))
+    ));
+
+    let wrong_ondex = verifier.verify_kel_stream(&concat_frames(&[
+        GROUP_REKEY_ICP_FULL,
+        GROUP_REKEY_ROT_WRONG_ONDEX,
+    ]));
+    assert!(matches!(
+        wrong_ondex,
+        Err(VerifyError::Rejected(
+            Rejection::PriorNextThresholdUnsatisfied { .. }
+        ))
+    ));
+
+    let old_authority = verifier.verify_kel_stream(&concat_frames(&[
+        GROUP_REKEY_ICP_FULL,
+        GROUP_REKEY_ROT_FULL,
+        GROUP_REKEY_IXN_OLD_AUTHORITY,
+    ]));
+    assert!(matches!(
+        old_authority,
+        Err(VerifyError::Rejected(Rejection::MissingSignatures {
+            verified: 0
+        }))
+    ));
+    Ok(())
+}
+
+#[test]
+fn pinned_recovery_rot_supersedes_ixn_and_rejects_alternate_rot() -> Result<(), VerifyError> {
+    let verifier = Verifier::new(VerificationPolicy::standard().min_witnesses(1));
+    let recovered = verifier.verify_kel_stream(&concat_frames(&[
+        WITNESS_CHANGE_ICP,
+        RECOVERY_IXN_1,
+        RECOVERY_IXN_2,
+        RECOVERY_ROT_FULL,
+        RECOVERY_NEW_IXN_2,
+    ]))?;
+    assert_eq!(recovered.event_count(), 3);
+    assert_eq!(recovered.state().sn().value(), 2);
+    assert_eq!(recovered.state().last_establishment().sn.value(), 1);
+
+    // Rule A1: an alternate rot contesting an already-accepted rot at sn=1 is duplicitous.
+    let contested = verifier.verify_kel_stream(&concat_frames(&[
+        WITNESS_CHANGE_ICP,
+        RECOVERY_IXN_1,
+        RECOVERY_IXN_2,
+        RECOVERY_ROT_FULL,
+        RECOVERY_NEW_IXN_2,
+        RECOVERY_ROT_ALTERNATE,
+    ]));
+    assert!(matches!(
+        contested,
+        Err(VerifyError::DuplicitousEvent { sn: 1, .. })
+    ));
     Ok(())
 }
