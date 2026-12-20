@@ -369,6 +369,18 @@ pub enum RecoveryVerdict {
     Undecided,
 }
 
+/// Cumulative cryptographic verification budget exceeded during verification.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) struct SignatureBudgetExceeded {
+    pub(crate) limit: usize,
+}
+
+impl From<SignatureBudgetExceeded> for VerifyError {
+    fn from(err: SignatureBudgetExceeded) -> Self {
+        Self::SignatureVerificationLimitExceeded { limit: err.limit }
+    }
+}
+
 /// Cumulative cryptographic verification budget enforced per verification call.
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct SignatureBudget {
@@ -384,9 +396,9 @@ impl SignatureBudget {
         }
     }
 
-    pub(crate) const fn consume(&mut self, count: usize) -> Result<(), VerifyError> {
+    pub(crate) const fn consume(&mut self, count: usize) -> Result<(), SignatureBudgetExceeded> {
         let Some(next) = self.remaining.checked_sub(count) else {
-            return Err(VerifyError::SignatureVerificationLimitExceeded { limit: self.limit });
+            return Err(SignatureBudgetExceeded { limit: self.limit });
         };
         self.remaining = next;
         Ok(())
@@ -503,12 +515,24 @@ pub(crate) fn check_stream_size(
     Ok(())
 }
 
+/// Raw CESR frame count limit exceeded while streaming a KEL.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) struct FrameLimitExceeded {
+    pub(crate) limit: usize,
+}
+
+impl From<FrameLimitExceeded> for VerifyError {
+    fn from(err: FrameLimitExceeded) -> Self {
+        Self::FrameLimitExceeded { limit: err.limit }
+    }
+}
+
 pub(crate) const fn increment_frame_count(
     raw_frames: usize,
     limit: usize,
-) -> Result<usize, VerifyError> {
+) -> Result<usize, FrameLimitExceeded> {
     if raw_frames >= limit {
-        return Err(VerifyError::FrameLimitExceeded { limit });
+        return Err(FrameLimitExceeded { limit });
     }
     Ok(raw_frames.saturating_add(1))
 }
@@ -1526,8 +1550,10 @@ fn index_event_anchors(
 mod kani_proofs {
     use keri::{Rejection, StructuralError};
 
-    use super::{SignatureBudget, check_sequential_sn, increment_frame_count};
-    use crate::error::VerifyError;
+    use super::{
+        FrameLimitExceeded, SignatureBudget, SignatureBudgetExceeded, check_sequential_sn,
+        increment_frame_count,
+    };
 
     #[kani::proof]
     fn proof_check_sequential_sn_monotonicity_and_overflow() {
@@ -1572,7 +1598,7 @@ mod kani_proofs {
         let mut budget = SignatureBudget::new(limit);
         let first_res = budget.consume(first);
         if first <= limit {
-            assert!(first_res.is_ok());
+            assert_eq!(first_res, Ok(()));
             assert_eq!(budget.remaining, limit - first);
 
             let before_second = budget.remaining;
@@ -1581,22 +1607,14 @@ mod kani_proofs {
                 .checked_add(second)
                 .is_some_and(|total| total <= limit)
             {
-                assert!(second_res.is_ok());
+                assert_eq!(second_res, Ok(()));
                 assert_eq!(budget.remaining, limit - first - second);
             } else {
-                assert!(matches!(
-                    second_res,
-                    Err(VerifyError::SignatureVerificationLimitExceeded { limit: reported })
-                        if reported == limit
-                ));
+                assert_eq!(second_res, Err(SignatureBudgetExceeded { limit }));
                 assert_eq!(budget.remaining, before_second);
             }
         } else {
-            assert!(matches!(
-                first_res,
-                Err(VerifyError::SignatureVerificationLimitExceeded { limit: reported })
-                    if reported == limit
-            ));
+            assert_eq!(first_res, Err(SignatureBudgetExceeded { limit }));
             assert_eq!(budget.remaining, limit);
         }
     }
@@ -1612,13 +1630,9 @@ mod kani_proofs {
                 assert_eq!(next, raw_frames + 1);
                 assert!(next <= limit);
             }
-            Err(VerifyError::FrameLimitExceeded { limit: reported }) => {
+            Err(FrameLimitExceeded { limit: reported }) => {
                 assert!(raw_frames >= limit);
                 assert_eq!(reported, limit);
-            }
-            Err(_) => {
-                let unexpected_variant = false;
-                assert!(unexpected_variant);
             }
         }
     }

@@ -306,8 +306,9 @@ impl Verifier {
 mod tests {
     use super::*;
     use crate::delegation::{CoordinateSlice, SealMatchVerdict, seal_matches_coordinate};
-    use crate::kel::check_sequential_sn;
+    use crate::kel::{FrameLimitExceeded, SignatureBudgetExceeded, check_sequential_sn};
     use crate::receipt::{WitnessThresholdVerdict, check_witness_thresholds};
+    use core::mem::needs_drop;
     use keri::{Rejection, StructuralError};
 
     #[test]
@@ -427,6 +428,25 @@ mod tests {
         assert!(matches!(
             verifier.verify_signed_message(&[], &[]),
             Err(VerifyError::FrameSize)
+        ));
+    }
+
+    #[test]
+    fn kani_proof_return_types_have_no_drop_glue_and_preserve_limits() {
+        assert!(!needs_drop::<Rejection>());
+        assert!(!needs_drop::<FrameLimitExceeded>());
+        assert!(!needs_drop::<SignatureBudgetExceeded>());
+        assert!(!needs_drop::<WitnessThresholdVerdict>());
+        assert!(!needs_drop::<SealMatchVerdict>());
+        assert!(!needs_drop::<VerificationPolicy>());
+
+        assert!(matches!(
+            VerifyError::from(FrameLimitExceeded { limit: 7 }),
+            VerifyError::FrameLimitExceeded { limit: 7 }
+        ));
+        assert!(matches!(
+            VerifyError::from(SignatureBudgetExceeded { limit: 9 }),
+            VerifyError::SignatureVerificationLimitExceeded { limit: 9 }
         ));
     }
 }
