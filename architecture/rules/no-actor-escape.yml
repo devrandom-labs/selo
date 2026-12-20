@@ -1,0 +1,51 @@
+id: no-actor-escape
+language: Rust
+severity: error
+message: Selo node code must run strictly on pure Bombay actors, entities, pools, and Service interpreters; escaping actor mailboxes via `Pin<Box<dyn Future>>`, `Arc<dyn ...>`, manual `impl RemoteActor`, raw `tokio::spawn`, or `Mutex`/`RwLock`/`mpsc` concurrency is forbidden.
+note: |-
+  Source: AGENTS.md, Pure Bombay Actor Law & Zero Escape.
+  Fix: Use `#[bombay::actor]` / `#[bombay::actor(remote)]` (`CallContext`, `ReplyHandle`), `Entities<A>`, `KeyedPool`, `FifoPool`, `DynamicSupervisor`, `Topic`, `MnesisReminders`, and `Service<Op, U>`. If `bombay-rs` lacks a primitive, file an `upstream-request` in `devrandom-labs/bombay` and block on it.
+files:
+  - crates/node/src/**/*.rs
+utils:
+  cfg-test-attr:
+    kind: attribute_item
+    has:
+      kind: attribute
+      all:
+        - has: {kind: identifier, regex: '^(r#)?cfg$'}
+        - has:
+            field: arguments
+            kind: token_tree
+            has: {kind: identifier, regex: '^(r#)?test$'}
+  cfg-test-item:
+    follows:
+      matches: cfg-test-attr
+      stopBy: {not: {kind: 'attribute_item, line_comment, block_comment'}}
+  in-cfg-test:
+    any:
+      - matches: cfg-test-item
+      - inside: {matches: cfg-test-item, stopBy: end}
+rule:
+  all:
+    - not: {matches: in-cfg-test}
+    - any:
+        - kind: impl_item
+          has:
+            field: trait
+            regex: '(^|::)(RemoteActor|RemoteFanOutActor)(<|$)'
+        - kind: call_expression
+          has:
+            field: function
+            regex: '(^|::)tokio::(task::)?spawn$'
+        - kind: call_expression
+          has:
+            field: function
+            regex: '(^|::)(mpsc|oneshot)::channel$'
+        - kind: generic_type
+          has:
+            field: type
+            regex: '(^|::)(Mutex|RwLock)$'
+        - kind: dynamic_type
+          not:
+            regex: '(^|[[:space:]])(::)?(std|core)::error::Error([[:space:]]|\+|$)'

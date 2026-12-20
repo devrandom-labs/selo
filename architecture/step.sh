@@ -69,6 +69,15 @@ elif [ "$attributed_status" -ne 0 ]; then
   failed=1
 fi
 
+# 3b. Run Selo AST rules (`architecture/sgconfig.yml`, including `no-actor-escape`)
+#     when Rust source or AST rules change.
+if printf '%s\n' "$changed_files" | grep -Eq '^(crates|tools|fuzz)/.*\.rs$|^architecture/(sgconfig\.yml|rules/.*\.yml)$'; then
+  if ! ast-grep scan --config "$here/sgconfig.yml" --error crates tools fuzz; then
+    echo "error[ast-rules]: ast-grep architecture rules failed"
+    failed=1
+  fi
+fi
+
 # 4. Hidden tuple-DTOs & suppressed DTO lints in changed production Rust files.
 production_path() {
   [[ $1 =~ ^crates/[^/]+/src/.*[.]rs$ ]] &&
@@ -92,28 +101,57 @@ changed_ranges() {
     }'
 }
 
+non_test_line_count() {
+  local blob=$1 target="$work/count_source.rs" status=0 total_lines test_lines
+  git cat-file blob "$blob" > "$target"
+  total_lines=$(awk 'END { print NR + 0 }' "$target")
+  ast-grep scan --config "$work/sgconfig.yml" --filter '^test-module$' --json=stream -- \
+    "$target" > "$work/count_test_mods.jsonl" 2>"$work/mask.log" || status=$?
+  if (( status > 1 )); then
+    cat "$work/mask.log" >&2
+    return 1
+  fi
+  test_lines=$(jq -rs '
+    map([.range.start.line, .range.end.line])
+    | sort_by(.[0], .[1])
+    | reduce .[] as $iv ([];
+        if (length == 0) or ($iv[0] > .[-1][1]) then . + [$iv]
+        elif $iv[1] > .[-1][1] then .[:-1] + [[.[-1][0], $iv[1]]]
+        else .
+        end
+      )
+    | map(.[1] - .[0])
+    | add // 0
+  ' "$work/count_test_mods.jsonl")
+  printf '%d\n' "$((total_lines - test_lines))"
+}
+
 dto_findings() {
   git diff --raw --no-abbrev --no-relative -z -M "$base...HEAD" | (
     set -eo pipefail
     export LC_ALL=C
     work=
     trap 'if [[ -n $work ]]; then rm -rf -- "$work"; fi' EXIT
+    god_files=()
     while IFS= read -rd '' entry && IFS= read -rd '' old_path; do
       read -r old_mode new_mode old_blob new_blob status <<< "${entry#:}"
       path=$old_path
       if [[ $status == R* ]]; then IFS= read -rd '' path; fi
       if [[ $new_mode == 100* ]] && production_path "$path"; then
         if [[ $old_blob == "$new_blob" && $old_path == "$path" ]]; then continue; fi
-        if production_path "$old_path" && [[ $old_blob != "$new_blob" ]]; then
-          ranges=$(changed_ranges "$old_mode" "$old_blob" "$new_blob")
-        else
-          # New file or renamed from non-production: scan the full blob.
-          ranges=$(git cat-file blob "$new_blob" | awk 'END { if (NR) print 1, NR }')
-        fi
-        [[ -n $ranges ]] || continue
         if [[ -z $work ]]; then
           work=$(mktemp -d)
           jq -n --arg dir "$here/design" '{ruleDirs: [$dir]}' > "$work/sgconfig.yml"
+        fi
+        new_lines=$(non_test_line_count "$new_blob")
+        if (( new_lines > 1000 )); then
+          old_lines=0
+          if [[ $old_mode == 100* ]] && production_path "$old_path"; then
+            old_lines=$(non_test_line_count "$old_blob")
+          fi
+          if (( new_lines > old_lines )); then
+            god_files+=("  $path ($old_lines -> $new_lines non-test production lines)")
+          fi
         fi
         hook_source "$new_blob" > "$work/source.rs"
         mask_status=0
@@ -122,6 +160,13 @@ dto_findings() {
           cat "$work/mask.log" >&2
           exit "$mask_status"
         fi
+        if production_path "$old_path" && [[ $old_blob != "$new_blob" ]]; then
+          ranges=$(changed_ranges "$old_mode" "$old_blob" "$new_blob")
+        else
+          # New file or renamed from non-production: scan the full blob.
+          ranges=$(git cat-file blob "$new_blob" | awk 'END { if (NR) print 1, NR }')
+        fi
+        [[ -n $ranges ]] || continue
         scan_status=0
         ast-grep scan --config "$work/sgconfig.yml" --filter '^dto-(tuple-field|tuple-return|suppressed-lint|tuple-index)$' --json=stream -- "$work/source.rs" > "$work/dto.jsonl" 2>"$work/scan.log" || scan_status=$?
         if (( scan_status > 1 )); then
@@ -152,6 +197,11 @@ dto_findings() {
         ' "$work/dto.jsonl"
       fi
     done
+    if (( ${#god_files[@]} > 0 )); then
+      echo 'error[god-file]: production Rust file(s) exceed 1000 non-test lines and grew (zero Design: bypass):'
+      printf '%s\n' "${god_files[@]}"
+      echo 'note: Source: AGENTS.md rule #10. Decompose into focused submodules or delete superseded wrappers.'
+    fi
   )
 }
 
@@ -165,9 +215,25 @@ fi
 if [ -f "$here/design/fitness.sh" ] && printf '%s\n' "$changed_files" | grep -Eq '^crates/[^/]+/src/.*\.rs$'; then
   base_fit=$(bash "$here/design/fitness.sh" "$merge_base" crates)
   head_fit=$(bash "$here/design/fitness.sh" HEAD crates)
+  hard_regressions=$(awk -F '\t' '
+    NR == FNR { before[$1] = $2 + 0; next }
+    ($1 == "dyn-erasure" || $1 == "raw-lock" || $1 == "raw-tokio-spawn" || $1 == "manual-remote-actor" || $1 == "deref-polymorphism") && ($2 + 0) > (before[$1] + 0) {
+      printf "  %s: %d -> %d (+%d)\n", $1, before[$1] + 0, $2 + 0, ($2 - before[$1])
+    }
+  ' <(printf '%s\n' "$base_fit") <(printf '%s\n' "$head_fit"))
+  if [ -n "$hard_regressions" ]; then
+    echo "error[actor-purity-ratchet]: unbypassable actor-purity regressions detected in crates/ (zero Design: bypass):"
+    echo "$hard_regressions"
+    echo "note: Source: AGENTS.md rule #10 (Pure Bombay Actor Law & Zero Escape)."
+    echo "      Fix: use pure Bombay actors/entities/pools/Service interpreters. If bombay-rs lacks a primitive,"
+    echo "           file an upstream-request in devrandom-labs/bombay and exit STEP blocked devrandom-labs/bombay#N."
+    failed=1
+  fi
   regressions=$(awk -F '\t' '
     NR == FNR { before[$1] = $2 + 0; next }
-    ($2 + 0) > (before[$1] + 0) { printf "  %s: %d -> %d (+%d)\n", $1, before[$1] + 0, $2 + 0, ($2 - before[$1]) }
+    !($1 == "dyn-erasure" || $1 == "raw-lock" || $1 == "raw-tokio-spawn" || $1 == "manual-remote-actor" || $1 == "deref-polymorphism") && ($2 + 0) > (before[$1] + 0) {
+      printf "  %s: %d -> %d (+%d)\n", $1, before[$1] + 0, $2 + 0, ($2 - before[$1])
+    }
   ' <(printf '%s\n' "$base_fit") <(printf '%s\n' "$head_fit"))
   if [ -n "$regressions" ]; then
     design_reasons=$(git log --format='%(trailers:key=Design,valueonly,unfold)' "$base..HEAD")

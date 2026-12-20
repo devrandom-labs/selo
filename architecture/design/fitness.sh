@@ -88,6 +88,34 @@ hidden_dto() {
 seqcst=$(count_re 'Ordering::SeqCst')
 deref=$(count_re 'impl(<[^>]*>)?[[:space:]]+(std::ops::|core::ops::)?Deref[[:space:]]+for\b')
 
+dyn_erasure=$(awk '
+  /^[[:space:]]*\/\// { next }
+  /(Box|Arc)<[[:space:]]*dyn[[:space:]]+/ {
+    line = $0
+    gsub(/(Box|Arc)<[[:space:]]*dyn[[:space:]]+(::)?(std|core)::error::Error([^>]*)/, "", line)
+    if (line ~ /(Box|Arc)<[[:space:]]*dyn[[:space:]]+/) c++
+  }
+  END { print c + 0 }
+' "${files[@]}")
+
+raw_lock=$(awk '
+  /^[[:space:]]*\/\// { next }
+  /(^|[^[:alnum:]_])(Mutex|RwLock)</ { c++ }
+  END { print c + 0 }
+' "${files[@]}")
+
+raw_spawn=$(awk '
+  /^[[:space:]]*\/\// { next }
+  /(^|[^[:alnum:]_])tokio::(task::)?spawn([^[:alnum:]_]|$)/ { c++ }
+  END { print c + 0 }
+' "${files[@]}")
+
+manual_remote=$(awk '
+  /^[[:space:]]*\/\// { next }
+  /impl(<[^>]*>)?[[:space:]]+([A-Za-z0-9_]+::)*(RemoteActor|RemoteFanOutActor)(<[^>]*>)?[[:space:]]+for([[:space:]]|$)/ { c++ }
+  END { print c + 0 }
+' "${files[@]}")
+
 # Ball-of-mud error enums (>= 6 #[from] attributes inside a single file).
 bom=$(awk '
   FNR == 1 { if (c >= 6) total++; c = 0 }
@@ -99,6 +127,10 @@ dto=$(hidden_dto)
 {
 printf 'seqcst-ordering\t%s\n' "$seqcst"
 printf 'deref-polymorphism\t%s\n' "$deref"
+printf 'dyn-erasure\t%s\n' "$dyn_erasure"
+printf 'raw-lock\t%s\n' "$raw_lock"
+printf 'raw-tokio-spawn\t%s\n' "$raw_spawn"
+printf 'manual-remote-actor\t%s\n' "$manual_remote"
 printf 'ball-of-mud-error\t%s\n' "$bom"
 printf '%s\n' "$dto"
 } | sort
