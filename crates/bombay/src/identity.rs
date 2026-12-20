@@ -18,10 +18,11 @@ use bombay::ports::identity::{
 };
 use bombay::remote::{MeshIdentity, Network, OwnedResponderAuthority, json};
 use cesr::core::matter::code::VerKeyCode;
+use cesr::core::matter::error::ValidationError;
 use cesr::crypto::{DigestError, VerificationError, verify};
 use keri::{Authority, Rejection};
 use keri_events::{BasicPrefix, Identifier, SigningThreshold, SigningThresholdError, VerifyingKey};
-use selo_core::{Signer, parse_non_transferable_basic_prefix};
+use selo_core::{RelayCryptoError, Signer, parse_non_transferable_basic_prefix};
 use selo_verify::{VerifiedEvent, VerifiedKel, Verifier, VerifyError};
 
 use crate::proof_wire::{
@@ -59,8 +60,12 @@ impl InfraNodeAid {
     /// Returns [`SeloIdentityError::UnsupportedInfraKey`] or [`SeloIdentityError::InvalidIdentifier`]
     /// for malformed, transferable, self-addressing, or out-of-policy key codes.
     pub fn parse(qb64: &str) -> Result<Self, SeloIdentityError> {
-        let prefix = parse_non_transferable_basic_prefix(qb64)
-            .map_err(|_err| SeloIdentityError::UnsupportedInfraKey)?;
+        let prefix = parse_non_transferable_basic_prefix(qb64).map_err(|err| match err {
+            RelayCryptoError::TransferableBasicPrefixRequiresKel => {
+                SeloIdentityError::UnsupportedInfraKey
+            }
+            _ => SeloIdentityError::InvalidIdentifier,
+        })?;
         validate_infra_verkey_code(*prefix.code())?;
         let node_aid = NodeAid::try_from(Identifier::Basic(prefix.clone()))
             .map_err(|_err| SeloIdentityError::InvalidIdentifier)?;
@@ -183,6 +188,16 @@ pub enum KeyLookupError {
     /// Transferable basic prefix (`D...`, `1AAJ...`) cannot be trusted without a KEL.
     #[error("transferable basic prefix requires a verified KEL")]
     TransferablePrefixRequiresKel,
+    /// Non-transferable basic prefix (`B...`, `1AAI...`) must be pinned in `trusted_infra_roots`.
+    #[error("non-transferable basic prefix belongs in trusted_infra_roots, not KEL directory")]
+    NonTransferablePrefixRequiresInfraRoot,
+    /// Identifier extracted from a verified KEL failed CESR canonical validation.
+    #[error("invalid KEL identifier material: {source}")]
+    InvalidIdentifier {
+        /// Underlying CESR validation error.
+        #[source]
+        source: ValidationError,
+    },
     /// Multisig signing threshold is not yet supported for single-signature proofs.
     #[error("multisig signing threshold is not yet supported for single-signature proofs")]
     UnsupportedMultisigThreshold,
@@ -221,6 +236,9 @@ pub enum SeloIdentityError {
     /// Infrastructure `NodeAid` is transferable or outside `Ed25519N | ECDSA256r1N`.
     #[error("infrastructure NodeAid must use Ed25519N (B...) or ECDSA256r1N (1AAI...)")]
     UnsupportedInfraKey,
+    /// Transferable signer key uses an unsupported algorithm or non-transferable code.
+    #[error("transferable signer must use Ed25519 (D...) or ECDSA256r1 (1AAJ...)")]
+    UnsupportedTransferableKey,
     /// Identifier encoding is malformed or non-canonical.
     #[error("invalid identifier encoding")]
     InvalidIdentifier,
@@ -305,8 +323,11 @@ pub enum SeloIdentityError {
     #[error("authority clock overflow when computing proof expiry")]
     ClockOverflow,
     /// `Forward` proof lacked valid non-empty forwarding provenance.
-    #[error("forward proof requires valid non-empty forwarding provenance")]
-    InvalidForwardingProvenance,
+    #[error("forward proof requires valid non-empty forwarding provenance: {refusal:?}")]
+    InvalidForwardingProvenance {
+        /// Typed Bombay forwarding refusal.
+        refusal: ForwardingRefusal,
+    },
     /// `TopicPublicationBinding.sequence` was `u64::MAX`.
     #[error("topic publication sequence u64::MAX is forbidden")]
     InvalidTopicSequence,
@@ -373,7 +394,9 @@ pub enum InfraTrustStatus {
 pub enum TopicAuthorityStatus {
     /// Complete `TOPIC-02` binding is backed by live non-expired authority.
     Active,
-    /// Binding is revoked, mismatched, unknown, or expired.
+    /// Complete `TOPIC-02` binding matches a grant that has reached its exclusive expiry.
+    Expired,
+    /// Binding is revoked, mismatched, unknown, or exceeds grant expiry.
     Denied,
 }
 
@@ -401,8 +424,12 @@ pub struct TopicPublicationGrant {
 }
 
 impl TopicPublicationGrant {
-    fn matches_binding(&self, binding: &TopicPublicationBinding, now: AuthorityTime) -> bool {
-        self.deployment == binding.deployment
+    fn status_for(
+        &self,
+        binding: &TopicPublicationBinding,
+        now: AuthorityTime,
+    ) -> TopicAuthorityStatus {
+        let fields_match = self.deployment == binding.deployment
             && self.tenant == binding.tenant
             && self.topic == binding.topic
             && self.publisher_node == binding.publisher.node
@@ -410,8 +437,15 @@ impl TopicPublicationGrant {
             && self.controller == binding.publisher.actor.controller
             && self.grant_issuer == binding.grant_issuer
             && self.authority_revision == binding.authority_revision
-            && now < self.expires_at
-            && binding.expires_at <= self.expires_at
+            && binding.expires_at <= self.expires_at;
+        if !fields_match {
+            return TopicAuthorityStatus::Denied;
+        }
+        if now >= self.expires_at {
+            TopicAuthorityStatus::Expired
+        } else {
+            TopicAuthorityStatus::Active
+        }
     }
 }
 
@@ -513,6 +547,11 @@ pub trait DelegationSource: Send + Sync + 'static {
 
     /// Authority revision advertised in outbound `TopicPublicationBinding::authority_revision`.
     fn topic_authority_revision(&self, _topic: &TopicName) -> Option<u64> {
+        None
+    }
+
+    /// Optional exclusive expiry cap clamped onto outbound `TopicPublicationBinding::expires_at`.
+    fn topic_publication_expires_at(&self, _topic: &TopicName) -> Option<AuthorityTime> {
         None
     }
 }
@@ -633,6 +672,8 @@ struct TopicKey {
     tenant: TenantId,
     topic: TopicName,
     publisher_node: NodeAid,
+    principal: PrincipalAid,
+    controller: PrincipalAid,
 }
 
 struct VerifiedKelDirectoryState {
@@ -698,19 +739,47 @@ impl VerifiedKelDirectory {
         self.insert_verified_kel(kel)
     }
 
-    /// Verify and register (or monotonically advance) a delegated KEL stream (`dip`/`drt`).
+    /// Verify and register (or monotonically advance) a delegated KEL stream (`dip`/`drt`)
+    /// anchored against an authoritative delegator already registered in this directory.
     ///
     /// # Errors
-    /// Returns [`KeyLookupError`] if KEL verification, threshold validation, rollback checks,
-    /// duplicity checks, or epoch advancement fail.
+    /// Returns [`KeyLookupError`] if the delegator is unknown or divergent, or if KEL
+    /// verification, threshold validation, rollback checks, duplicity checks, or epoch
+    /// advancement fail.
     pub fn register_delegated_kel(
         &self,
         stream: &[u8],
         delegator: &VerifiedKel,
     ) -> Result<PrincipalAid, KeyLookupError> {
+        let delegator_aid =
+            PrincipalAid::try_from(delegator.state().prefix().clone().into_static())
+                .map_err(|source| KeyLookupError::InvalidIdentifier { source })?;
+        let authoritative_delegator = {
+            let state = self.read_state()?;
+            let existing = state
+                .kels
+                .get(&delegator_aid)
+                .ok_or(KeyLookupError::UnknownAid)?;
+            let existing_sn = existing.state().sn().value();
+            let supplied_sn = delegator.state().sn().value();
+            if supplied_sn < existing_sn {
+                return Err(KeyLookupError::KelRollback {
+                    current: existing_sn,
+                    candidate: supplied_sn,
+                });
+            }
+            for sn in 0..=existing_sn {
+                let prev_coord = existing.event_at(sn).map(VerifiedEvent::coordinate);
+                let next_coord = delegator.event_at(sn).map(VerifiedEvent::coordinate);
+                if prev_coord != next_coord {
+                    return Err(KeyLookupError::KelDuplicity { sn });
+                }
+            }
+            existing.clone()
+        };
         let kel = self
             .verifier
-            .verify_delegated_kel_stream(stream, delegator)
+            .verify_delegated_kel_stream(stream, &authoritative_delegator)
             .map_err(|source| KeyLookupError::InvalidKel { source })?;
         self.insert_verified_kel(kel)
     }
@@ -723,11 +792,11 @@ impl VerifiedKelDirectory {
             .map(|vk| VerifyingKey::from_matter(vk.as_matter().clone().into_static()))
             .collect();
         let _authority = ResolvedKeyAuthority::new(keys, view.threshold().clone())?;
-        let aid = PrincipalAid::try_from(view.prefix().clone().into_static()).map_err(|_err| {
-            KeyLookupError::InvalidKel {
-                source: VerifyError::FrameSize,
-            }
-        })?;
+        let aid = PrincipalAid::try_from(view.prefix().clone().into_static())
+            .map_err(|source| KeyLookupError::InvalidIdentifier { source })?;
+        if is_non_transferable_aid(&aid) {
+            return Err(KeyLookupError::NonTransferablePrefixRequiresInfraRoot);
+        }
         let candidate_sn = view.sn().value();
 
         let mut state = self.write_state()?;
@@ -772,13 +841,15 @@ impl VerifiedKelDirectory {
             tenant: grant.tenant.clone(),
             topic: grant.topic.clone(),
             publisher_node: grant.publisher_node.clone(),
+            principal: grant.principal.clone(),
+            controller: grant.controller.clone(),
         };
         let mut state = self.write_state()?;
         state.topic_grants.insert(key, grant);
         Ok(())
     }
 
-    /// Revoke any `TOPIC-02` publication grant for `(deployment, tenant, topic, publisher_node)`.
+    /// Revoke a `TOPIC-02` publication grant for one exact publisher identity key.
     ///
     /// # Errors
     /// Returns [`KeyLookupError::LockPoisoned`] if the lock is poisoned.
@@ -788,12 +859,16 @@ impl VerifiedKelDirectory {
         tenant: &TenantId,
         topic: &TopicName,
         publisher_node: &NodeAid,
+        principal: &PrincipalAid,
+        controller: &PrincipalAid,
     ) -> Result<(), KeyLookupError> {
         let key = TopicKey {
             deployment: deployment.clone(),
             tenant: tenant.clone(),
             topic: topic.clone(),
             publisher_node: publisher_node.clone(),
+            principal: principal.clone(),
+            controller: controller.clone(),
         };
         let mut state = self.write_state()?;
         state.topic_grants.remove(&key);
@@ -892,15 +967,13 @@ impl KeyDirectory for VerifiedKelDirectory {
             tenant: binding.tenant.clone(),
             topic: binding.topic.clone(),
             publisher_node: binding.publisher.node.clone(),
+            principal: binding.publisher.principal.clone(),
+            controller: binding.publisher.actor.controller.clone(),
         };
         let Some(grant) = state.topic_grants.get(&key) else {
             return Ok(TopicAuthorityStatus::Denied);
         };
-        if grant.matches_binding(binding, state.now) {
-            Ok(TopicAuthorityStatus::Active)
-        } else {
-            Ok(TopicAuthorityStatus::Denied)
-        }
+        Ok(grant.status_for(binding, state.now))
     }
 }
 
@@ -1047,13 +1120,13 @@ where
         self.verify_aid_signature(&envelope.signer, &transcript, &envelope.signature)?;
 
         let effective_expires = clamp_expires_at(envelope.expires_at, &envelope.proof);
-        let proof_evidence = self.verify_and_build_evidence(envelope.proof)?;
-
-        if envelope.epoch != current_epoch || current_time >= effective_expires {
-            return Err(VerificationFailure::Stale(Some(
-                SeloIdentityError::ProofStale,
-            )));
-        }
+        let proof_evidence = self.verify_and_build_evidence(
+            envelope.proof,
+            envelope.epoch,
+            current_epoch,
+            current_time,
+            effective_expires,
+        )?;
         Ok(Arc::new(EvidenceClaims {
             epoch: envelope.epoch,
             expires_at: effective_expires,
@@ -1110,38 +1183,60 @@ where
     fn verify_and_build_evidence(
         &self,
         body: ProofEnvelopeBody,
+        proof_epoch: VerificationEpoch,
+        current_epoch: VerificationEpoch,
+        current_time: AuthorityTime,
+        effective_expires: AuthorityTime,
     ) -> Result<ProofEvidence, VerificationFailure<SeloIdentityError>> {
-        match body {
+        let evidence = match body {
             ProofEnvelopeBody::Request {
                 binding,
                 delegation,
             } => {
                 let chain = self.verify_delegation_chain(&binding, delegation)?;
-                Ok(ProofEvidence::Request {
+                ProofEvidence::Request {
                     binding,
                     delegation: chain,
-                })
+                }
             }
-            ProofEnvelopeBody::Forward(binding) => Ok(ProofEvidence::Forward(binding)),
-            ProofEnvelopeBody::Reply(binding) => Ok(ProofEvidence::Reply(binding)),
-            ProofEnvelopeBody::Denial(binding) => Ok(ProofEvidence::Denial(binding)),
+            ProofEnvelopeBody::Forward(binding) => ProofEvidence::Forward(binding),
+            ProofEnvelopeBody::Reply(binding) => ProofEvidence::Reply(binding),
+            ProofEnvelopeBody::Denial(binding) => ProofEvidence::Denial(binding),
             ProofEnvelopeBody::NodeAdvertisement(advertisement) => {
-                Ok(ProofEvidence::NodeAdvertisement(advertisement))
+                ProofEvidence::NodeAdvertisement(advertisement)
             }
             ProofEnvelopeBody::AdvertisementWithdrawal(withdrawal) => {
-                Ok(ProofEvidence::AdvertisementWithdrawal(withdrawal))
+                ProofEvidence::AdvertisementWithdrawal(withdrawal)
             }
             ProofEnvelopeBody::TopicPublication(binding) => {
-                let status = self
+                if proof_epoch != current_epoch || current_time >= effective_expires {
+                    return Err(VerificationFailure::Stale(Some(
+                        SeloIdentityError::ProofStale,
+                    )));
+                }
+                match self
                     .directory
                     .topic_authority(&binding)
-                    .map_err(map_key_lookup_failure)?;
-                if status != TopicAuthorityStatus::Active {
-                    return Err(VerificationFailure::Invalid(InvalidEvidence::Binding));
+                    .map_err(map_key_lookup_failure)?
+                {
+                    TopicAuthorityStatus::Active => ProofEvidence::TopicPublication(binding),
+                    TopicAuthorityStatus::Expired => {
+                        return Err(VerificationFailure::Stale(Some(
+                            SeloIdentityError::ProofStale,
+                        )));
+                    }
+                    TopicAuthorityStatus::Denied => {
+                        return Err(VerificationFailure::Invalid(InvalidEvidence::Binding));
+                    }
                 }
-                Ok(ProofEvidence::TopicPublication(binding))
             }
+        };
+        if proof_epoch != current_epoch || current_time >= effective_expires {
+            return Err(VerificationFailure::Stale(Some(
+                SeloIdentityError::ProofStale,
+            )));
         }
+        Ok(evidence)
     }
 
     fn verify_delegation_chain(
@@ -1233,6 +1328,9 @@ pub struct SeloMeshConfig {
     /// Non-zero proof TTL in authority clock ticks.
     pub proof_ttl_ticks: NonZeroU64,
     /// Wire size and JSON depth bounds enforced on mesh messages.
+    ///
+    /// Production callers should default to `bombay::remote::DEFAULT_MESH_WIRE_LIMITS`
+    /// (`proof_bytes = 16_384`), not `json::Limits::standard()` (`proof_bytes = 64`).
     pub wire_limits: json::Limits,
 }
 
@@ -1264,6 +1362,7 @@ where
         config: SeloMeshConfig,
         trusted_infra_roots: &BTreeSet<InfraNodeAid>,
     ) -> Result<Self, SeloIdentityError> {
+        validate_wire_limits(config.wire_limits)?;
         let infra = bootstrap_infra_node_aid(&signer)?;
         verify_deployment_roots(&infra, trusted_infra_roots)?;
         let node_aid = infra.as_node_aid().clone();
@@ -1297,6 +1396,7 @@ where
         authority: A,
         config: SeloMeshConfig,
     ) -> Result<Self, SeloIdentityError> {
+        validate_wire_limits(config.wire_limits)?;
         let principal = PrincipalAid::from(node_aid.clone());
         let provider = SeloIdentityProvider::new(
             principal,
@@ -1400,7 +1500,10 @@ where
         claims: &EvidenceClaims,
         request: &RequestBinding,
     ) -> Result<(), AuthorizationDenial> {
-        if !self.claims_are_fresh(claims) {
+        if request.deployment != self.config.deployment
+            || claims.subject() != ProofSubject::Request(request)
+            || !self.claims_are_fresh(claims)
+        {
             return Err(AuthorizationDenial::Forbidden);
         }
         self.authority.authorize_inbound(claims, request)
@@ -1411,8 +1514,14 @@ where
         claims: &EvidenceClaims,
         request: &RequestBinding,
     ) -> Result<(), ForwardingRefusal> {
-        if !self.claims_are_fresh(claims) {
+        if request.deployment != self.config.deployment
+            || claims.subject() != ProofSubject::Request(request)
+            || !self.claims_are_fresh(claims)
+        {
             return Err(ForwardingRefusal::PolicyDenied);
+        }
+        if let Some(provenance) = &request.forwarding {
+            provenance.validate_for_request(request, ForwardingLimits::two_hop())?;
         }
         self.authority.authorize_forwarding(claims, request)
     }
@@ -1454,7 +1563,10 @@ where
         claims: &EvidenceClaims,
         binding: &TopicPublicationBinding,
     ) -> Result<(), AuthorizationDenial> {
-        if !self.claims_are_fresh(claims) {
+        if binding.deployment != self.config.deployment
+            || claims.subject() != ProofSubject::TopicPublication(binding)
+            || !self.claims_are_fresh(claims)
+        {
             return Err(AuthorizationDenial::Forbidden);
         }
         self.authority
@@ -1473,6 +1585,18 @@ where
             .delegations
             .topic_authority_revision(topic)
             .unwrap_or(0)
+    }
+
+    fn topic_publication_expires_at(&self, topic: &TopicName) -> AuthorityTime {
+        let base = self.advertisement_expires_at();
+        match self
+            .provider
+            .delegations
+            .topic_publication_expires_at(topic)
+        {
+            Some(cap) => base.min(cap),
+            None => base,
+        }
     }
 }
 
@@ -1509,7 +1633,23 @@ where
             return Err(SeloIdentityError::SignerKeyMismatch);
         }
     } else if !matches!(vk.code(), VerKeyCode::Ed25519 | VerKeyCode::ECDSA256r1) {
-        return Err(SeloIdentityError::UnsupportedInfraKey);
+        return Err(SeloIdentityError::UnsupportedTransferableKey);
+    }
+    Ok(())
+}
+
+fn validate_wire_limits(limits: json::Limits) -> Result<(), SeloIdentityError> {
+    const MIN_PROOF_BYTES: usize = 512;
+    const FORWARD_OVERHEAD_BYTES: usize = 26;
+    if limits.proof_bytes.get() < MIN_PROOF_BYTES {
+        return Err(SeloIdentityError::SizeLimit);
+    }
+    let forward_total = FORWARD_OVERHEAD_BYTES
+        .checked_add(limits.input_bytes.get())
+        .and_then(|sum| sum.checked_add(limits.proof_bytes.get()))
+        .ok_or(SeloIdentityError::SizeLimit)?;
+    if forward_total > MAX_PROTECTED_BYTES {
+        return Err(SeloIdentityError::SizeLimit);
     }
     Ok(())
 }
@@ -1531,7 +1671,9 @@ fn required_signer(subject: ProofSubject<'_>) -> Result<PrincipalAid, SeloIdenti
         ProofSubject::Request(binding) => Ok(binding.caller.principal.clone()),
         ProofSubject::Forward(binding) => {
             let Some(provenance) = &binding.forwarding else {
-                return Err(SeloIdentityError::InvalidForwardingProvenance);
+                return Err(SeloIdentityError::InvalidForwardingProvenance {
+                    refusal: ForwardingRefusal::Empty,
+                });
             };
             Ok(PrincipalAid::from(provenance.last_hop().gateway.clone()))
         }
@@ -1555,9 +1697,11 @@ fn validate_subject_invariants(subject: ProofSubject<'_>) -> Result<(), SeloIden
         if let Some(provenance) = &binding.forwarding {
             provenance
                 .validate_for_request(binding, ForwardingLimits::two_hop())
-                .map_err(|_refusal| SeloIdentityError::InvalidForwardingProvenance)?;
+                .map_err(|refusal| SeloIdentityError::InvalidForwardingProvenance { refusal })?;
         } else if matches!(subject, ProofSubject::Forward(_)) {
-            return Err(SeloIdentityError::InvalidForwardingProvenance);
+            return Err(SeloIdentityError::InvalidForwardingProvenance {
+                refusal: ForwardingRefusal::Empty,
+            });
         }
     }
     if let ProofSubject::TopicPublication(binding) = subject
@@ -1714,7 +1858,9 @@ fn map_key_lookup_failure(source: KeyLookupError) -> VerificationFailure<SeloIde
         }
         KeyLookupError::UnknownAid
         | KeyLookupError::InvalidKel { .. }
+        | KeyLookupError::InvalidIdentifier { .. }
         | KeyLookupError::TransferablePrefixRequiresKel
+        | KeyLookupError::NonTransferablePrefixRequiresInfraRoot
         | KeyLookupError::UnsupportedMultisigThreshold
         | KeyLookupError::MalformedThreshold { .. }
         | KeyLookupError::KelRollback { .. }

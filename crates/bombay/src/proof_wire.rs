@@ -10,8 +10,8 @@ use bombay::ports::identity::{
     ActorHost, ActorName, AdvertisedProtocol, AdvertisementEndpoint, AdvertisementLimits,
     AdvertisementRoute, AdvertisementRouteInput, AdvertisementVersion, AdvertisementWithdrawal,
     AuthorityTime, CallerSession, DelegationGrant, DeploymentId, DiscoveryEpoch, ForwardingHop,
-    ForwardingLimits, ForwardingProvenance, ForwardingSupport, GrantId, GrantParent,
-    NodeAdvertisement, NodeAdvertisementInput, NodeAid, Operation, OperationName,
+    ForwardingLimits, ForwardingProvenance, ForwardingRefusal, ForwardingSupport, GrantId,
+    GrantParent, NodeAdvertisement, NodeAdvertisementInput, NodeAid, Operation, OperationName,
     OperationPermission, PrincipalAid, ProofPurpose, ProofSubject, ProtocolName, RequestBinding,
     RequestScope, RuntimeSessionId, ScopedActorId, TenantId, TopicContract, TopicName,
     TopicPublicationBinding, TopicPublisherId, VerificationEpoch,
@@ -19,7 +19,7 @@ use bombay::ports::identity::{
 use cesr::core::indexer::IndexerBuilder;
 use cesr::core::indexer::code::IndexedSigCode;
 use cesr::core::matter::builder::MatterBuilder;
-use cesr::core::matter::code::{CesrCode, DigestCode, SignatureCode};
+use cesr::core::matter::code::{DigestCode, SignatureCode};
 use cesr::core::primitives::{Cigar, Siger};
 use cesr::crypto::digest;
 use p256::ecdsa::Signature as P256Signature;
@@ -105,7 +105,12 @@ impl ProofSignature {
     /// if the code, `ondex`, or P-256 `s` scalar is non-canonical.
     pub fn from_siger(siger: &Siger<'_>) -> Result<Self, SeloIdentityError> {
         validate_canonical_siger(siger)?;
-        reject_high_s_if_p256_bytes(siger.code().as_str(), siger.raw(), true)?;
+        if matches!(
+            siger.code(),
+            IndexedSigCode::ECDSA256r1Crt | IndexedSigCode::ECDSA256r1BigCrt
+        ) {
+            reject_high_s_p256(siger.raw())?;
+        }
         let indexer = IndexerBuilder::new()
             .with_code(siger.code())
             .with_index(siger.index())
@@ -122,8 +127,39 @@ impl ProofSignature {
     /// if the code or P-256 `s` scalar is non-canonical.
     pub fn from_cigar(cigar: Cigar<'static>) -> Result<Self, SeloIdentityError> {
         validate_canonical_cigar(&cigar)?;
-        reject_high_s_if_p256_bytes(cigar.code().as_str(), cigar.raw(), false)?;
+        if *cigar.code() == SignatureCode::ECDSA256r1Sig {
+            reject_high_s_p256(cigar.raw())?;
+        }
         Ok(Self::Unindexed(cigar))
+    }
+
+    pub(crate) fn validate_for_aid(&self, aid: &PrincipalAid) -> Result<(), SeloIdentityError> {
+        let non_transferable = is_non_transferable_aid(aid);
+        match self {
+            Self::Unindexed(cigar) => {
+                if !non_transferable {
+                    return Err(SeloIdentityError::NonCanonicalSignature);
+                }
+                validate_canonical_cigar(cigar)?;
+                if *cigar.code() == SignatureCode::ECDSA256r1Sig {
+                    reject_high_s_p256(cigar.raw())?;
+                }
+                Ok(())
+            }
+            Self::Indexed(siger) => {
+                if non_transferable {
+                    return Err(SeloIdentityError::NonCanonicalSignature);
+                }
+                validate_canonical_siger(siger)?;
+                if matches!(
+                    siger.code(),
+                    IndexedSigCode::ECDSA256r1Crt | IndexedSigCode::ECDSA256r1BigCrt
+                ) {
+                    reject_high_s_p256(siger.raw())?;
+                }
+                Ok(())
+            }
+        }
     }
 }
 
@@ -188,6 +224,9 @@ impl SignedDelegationGrant {
         S::Error: Send + Sync + 'static,
     {
         validate_signer_for_aid(&grant.issuer, issuer_signer, key_index)?;
+        if grant.scopes.is_empty() {
+            return Err(wire_err("delegation grant scopes must be non-empty"));
+        }
         let transcript = delegation_grant_signing_transcript(&grant)?;
         let signature =
             sign_canonical_transcript(&grant.issuer, issuer_signer, key_index, &transcript)?;
@@ -427,6 +466,7 @@ pub fn encode_proof_envelope(envelope: &ProofEnvelope) -> Result<Vec<u8>, SeloId
     out.extend_from_slice(&envelope.expires_at.0.to_be_bytes());
     write_len_str(&mut out, &envelope.signer.to_qb64(), MAX_IDENTITY_STR_BYTES)?;
     encode_body(&mut out, &envelope.proof)?;
+    envelope.signature.validate_for_aid(&envelope.signer)?;
     encode_signature(&mut out, &envelope.signature)?;
     if out.len() > MAX_PROOF_ENVELOPE_BYTES {
         return Err(SeloIdentityError::SizeLimit);
@@ -455,6 +495,7 @@ pub fn decode_proof_envelope(bytes: &[u8]) -> Result<ProofEnvelope, SeloIdentity
     let signer = read_principal_aid(&mut reader)?;
     let proof = decode_body(&mut reader)?;
     let signature = decode_signature(&mut reader)?;
+    signature.validate_for_aid(&signer)?;
     if !reader.is_empty() {
         return Err(SeloIdentityError::TrailingBytes);
     }
@@ -518,11 +559,13 @@ fn encode_body(out: &mut Vec<u8>, body: &ProofEnvelopeBody) -> Result<(), SeloId
         }
         ProofEnvelopeBody::Forward(binding) => {
             let Some(provenance) = &binding.forwarding else {
-                return Err(SeloIdentityError::InvalidForwardingProvenance);
+                return Err(SeloIdentityError::InvalidForwardingProvenance {
+                    refusal: ForwardingRefusal::Empty,
+                });
             };
             provenance
                 .validate_for_request(binding, ForwardingLimits::two_hop())
-                .map_err(|_refusal| SeloIdentityError::InvalidForwardingProvenance)?;
+                .map_err(|refusal| SeloIdentityError::InvalidForwardingProvenance { refusal })?;
             encode_request_binding(out, binding)?;
         }
         ProofEnvelopeBody::Reply(binding) | ProofEnvelopeBody::Denial(binding) => {
@@ -559,11 +602,13 @@ fn decode_body(reader: &mut WireReader<'_>) -> Result<ProofEnvelopeBody, SeloIde
         PURPOSE_FORWARD => {
             let binding = decode_request_binding(reader)?;
             let Some(provenance) = &binding.forwarding else {
-                return Err(SeloIdentityError::InvalidForwardingProvenance);
+                return Err(SeloIdentityError::InvalidForwardingProvenance {
+                    refusal: ForwardingRefusal::Empty,
+                });
             };
             provenance
                 .validate_for_request(&binding, ForwardingLimits::two_hop())
-                .map_err(|_refusal| SeloIdentityError::InvalidForwardingProvenance)?;
+                .map_err(|refusal| SeloIdentityError::InvalidForwardingProvenance { refusal })?;
             Ok(ProofEnvelopeBody::Forward(binding))
         }
         PURPOSE_REPLY => Ok(ProofEnvelopeBody::Reply(decode_request_binding(reader)?)),
@@ -636,7 +681,7 @@ fn decode_request_binding(
     if let Some(provenance) = &binding.forwarding {
         provenance
             .validate_for_request(&binding, ForwardingLimits::two_hop())
-            .map_err(|_refusal| SeloIdentityError::InvalidForwardingProvenance)?;
+            .map_err(|refusal| SeloIdentityError::InvalidForwardingProvenance { refusal })?;
     }
     Ok(binding)
 }
@@ -712,7 +757,7 @@ fn decode_forwarding(
             }
             ForwardingProvenance::new(hops, limits)
                 .map(Some)
-                .map_err(|_refusal| SeloIdentityError::InvalidForwardingProvenance)
+                .map_err(|refusal| SeloIdentityError::InvalidForwardingProvenance { refusal })
         }
         _ => Err(wire_err("unknown Option<ForwardingProvenance> tag")),
     }
@@ -732,6 +777,9 @@ fn encode_grant_fields(out: &mut Vec<u8>, grant: &GrantView<'_>) -> Result<(), S
     write_len_str(out, &grant.subject.to_qb64(), MAX_IDENTITY_STR_BYTES)?;
     out.extend_from_slice(&grant.issuer_revision.to_be_bytes());
     out.extend_from_slice(&grant.expires_at.0.to_be_bytes());
+    if grant.scopes.is_empty() {
+        return Err(wire_err("delegation grant scopes must be non-empty"));
+    }
     if grant.scopes.len() > MAX_SCOPES_PER_GRANT {
         return Err(SeloIdentityError::SizeLimit);
     }
@@ -746,6 +794,7 @@ fn encode_signed_grant(
     out: &mut Vec<u8>,
     grant: &SignedDelegationGrant,
 ) -> Result<(), SeloIdentityError> {
+    grant.signature.validate_for_aid(&grant.issuer)?;
     encode_grant_fields(out, &grant.as_unsigned_parts())?;
     encode_signature(out, &grant.signature)
 }
@@ -765,6 +814,9 @@ fn decode_signed_grant(
     let issuer_revision = reader.read_u64()?;
     let expires_at = AuthorityTime(reader.read_u64()?);
     let scope_count = reader.read_bounded_count(MAX_SCOPES_PER_GRANT)?;
+    if scope_count == 0 {
+        return Err(wire_err("delegation grant scopes must be non-empty"));
+    }
     let mut scopes = BTreeSet::new();
     let mut previous: Option<RequestScope> = None;
     for _ in 0..scope_count {
@@ -776,6 +828,7 @@ fn decode_signed_grant(
         scopes.insert(scope);
     }
     let signature = decode_signature(reader)?;
+    signature.validate_for_aid(&issuer)?;
     Ok(SignedDelegationGrant {
         id,
         deployment,
@@ -1156,25 +1209,7 @@ fn validate_canonical_siger(siger: &Siger<'_>) -> Result<(), SeloIdentityError> 
     Ok(())
 }
 
-fn is_p256_sig_code(code_str: &str, indexed: bool) -> bool {
-    if indexed {
-        matches!(
-            IndexedSigCode::ECDSA256r1Crt,
-            ref c if code_str == c.as_str()
-        ) || code_str == IndexedSigCode::ECDSA256r1BigCrt.as_str()
-    } else {
-        code_str == SignatureCode::ECDSA256r1Sig.as_str()
-    }
-}
-
-fn reject_high_s_if_p256_bytes(
-    code_str: &str,
-    raw: &[u8],
-    indexed: bool,
-) -> Result<(), SeloIdentityError> {
-    if !is_p256_sig_code(code_str, indexed) {
-        return Ok(());
-    }
+fn reject_high_s_p256(raw: &[u8]) -> Result<(), SeloIdentityError> {
     let sig =
         P256Signature::from_slice(raw).map_err(|_err| SeloIdentityError::NonCanonicalSignature)?;
     if sig.normalize_s().is_some() {
