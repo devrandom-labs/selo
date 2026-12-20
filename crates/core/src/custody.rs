@@ -42,10 +42,18 @@ pub enum KeyAlgorithm {
 }
 
 impl KeyAlgorithm {
-    const fn domain_tag(self) -> u8 {
+    pub(crate) const fn domain_tag(self) -> u8 {
         match self {
             Self::Ed25519 => 1,
             Self::Secp256r1 => 2,
+        }
+    }
+
+    pub(crate) const fn from_domain_tag(tag: u8) -> Option<Self> {
+        match tag {
+            1 => Some(Self::Ed25519),
+            2 => Some(Self::Secp256r1),
+            _ => None,
         }
     }
 
@@ -482,6 +490,8 @@ pub struct SoftwareKeyPair {
     basic_prefix: BasicPrefix<'static>,
 }
 
+impl ZeroizeOnDrop for SoftwareKeyPair {}
+
 impl fmt::Debug for SoftwareKeyPair {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("SoftwareKeyPair")
@@ -563,6 +573,14 @@ impl SoftwareKeyPair {
     pub fn pre_rotation_commitment(&self) -> Result<Digest<'static>, CustodyError> {
         pq_pre_rotation_commitment(&self.verifying_key)
             .map_err(|source| CustodyError::DigestComputation { source })
+    }
+
+    pub(crate) const fn seed(&self) -> &SecretSeed {
+        &self.seed
+    }
+
+    pub(crate) fn into_seed(self) -> SecretSeed {
+        self.seed
     }
 
     fn sign_raw(&self, payload: &[u8]) -> Result<[u8; 64], CustodyError> {

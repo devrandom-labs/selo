@@ -6,7 +6,8 @@
 //! coverage-guided fuzzing with ASan on the pinned nightly toolchain (`nix develop .#fuzz`).
 
 use selo_core::{
-    CesrFrame, CommandId, EnvelopeContext, KelCommitProof, PendingRotation, PromotionReceipt,
+    Argon2Params, CesrFrame, CommandId, EnvelopeContext, KelCommitProof, PendingRotation,
+    PromotionReceipt, RecoveryCard, RecoveryKit, RecoveryPassphrase, RecoverySecretKey,
     RotationCommandId, RotationLedger, RotationPhase, SealedPushTeaser, SealedRelayEnvelope,
     SecretSeed, SenderAuthority, WakeClass, XWingEncryptionKeyring, XWingKeyPair, XWingKeyPurpose,
     XWingPublicKey, open_push_teaser, open_relay, parse_non_transferable_basic_prefix,
@@ -227,6 +228,61 @@ fn xwing_relay_and_push_teaser_never_panic() {
                     &sealed,
                 );
             }
+        }
+    });
+}
+
+#[test]
+fn recovery_kit_and_card_never_panic() {
+    const BECH32_CHARS: &[u8; 32] = b"qpzry9x8gf2tvdw0s3jn54khce6mua7l";
+
+    bolero::check!().for_each(|input: &[u8]| {
+        if let Ok(kit) = RecoveryKit::from_wire_bytes(input) {
+            assert_eq!(kit.to_wire_bytes(), input);
+        }
+        let _ = serde_json::from_slice::<RecoveryKit>(input);
+        let _ = serde_json::from_slice::<Argon2Params>(input);
+
+        let mut pass_buf = input.to_vec();
+        let _ = RecoveryPassphrase::from_utf8_bytes(&mut pass_buf);
+        assert!(pass_buf.iter().all(|&b| b == 0));
+
+        if let Some((key_chunk, _)) = input.split_first_chunk::<32>() {
+            let mut key_buf = *key_chunk;
+            let _ = RecoverySecretKey::from_bytes(&mut key_buf);
+            assert_eq!(key_buf, [0u8; 32]);
+        }
+
+        if let Ok(text) = core::str::from_utf8(input) {
+            if let Ok(card) = RecoveryCard::from_bech32m(text) {
+                assert_eq!(card.to_bech32m().len(), 69);
+            }
+            if let Ok(sk) = RecoverySecretKey::from_bech32m(text) {
+                assert_eq!(sk.to_bech32m().len(), 67);
+            }
+        }
+
+        // Structured SRK1 header prefix to exercise deep wire parsing.
+        let mut srk_wire = Vec::with_capacity(5 + input.len());
+        srk_wire.extend_from_slice(b"SRK1\x01");
+        srk_wire.extend_from_slice(input);
+        let _ = RecoveryKit::from_wire_bytes(&srk_wire);
+
+        // Structured Bech32m card & secret-key bodies to hammer checksum + typo locator.
+        if input.len() >= 61 {
+            let mut card_str = String::with_capacity(69);
+            card_str.push_str("selorec1");
+            for &b in &input[..61] {
+                card_str.push(BECH32_CHARS[usize::from(b & 31)] as char);
+            }
+            let _ = RecoveryCard::from_bech32m(&card_str);
+
+            let mut sk_str = String::with_capacity(67);
+            sk_str.push_str("selokey1");
+            for &b in &input[..59] {
+                sk_str.push(BECH32_CHARS[usize::from(b & 31)] as char);
+            }
+            let _ = RecoverySecretKey::from_bech32m(&sk_str);
         }
     });
 }
