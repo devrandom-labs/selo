@@ -768,6 +768,13 @@ impl VerifiedKelDirectory {
                     candidate: supplied_sn,
                 });
             }
+            if supplied_sn > existing_sn {
+                return Err(KeyLookupError::Stale {
+                    reason: format!(
+                        "registered delegator sn {existing_sn} is behind supplied delegator sn {supplied_sn}"
+                    ),
+                });
+            }
             for sn in 0..=existing_sn {
                 let prev_coord = existing.event_at(sn).map(VerifiedEvent::coordinate);
                 let next_coord = delegator.event_at(sn).map(VerifiedEvent::coordinate);
@@ -791,7 +798,7 @@ impl VerifiedKelDirectory {
             .iter()
             .map(|vk| VerifyingKey::from_matter(vk.as_matter().clone().into_static()))
             .collect();
-        let _authority = ResolvedKeyAuthority::new(keys, view.threshold().clone())?;
+        let threshold = view.threshold().clone();
         let aid = PrincipalAid::try_from(view.prefix().clone().into_static())
             .map_err(|source| KeyLookupError::InvalidIdentifier { source })?;
         if is_non_transferable_aid(&aid) {
@@ -822,8 +829,15 @@ impl VerifiedKelDirectory {
                     .checked_add(1)
                     .ok_or(KeyLookupError::EpochOverflow)?;
                 state.epoch = VerificationEpoch(bumped);
+                // Commit the verified advancement BEFORE threshold validation so rotating
+                // into multisig/abandoned immediately invalidates the superseded key.
+                state.kels.insert(aid.clone(), kel);
             }
+            drop(state);
+            let _authority = ResolvedKeyAuthority::new(keys, threshold)?;
+            return Ok(aid);
         }
+        let _authority = ResolvedKeyAuthority::new(keys, threshold)?;
         state.kels.insert(aid.clone(), kel);
         Ok(aid)
     }
@@ -1520,8 +1534,12 @@ where
         {
             return Err(ForwardingRefusal::PolicyDenied);
         }
-        if let Some(provenance) = &request.forwarding {
-            provenance.validate_for_request(request, ForwardingLimits::two_hop())?;
+        let Some(provenance) = &request.forwarding else {
+            return Err(ForwardingRefusal::Empty);
+        };
+        provenance.validate_for_request(request, ForwardingLimits::two_hop())?;
+        if provenance.first_hop().gateway != self.node_aid {
+            return Err(ForwardingRefusal::UnexpectedGateway);
         }
         self.authority.authorize_forwarding(claims, request)
     }
