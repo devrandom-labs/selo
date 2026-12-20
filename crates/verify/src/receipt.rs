@@ -662,14 +662,35 @@ mod kani_proofs {
                 WitnessThresholdVerdict::Satisfied
             );
         }
-        if base != WitnessThresholdVerdict::Satisfied && governing_toad < u32::MAX {
-            assert_ne!(
+        if matches!(base, WitnessThresholdVerdict::BelowGoverningToad { .. })
+            && governing_toad < u32::MAX
+        {
+            assert_eq!(
                 check_witness_thresholds(
                     distinct_verified,
                     governing_toad + 1,
                     policy_min_witnesses
                 ),
-                WitnessThresholdVerdict::Satisfied
+                WitnessThresholdVerdict::BelowGoverningToad {
+                    valid: distinct_verified,
+                    required: governing_toad + 1,
+                }
+            );
+        }
+        if base == WitnessThresholdVerdict::Satisfied
+            && governing_toad < u32::MAX
+            && (distinct_verified as u128) == (governing_toad as u128)
+        {
+            assert_eq!(
+                check_witness_thresholds(
+                    distinct_verified,
+                    governing_toad + 1,
+                    policy_min_witnesses
+                ),
+                WitnessThresholdVerdict::BelowGoverningToad {
+                    valid: distinct_verified,
+                    required: governing_toad + 1,
+                }
             );
         }
     }

@@ -382,7 +382,9 @@ proptest! {
         } else {
             base.extend_from_slice(fixtures[fixture_idx]);
         }
-        prop_assert!(verifier.verify_kel_stream(&base).is_ok());
+        let base_kel = verifier
+            .verify_kel_stream(&base)
+            .map_err(|e| TestCaseError::fail(e.to_string()))?;
 
         let pos = raw_offset % base.len();
         let mut flipped = base.clone();
@@ -390,7 +392,15 @@ proptest! {
         prop_assert!(verifier.verify_kel_stream(&flipped).is_err());
 
         let truncated = &base[..pos];
-        prop_assert!(verifier.verify_kel_stream(truncated).is_err());
+        if fixture_idx == 1 && pos == ISSUER_ICP.len() {
+            let prefix_kel = verifier
+                .verify_kel_stream(truncated)
+                .map_err(|e| TestCaseError::fail(e.to_string()))?;
+            prop_assert_eq!(prefix_kel.event_count(), 1);
+            prop_assert!(prefix_kel.event_count() < base_kel.event_count());
+        } else {
+            prop_assert!(verifier.verify_kel_stream(truncated).is_err());
+        }
     }
 
     #[test]
@@ -523,6 +533,142 @@ proptest! {
         prop_assert_eq!(policy.max_delegation_depth_limit(), max_depth.max(1));
         prop_assert_eq!(policy.max_signature_verification_count(), max_sigs.max(1));
     }
+
+    #[test]
+    #[cfg_attr(miri, ignore)]
+    fn delegated_anchor_lookup_matches_first_seen_event_across_mixed_seals(
+        prefix_ixns in 0usize..3usize,
+        suffix_ixns in 0usize..2usize,
+    ) {
+        let verifier = Verifier::new(VerificationPolicy::standard());
+        let root_k0 = gen_key().map_err(|e| TestCaseError::fail(e.to_string()))?;
+        let root_k1 = gen_key().map_err(|e| TestCaseError::fail(e.to_string()))?;
+        let child_k0 = gen_key().map_err(|e| TestCaseError::fail(e.to_string()))?;
+        let child_k1 = gen_key().map_err(|e| TestCaseError::fail(e.to_string()))?;
+
+        let root_icp = InceptionBuilder::new()
+            .keys(vec![root_k0.vk])
+            .threshold(SigningThreshold::Simple(1))
+            .next_keys(vec![root_k1.next_digest])
+            .next_threshold(SigningThreshold::Simple(1))
+            .build()
+            .map_err(|e| TestCaseError::fail(e.to_string()))?;
+        let root_aid = Identifier::SelfAddressing(root_icp.said().clone());
+        let child_dip = DelegatedInceptionBuilder::new(root_aid.clone())
+            .keys(vec![child_k0.vk])
+            .threshold(SigningThreshold::Simple(1))
+            .next_keys(vec![child_k1.next_digest])
+            .next_threshold(SigningThreshold::Simple(1))
+            .build()
+            .map_err(|e| TestCaseError::fail(e.to_string()))?;
+        let child_aid = Identifier::SelfAddressing(child_dip.said().clone());
+
+        let mut root_stream = sign_event_frame(&root_icp, &[(0, &root_k0.pair)], &[])
+            .map_err(|e| TestCaseError::fail(e.to_string()))?;
+        let mut prior = root_icp.said().clone();
+        let mut sn = 1u128;
+        let unrelated_digest = Said::from_matter(
+            digest(DigestCode::Blake3_256, b"unrelated-digest-seal")
+                .map_err(|e| TestCaseError::fail(e.to_string()))?,
+        );
+
+        for _ in 0..prefix_ixns {
+            let decoy = InteractionBuilder::new()
+                .prefix(root_aid.clone())
+                .prior_event_said(prior.clone())
+                .sn(sn)
+                .anchors(vec![Seal::Digest {
+                    d: unrelated_digest.clone(),
+                }])
+                .build()
+                .map_err(|e| TestCaseError::fail(e.to_string()))?;
+            prior = decoy.said().clone();
+            sn += 1;
+            let frame = sign_event_frame(&decoy, &[(0, &root_k0.pair)], &[])
+                .map_err(|e| TestCaseError::fail(e.to_string()))?;
+            root_stream.extend_from_slice(&frame);
+        }
+
+        let expected_anchor_sn = sn;
+        let anchor_ixn = InteractionBuilder::new()
+            .prefix(root_aid.clone())
+            .prior_event_said(prior.clone())
+            .sn(sn)
+            .anchors(vec![
+                Seal::Digest {
+                    d: unrelated_digest.clone(),
+                },
+                Seal::Event {
+                    i: child_aid.clone(),
+                    s: Number::new(0),
+                    d: child_dip.said().clone(),
+                },
+            ])
+            .build()
+            .map_err(|e| TestCaseError::fail(e.to_string()))?;
+        prior = anchor_ixn.said().clone();
+        sn += 1;
+        let anchor_frame = sign_event_frame(&anchor_ixn, &[(0, &root_k0.pair)], &[])
+            .map_err(|e| TestCaseError::fail(e.to_string()))?;
+        root_stream.extend_from_slice(&anchor_frame);
+
+        for _ in 0..suffix_ixns {
+            let repeat_anchor = InteractionBuilder::new()
+                .prefix(root_aid.clone())
+                .prior_event_said(prior.clone())
+                .sn(sn)
+                .anchors(vec![Seal::Event {
+                    i: child_aid.clone(),
+                    s: Number::new(0),
+                    d: child_dip.said().clone(),
+                }])
+                .build()
+                .map_err(|e| TestCaseError::fail(e.to_string()))?;
+            prior = repeat_anchor.said().clone();
+            sn += 1;
+            let frame = sign_event_frame(&repeat_anchor, &[(0, &root_k0.pair)], &[])
+                .map_err(|e| TestCaseError::fail(e.to_string()))?;
+            root_stream.extend_from_slice(&frame);
+        }
+
+        let root_kel = verifier
+            .verify_kel_stream(&root_stream)
+            .map_err(|e| TestCaseError::fail(e.to_string()))?;
+        let child_frame = sign_event_frame(&child_dip, &[(0, &child_k0.pair)], &[])
+            .map_err(|e| TestCaseError::fail(e.to_string()))?;
+        let child_kel = verifier
+            .verify_delegated_kel_stream(&child_frame, &root_kel)
+            .map_err(|e| TestCaseError::fail(e.to_string()))?;
+
+        let anchor_coord = child_kel.events()[0].delegation_anchor();
+        prop_assert!(anchor_coord.is_some());
+        if let Some(coord) = anchor_coord {
+            prop_assert_eq!(coord.sn().value(), expected_anchor_sn);
+            prop_assert_eq!(coord.said(), anchor_ixn.said());
+        }
+    }
+}
+
+#[test]
+fn two_event_stream_truncation_accepts_exact_frame_boundary_and_rejects_adjacent_cuts()
+-> TestOutcome {
+    let verifier = Verifier::new(VerificationPolicy::standard());
+    let two_events = concat_slices(&[ISSUER_ICP, ISSUER_ROT]);
+    let boundary = ISSUER_ICP.len();
+
+    assert!(
+        verifier
+            .verify_kel_stream(&two_events[..boundary - 1])
+            .is_err()
+    );
+    let prefix = verifier.verify_kel_stream(&two_events[..boundary])?;
+    assert_eq!(prefix.event_count(), 1);
+    assert!(
+        verifier
+            .verify_kel_stream(&two_events[..=boundary])
+            .is_err()
+    );
+    Ok(())
 }
 
 #[test]

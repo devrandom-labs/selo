@@ -32,17 +32,22 @@ fn verify_signed_message_never_panics() {
         panic!("pinned issuer-icp fixture must verify");
     };
     bolero::check!().for_each(|input: &[u8]| {
-        // Exercise arbitrary (kel_stream, signed_envelope) split pairs.
-        let split = input
-            .first()
-            .copied()
-            .map_or(0, |byte| usize::from(byte) % input.len().saturating_add(1));
-        let (kel_part, env_part) = input.split_at(split);
-        if let Ok(env) = verifier.verify_signed_message(kel_part, env_part) {
-            assert!(env.verified_signature_count() >= 1);
+        // Consume a 2-byte little-endian split offset so `kel_part` can start with `{`
+        // and span arbitrary multi-hundred-byte lengths without byte-0 aliasing.
+        if let Some((header, payload)) = input.split_first_chunk::<2>() {
+            let split = usize::from(u16::from_le_bytes(*header)) % payload.len().saturating_add(1);
+            let (kel_part, env_part) = payload.split_at(split);
+            if let Ok(env) = verifier.verify_signed_message(kel_part, env_part) {
+                assert!(env.verified_signature_count() >= 1);
+            }
         }
 
-        // Exercise deep ExnMessage parsing and verify_exn directly against a valid KEL.
+        // Exercise both full `verify_signed_message` (stream parsing + envelope auth) and
+        // `verify_signed_message_against` directly against a valid pinned KEL.
+        if let Ok(env) = verifier.verify_signed_message(PINNED_ISSUER_ICP, input) {
+            assert_eq!(env.signer_aid(), pinned_kel.state().prefix());
+            assert!(env.verified_signature_count() >= 1);
+        }
         if let Ok(env) = verifier.verify_signed_message_against(&pinned_kel, input) {
             assert_eq!(env.signer_aid(), pinned_kel.state().prefix());
             assert!(env.verified_signature_count() >= 1);

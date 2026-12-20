@@ -370,6 +370,15 @@ mod tests {
             check_witness_thresholds(0, 0, 0),
             WitnessThresholdVerdict::Satisfied
         );
+        // Raising governing_toad from 2 to 3 satisfies policy_min=3 when 5 witnesses verified.
+        assert_eq!(
+            check_witness_thresholds(5, 2, 3),
+            WitnessThresholdVerdict::BelowPolicyMinimum
+        );
+        assert_eq!(
+            check_witness_thresholds(5, 3, 3),
+            WitnessThresholdVerdict::Satisfied
+        );
     }
 
     #[test]
