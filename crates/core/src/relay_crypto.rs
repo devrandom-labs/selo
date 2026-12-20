@@ -90,6 +90,9 @@ const CLAMPED_TWO_POW_254: [u8; 32] = [
     0x40,
 ];
 
+const fn assert_zeroize_on_drop<T: ZeroizeOnDrop>() {}
+const _: () = assert_zeroize_on_drop::<aes_gcm::Aes256Gcm>();
+
 /// Cryptographic domain purpose of an X-Wing encryption key (never encoded as a `bool`).
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
 pub enum XWingKeyPurpose {
@@ -374,11 +377,15 @@ impl XWingKeyPair {
         hasher.update(SEED_DERIVE_DOMAIN);
         hasher.update(&[purpose.tag()]);
         hasher.update(seed.expose());
-        let derived = Zeroizing::new(*hasher.finalize().as_bytes());
+        let mut xof = Zeroizing::new(hasher.finalize_xof());
+        let derived = SecretBox::init_with_mut(|dst: &mut [u8; XWING_SEED_BYTES]| {
+            xof.fill(dst);
+        });
+        drop(xof);
         drop(hasher);
         drop(seed);
 
-        let (sk_standard, _pk_standard) = XWing::derive_keypair(derived.as_slice());
+        let (sk_standard, _pk_standard) = XWing::derive_keypair(derived.expose_secret());
         let seed_box = SecretBox::init_with_mut(|dst: &mut [u8; XWING_SEED_BYTES]| {
             sk_standard.write_exact(dst);
         });
@@ -626,11 +633,7 @@ impl XWingEncryptionKeyring {
             if prev.version() >= active.version() {
                 return Err(RelayCryptoError::InvalidKeyVersion);
             }
-            if bool::from(
-                prev.public_key()
-                    .key_hash()
-                    .ct_eq(active.public_key().key_hash()),
-            ) {
+            if bool::from(prev.key_id().ct_eq(&active.key_id())) {
                 return Err(RelayCryptoError::DuplicateKeyInRotation);
             }
         }
@@ -708,20 +711,11 @@ impl XWingEncryptionKeyring {
                 actual: new_key.purpose(),
             });
         }
-        let matches_active = bool::from(
-            new_key
-                .public_key()
-                .key_hash()
-                .ct_eq(self.active.public_key().key_hash()),
-        );
-        let matches_previous = self.previous.as_ref().is_some_and(|prev| {
-            bool::from(
-                new_key
-                    .public_key()
-                    .key_hash()
-                    .ct_eq(prev.public_key().key_hash()),
-            )
-        });
+        let matches_active = bool::from(new_key.key_id().ct_eq(&self.active.key_id()));
+        let matches_previous = self
+            .previous
+            .as_ref()
+            .is_some_and(|prev| bool::from(new_key.key_id().ct_eq(&prev.key_id())));
         if matches_active || matches_previous {
             return Err(RelayCryptoError::DuplicateKeyInRotation);
         }
@@ -1638,6 +1632,9 @@ fn validate_sender_signing_slot<S: Signer>(
     if let Identifier::Basic(prefix) = context.sender_aid()
         && !prefix.as_matter().code().is_transferable()
     {
+        if sender.key_index != 0 {
+            return Err(RelayCryptoError::SenderKeyNotActive);
+        }
         let vk = sender
             .signer
             .current_verifying_key()
@@ -1665,9 +1662,10 @@ fn seal_with_pre_signed<E: core::error::Error, R: CryptoRng>(
             max: MAX_INNER_SIGNATURES,
         });
     }
-    let inner = encode_inner_payload(signatures, plaintext)?;
-    let expected_wire = OUTER_OVERHEAD_BYTES.saturating_add(inner.len());
+    let inner_len = compute_inner_payload_len(signatures, plaintext);
+    let expected_wire = OUTER_OVERHEAD_BYTES.saturating_add(inner_len);
     check_wire_upper_bound(purpose, expected_wire, max_wire_bytes)?;
+    let inner = encode_inner_payload(signatures, plaintext, inner_len)?;
 
     let hpke_pk = recipient_key.to_hpke_public_key()?;
     let info = build_hpke_info(purpose, recipient_key.key_hash());
@@ -1982,9 +1980,21 @@ fn append_u16_prefixed<E: core::error::Error>(
     Ok(())
 }
 
+fn compute_inner_payload_len(signatures: &[Siger<'static>], plaintext: &[u8]) -> usize {
+    let sig_bytes = signatures.iter().fold(0usize, |acc, sig| {
+        acc.saturating_add(2).saturating_add(sig.to_qb64().len())
+    });
+    1usize
+        .saturating_add(1)
+        .saturating_add(sig_bytes)
+        .saturating_add(4)
+        .saturating_add(plaintext.len())
+}
+
 fn encode_inner_payload<E: core::error::Error>(
     signatures: &[Siger<'static>],
     plaintext: &[u8],
+    capacity: usize,
 ) -> Result<Zeroizing<Vec<u8>>, RelayCryptoError<E>> {
     let sig_count =
         u8::try_from(signatures.len())
@@ -1997,7 +2007,7 @@ fn encode_inner_payload<E: core::error::Error>(
         .ok()
         .ok_or(RelayCryptoError::InvalidContextEncoding)?;
 
-    let mut buf = Zeroizing::new(Vec::new());
+    let mut buf = Zeroizing::new(Vec::with_capacity(capacity));
     buf.push(INNER_VERSION_V1);
     buf.push(sig_count);
     for sig in signatures {
@@ -2171,7 +2181,8 @@ mod tests {
         let sig = pair.sign_indexed(b"msg", 0, None)?;
 
         let max_sigs = vec![sig.clone(); MAX_INNER_SIGNATURES];
-        let encoded_max = encode_inner_payload::<Infallible>(&max_sigs, b"max-sigs")?;
+        let max_cap = compute_inner_payload_len(&max_sigs, b"max-sigs");
+        let encoded_max = encode_inner_payload::<Infallible>(&max_sigs, b"max-sigs", max_cap)?;
         let parsed_max = parse_inner_payload(encoded_max.as_slice())?;
         assert_eq!(parsed_max.signatures.len(), MAX_INNER_SIGNATURES);
         assert_eq!(parsed_max.plaintext.as_slice(), b"max-sigs");
@@ -2198,13 +2209,28 @@ mod tests {
     }
 
     #[test]
+    fn drop_glue_invariants_for_secret_and_copy_types() {
+        assert!(core::mem::needs_drop::<XWingKeyPair>());
+        assert!(core::mem::needs_drop::<XWingKeySlot>());
+        assert!(core::mem::needs_drop::<XWingEncryptionKeyring>());
+        assert!(core::mem::needs_drop::<OpenedRelayEnvelope>());
+        assert!(core::mem::needs_drop::<OpenedPushTeaser>());
+        assert!(core::mem::needs_drop::<SecretSeed>());
+        assert!(!core::mem::needs_drop::<XWingKeyId>());
+        assert!(!core::mem::needs_drop::<XWingKeyPurpose>());
+        assert!(!core::mem::needs_drop::<DecryptionKeySlot>());
+        assert!(!core::mem::needs_drop::<RetirePreviousOutcome>());
+    }
+
+    #[test]
     fn parse_inner_payload_round_trip_and_rejects_trailing_or_bad_sig()
     -> Result<(), Box<dyn core::error::Error>> {
         let mut raw_seed = [0x11u8; 32];
         let seed = SecretSeed::from_bytes(&mut raw_seed)?;
         let pair = crate::SoftwareKeyPair::from_seed(crate::KeyAlgorithm::Ed25519, seed)?;
         let sig = pair.sign_indexed(b"msg", 0, None)?;
-        let encoded = encode_inner_payload::<Infallible>(&[sig], b"hello")?;
+        let cap = compute_inner_payload_len(core::slice::from_ref(&sig), b"hello");
+        let encoded = encode_inner_payload::<Infallible>(&[sig], b"hello", cap)?;
         let parsed = parse_inner_payload(encoded.as_slice())?;
         assert_eq!(parsed.plaintext.as_slice(), b"hello");
         assert_eq!(parsed.signatures.len(), 1);

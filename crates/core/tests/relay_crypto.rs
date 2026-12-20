@@ -500,6 +500,17 @@ fn non_transferable_basic_prefix_round_trip() -> TestOutcome {
             ),
             Err(RelayCryptoError::SenderAidMismatch)
         ));
+        let non_zero_slot = SenderSigningSlot::at_index(&infra_kp, 1);
+        assert!(matches!(
+            seal_relay(
+                &ctx,
+                relay_keyring.active_public_key(),
+                &non_zero_slot,
+                b"wrong-index",
+                &mut rng
+            ),
+            Err(RelayCryptoError::SenderKeyNotActive)
+        ));
         let wrong_prefix = wrong_infra.basic_prefix();
         assert!(matches!(
             open_relay(
@@ -1912,5 +1923,82 @@ proptest! {
             let too_large = matches!(teaser_res, Err(RelayCryptoError::PushTeaserTooLarge { .. }));
             prop_assert!(too_large);
         }
+    }
+
+    #[test]
+    #[cfg_attr(miri, ignore)]
+    fn prop_aad_mutation_and_keyring_rotation_invariants(
+        payload in proptest::collection::vec(any::<u8>(), 0..=128),
+        seed_base in 1u8..=150u8,
+        mutate_wake in any::<bool>(),
+    ) {
+        let mut rng = DeterministicTestRng::from_tag(&[b'r', seed_base]);
+        let Ok(sender) = incept_controller(KeyAlgorithm::Ed25519, seed_base) else {
+            prop_assert!(false, "sender");
+            return Ok(());
+        };
+        let Ok(recipient) = incept_controller(KeyAlgorithm::Ed25519, seed_base.wrapping_add(1).max(1)) else {
+            prop_assert!(false, "recipient");
+            return Ok(());
+        };
+        let Ok(ctx) = make_context(&sender.aid, &recipient.aid, &payload, WakeClass::UserActionRequired) else {
+            prop_assert!(false, "ctx");
+            return Ok(());
+        };
+        let slot = SenderSigningSlot::single_key(&sender.custody);
+
+        let Ok(k1) = make_keypair(XWingKeyPurpose::RelayEnvelope, seed_base) else {
+            prop_assert!(false, "k1");
+            return Ok(());
+        };
+        let Ok(k2) = make_keypair(XWingKeyPurpose::RelayEnvelope, seed_base.wrapping_add(50)) else {
+            prop_assert!(false, "k2");
+            return Ok(());
+        };
+        let mut ring = XWingEncryptionKeyring::new(k1);
+        let Ok(sealed_v1) = seal_relay(&ctx, ring.active_public_key(), &slot, &payload, &mut rng) else {
+            prop_assert!(false, "seal v1");
+            return Ok(());
+        };
+        let Ok(v2) = ring.rotate(k2) else {
+            prop_assert!(false, "rotate");
+            return Ok(());
+        };
+        prop_assert_eq!(v2, 2);
+
+        // In-flight v1 decrypts via Previous after rotation.
+        let Ok(opened) = open_relay(&ctx, &ring, SenderAuthority::VerifiedKel(&sender.kel), &sealed_v1) else {
+            prop_assert!(false, "open v1");
+            return Ok(());
+        };
+        prop_assert_eq!(opened.plaintext(), payload.as_slice());
+
+        // Mutated AAD (wake_class or command_id) MUST fail closed.
+        let mutated_ctx = if mutate_wake {
+            EnvelopeContext::new(
+                sender.aid.clone(),
+                recipient.aid.clone(),
+                ctx.command_id().clone(),
+                WakeClass::BackgroundSync,
+            )
+        } else {
+            let mut altered = payload.clone();
+            altered.push(0xFF);
+            let Ok(alt_cmd) = CommandId::derive(&sender.aid, &recipient.aid, &altered) else {
+                prop_assert!(false, "alt cmd");
+                return Ok(());
+            };
+            EnvelopeContext::new(
+                sender.aid,
+                recipient.aid,
+                alt_cmd,
+                WakeClass::UserActionRequired,
+            )
+        };
+        let failed = matches!(
+            open_relay(&mutated_ctx, &ring, SenderAuthority::VerifiedKel(&sender.kel), &sealed_v1),
+            Err(RelayCryptoError::HpkeOpen { .. })
+        );
+        prop_assert!(failed);
     }
 }

@@ -195,5 +195,38 @@ fn xwing_relay_and_push_teaser_never_panic() {
                 &sealed,
             );
         }
+
+        // Also craft valid-header / active-key-ID frames so libFuzzer reaches XWingRejectNonContrib::decap
+        // and AesGcm256::open without having to guess the 16-byte constant-time recipient_key_id.
+        if input.len() >= selo_core::MIN_SEALED_WIRE_BYTES - 18 {
+            let mut relay_wire = Vec::with_capacity(18 + input.len());
+            relay_wire.push(0x01);
+            relay_wire.push(0x01);
+            relay_wire.extend_from_slice(relay_ring.active_key_id().as_bytes());
+            relay_wire.extend_from_slice(input);
+            if let Ok(sealed) = SealedRelayEnvelope::from_bytes(relay_wire) {
+                let _ = open_relay(
+                    &ctx,
+                    &relay_ring,
+                    SenderAuthority::VerifiedKel(&sender_kel),
+                    &sealed,
+                );
+            }
+
+            let push_slice = &input[..input.len().min(selo_core::MAX_PUSH_TEASER_WIRE_BYTES - 18)];
+            let mut push_wire = Vec::with_capacity(18 + push_slice.len());
+            push_wire.push(0x01);
+            push_wire.push(0x02);
+            push_wire.extend_from_slice(push_ring.active_key_id().as_bytes());
+            push_wire.extend_from_slice(push_slice);
+            if let Ok(sealed) = SealedPushTeaser::from_bytes(push_wire) {
+                let _ = open_push_teaser(
+                    &ctx,
+                    &push_ring,
+                    SenderAuthority::VerifiedKel(&sender_kel),
+                    &sealed,
+                );
+            }
+        }
     });
 }
