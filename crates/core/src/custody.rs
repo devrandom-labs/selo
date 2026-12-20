@@ -2,8 +2,8 @@
 //! software implementation with `zeroize`/`secrecy`/`subtle` hygiene and P-256
 //! low-$S$ signature normalization (HLD §4.2).
 
+use alloc::boxed::Box;
 use alloc::string::String;
-use alloc::vec;
 use alloc::vec::Vec;
 use cesr::core::indexer::IndexerBuilder;
 use cesr::core::indexer::code::IndexedSigCode;
@@ -14,7 +14,7 @@ use core::fmt;
 use ed25519_dalek::Signer as _;
 use keri_codec::Deserialize as _;
 use keri_events::{BasicPrefix, Digest, Identifier, KeriEvent, RotationEvent, Said, VerifyingKey};
-use secrecy::{ExposeSecret, SecretBox};
+use secrecy::{ExposeSecret, Secret};
 use selo_verify::DEFAULT_MESSAGE_LIMITS;
 use serde::{Deserialize, Deserializer, Serialize, de};
 use subtle::ConstantTimeEq;
@@ -23,8 +23,8 @@ use zeroize::{Zeroize, ZeroizeOnDrop, Zeroizing};
 use crate::error::CustodyError;
 use crate::rotation::{MAX_PREPARABLE_GENERATION, RotationCommandId};
 use crate::{
-    CommitmentMatch, MAX_PROMOTION_TICKET_BYTES, pq_pre_rotation_commitment,
-    verify_pre_rotation_commitment,
+    CommitmentMatch, MAX_PROMOTION_TICKET_BYTES, parse_identifier_qb64, parse_said_qb64,
+    pq_pre_rotation_commitment, verify_pre_rotation_commitment,
 };
 
 const GEN_DERIVATION_DOMAIN: &[u8] = b"selo-core.software-custody.gen.v1\0";
@@ -107,11 +107,19 @@ pub enum CustodyPhase {
     },
 }
 
-/// Non-zero 32-byte secret key seed protected by [`SecretBox`] and [`ZeroizeOnDrop`].
+struct HeapSeed(Box<[u8; 32]>);
+
+impl Zeroize for HeapSeed {
+    fn zeroize(&mut self) {
+        self.0.zeroize();
+    }
+}
+
+/// Non-zero 32-byte secret key seed protected by [`Secret`] (heap-allocated) and [`ZeroizeOnDrop`].
 ///
 /// Never exposes raw secret material via `Debug` or `Serialize`.
 pub struct SecretSeed {
-    inner: SecretBox<[u8]>,
+    inner: Secret<HeapSeed>,
 }
 
 impl ZeroizeOnDrop for SecretSeed {}
@@ -123,8 +131,8 @@ impl fmt::Debug for SecretSeed {
 }
 
 impl SecretSeed {
-    /// Construct a [`SecretSeed`] by copying directly into a non-reallocatable heap-allocated
-    /// `SecretBox<[u8]>` and immediately zeroizing the caller's input buffer.
+    /// Construct a [`SecretSeed`] by allocating directly on the heap inside a
+    /// [`Secret`] wrapper and immediately zeroizing the caller's input buffer.
     ///
     /// Rejects all-zero `[0u8; 32]` seeds using constant-time comparison.
     ///
@@ -136,17 +144,16 @@ impl SecretSeed {
             bytes.zeroize();
             return Err(CustodyError::InvalidSeed);
         }
-        let mut boxed = vec![0u8; 32].into_boxed_slice();
+        let mut boxed = Box::new([0u8; 32]);
         boxed.copy_from_slice(bytes);
         bytes.zeroize();
         Ok(Self {
-            inner: SecretBox::new(boxed),
+            inner: Secret::new(HeapSeed(boxed)),
         })
     }
 
-    fn expose(&self) -> Result<&[u8; 32], CustodyError> {
-        <&[u8; 32]>::try_from(self.inner.expose_secret().as_ref())
-            .map_err(|_err| CustodyError::InvalidSeed)
+    fn expose(&self) -> &[u8; 32] {
+        &self.inner.expose_secret().0
     }
 }
 
@@ -367,6 +374,50 @@ pub struct AbandonOrder<'a> {
     pub promotion_ticket: &'a PromotionTicket,
 }
 
+/// Metadata and promotion ticket for an active staged custody slot, enabling safe
+/// orphaned-stage abandonment via [`crate::abandon_orphaned_rotation`] after a pre-persist
+/// crash or signing denial once a fresh witness-quorum KEL confirms non-commit.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct StagedAbandonTarget {
+    command_id: RotationCommandId,
+    aid: Identifier<'static>,
+    prior_said: Said<'static>,
+    next_sn: u128,
+    promotion_ticket: PromotionTicket,
+}
+
+impl StagedAbandonTarget {
+    /// Stable rotation command identifier of the staged slot.
+    #[must_use]
+    pub const fn command_id(&self) -> RotationCommandId {
+        self.command_id
+    }
+
+    /// Controller identifier prefix (`i`) bound to the staged slot.
+    #[must_use]
+    pub const fn aid(&self) -> &Identifier<'static> {
+        &self.aid
+    }
+
+    /// Predecessor event SAID (`p`) bound when staging occurred.
+    #[must_use]
+    pub const fn prior_said(&self) -> &Said<'static> {
+        &self.prior_said
+    }
+
+    /// Target rotation sequence number (`s`) bound when staging occurred.
+    #[must_use]
+    pub const fn next_sn(&self) -> u128 {
+        self.next_sn
+    }
+
+    /// Opaque bounded promotion ticket binding the staged slot to abandonment.
+    #[must_use]
+    pub const fn promotion_ticket(&self) -> &PromotionTicket {
+        &self.promotion_ticket
+    }
+}
+
 /// Crash-safe 2-phase key rotation custody port extending [`Signer`] (HLD §3.1, §4.2).
 pub trait RotationCustody: Signer {
     /// `BLAKE3-512` pre-rotation commitment digest for the currently held next key (`g + 1`).
@@ -513,7 +564,7 @@ impl SoftwareKeyPair {
     }
 
     fn sign_raw(&self, payload: &[u8]) -> Result<[u8; 64], CustodyError> {
-        let key_bytes = self.seed.expose()?;
+        let key_bytes = self.seed.expose();
         match self.algorithm {
             KeyAlgorithm::Ed25519 => {
                 let signing_key = ed25519_dalek::SigningKey::from_bytes(key_bytes);
@@ -581,7 +632,7 @@ fn derive_public_key_bytes(
     algorithm: KeyAlgorithm,
     seed: &SecretSeed,
 ) -> Result<Vec<u8>, CustodyError> {
-    let key_bytes = seed.expose()?;
+    let key_bytes = seed.expose();
     match algorithm {
         KeyAlgorithm::Ed25519 => {
             let signing_key = ed25519_dalek::SigningKey::from_bytes(key_bytes);
@@ -605,6 +656,24 @@ enum ActiveKeySlot {
     RecoveryPending,
 }
 
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct SignedRotationLatch {
+    rotation_said_qb64: String,
+    payload_blake3_256: [u8; 32],
+    index: u32,
+    ondex: u32,
+}
+
+impl SignedRotationLatch {
+    fn matches(&self, said_qb64: &str, payload_digest: &[u8; 32], index: u32, ondex: u32) -> bool {
+        self.rotation_said_qb64 == said_qb64
+            && bool::from(self.payload_blake3_256.ct_eq(payload_digest))
+            && self.index == index
+            && self.ondex == ondex
+    }
+}
+
 struct StagedRotationSlot {
     command_id: RotationCommandId,
     aid_qb64: String,
@@ -614,7 +683,7 @@ struct StagedRotationSlot {
     staged_next_next: SoftwareKeyPair,
     next_key_commitment: Digest<'static>,
     ticket: PromotionTicket,
-    signed_rotation_said_qb64: Option<String>,
+    signed_latch: Option<SignedRotationLatch>,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
@@ -627,7 +696,7 @@ struct StagedCheckpoint {
     next_key_algorithm: KeyAlgorithm,
     staged_verifying_key_qb64: String,
     ticket: PromotionTicket,
-    signed_rotation_said_qb64: Option<String>,
+    signed_latch: Option<SignedRotationLatch>,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
@@ -635,6 +704,10 @@ struct StagedCheckpoint {
 struct PromotedRecord {
     command_id: RotationCommandId,
     aid_qb64: String,
+    prior_said_qb64: String,
+    next_sn: u128,
+    prior_active_generation: u64,
+    next_key_algorithm: KeyAlgorithm,
     rotation_said_qb64: String,
     ticket: PromotionTicket,
 }
@@ -644,6 +717,10 @@ struct PromotedRecord {
 struct AbandonedRecord {
     command_id: RotationCommandId,
     aid_qb64: String,
+    prior_said_qb64: String,
+    next_sn: u128,
+    active_generation: u64,
+    next_key_algorithm: KeyAlgorithm,
     ticket: PromotionTicket,
 }
 
@@ -782,7 +859,7 @@ impl SoftwareCustody {
             next_key_algorithm: slot.next_key_algorithm,
             staged_verifying_key_qb64: slot.staged_next_next.verifying_key.to_qb64(),
             ticket: slot.ticket.clone(),
-            signed_rotation_said_qb64: slot.signed_rotation_said_qb64.clone(),
+            signed_latch: slot.signed_latch.clone(),
         });
         SoftwareCustodyCheckpoint {
             active_generation: self.active_generation,
@@ -797,16 +874,17 @@ impl SoftwareCustody {
     }
 
     /// Reconstruct a [`SoftwareCustody`] instance from `derivation_seed` and a non-secret
-    /// [`SoftwareCustodyCheckpoint`], verifying that re-derived public verifying keys and
-    /// staged promotion ticket MACs match the checkpoint.
+    /// [`SoftwareCustodyCheckpoint`], verifying that re-derived public verifying keys,
+    /// cross-field invariants, and all ticket MACs match the checkpoint.
     ///
     /// # Errors
-    /// Returns [`CustodyError::InvalidCheckpoint`] if the seed, public keys, or staged ticket
-    /// disagree with the checkpoint.
+    /// Returns [`CustodyError::InvalidCheckpoint`] if the seed, public keys, invariants,
+    /// or authenticated tickets disagree with the checkpoint.
     pub fn resume(
         derivation_seed: SecretSeed,
         checkpoint: &SoftwareCustodyCheckpoint,
     ) -> Result<Self, CustodyError> {
+        validate_checkpoint_invariants(&derivation_seed, checkpoint)?;
         let active = resume_active_slot(&derivation_seed, checkpoint)?;
         let next_gen = checkpoint
             .active_generation
@@ -833,6 +911,97 @@ impl SoftwareCustody {
             staged,
             last_promoted: checkpoint.last_promoted.clone(),
             last_abandoned: checkpoint.last_abandoned.clone(),
+        })
+    }
+
+    /// Reconstruct a [`SoftwareCustody`] instance originally initialized via
+    /// [`SoftwareCustody::for_recovery`] (where one key slot holds an external reserve
+    /// recovery keypair rather than a key derived from `derivation_seed`).
+    ///
+    /// Supports both mid-recovery restarts (`RecoveryPending`: `external_key` supplies `next`)
+    /// and post-recovery restarts (`Available`: `external_key` supplies `active`, while `next`
+    /// is re-derived from `derivation_seed` at `active_generation + 1`).
+    ///
+    /// # Errors
+    /// Returns [`CustodyError::NonTransferableKey`] if `external_key` is non-transferable,
+    /// or [`CustodyError::InvalidCheckpoint`] if public keys, invariants, or ticket MACs mismatch.
+    pub fn resume_with_external_key(
+        derivation_seed: SecretSeed,
+        external_key: SoftwareKeyPair,
+        checkpoint: &SoftwareCustodyCheckpoint,
+    ) -> Result<Self, CustodyError> {
+        if external_key.transferability != KeyTransferability::Transferable {
+            return Err(CustodyError::NonTransferableKey);
+        }
+        validate_checkpoint_invariants(&derivation_seed, checkpoint)?;
+        let (active, next) = match (
+            checkpoint.active_algorithm,
+            &checkpoint.active_verifying_key_qb64,
+        ) {
+            (None, None) => {
+                if external_key.algorithm != checkpoint.next_algorithm
+                    || external_key.verifying_key.to_qb64() != checkpoint.next_verifying_key_qb64
+                {
+                    return Err(CustodyError::InvalidCheckpoint);
+                }
+                (ActiveKeySlot::RecoveryPending, external_key)
+            }
+            (Some(active_algo), Some(expected_active_vk)) => {
+                if external_key.algorithm != active_algo
+                    || &external_key.verifying_key.to_qb64() != expected_active_vk
+                {
+                    return Err(CustodyError::InvalidCheckpoint);
+                }
+                let next_gen = checkpoint
+                    .active_generation
+                    .checked_add(1)
+                    .ok_or(CustodyError::GenerationOverflow)?;
+                let derived_next = derive_generation_keypair(
+                    &derivation_seed,
+                    next_gen,
+                    checkpoint.next_algorithm,
+                )?;
+                if derived_next.verifying_key.to_qb64() != checkpoint.next_verifying_key_qb64 {
+                    return Err(CustodyError::InvalidCheckpoint);
+                }
+                (ActiveKeySlot::Available(external_key), derived_next)
+            }
+            _ => return Err(CustodyError::InvalidCheckpoint),
+        };
+        let staged = match &checkpoint.staged {
+            Some(staged_cp) => Some(resume_staged_slot(
+                &derivation_seed,
+                checkpoint.active_generation,
+                staged_cp,
+            )?),
+            None => None,
+        };
+        Ok(Self {
+            active,
+            next,
+            derivation_seed,
+            active_generation: checkpoint.active_generation,
+            staged,
+            last_promoted: checkpoint.last_promoted.clone(),
+            last_abandoned: checkpoint.last_abandoned.clone(),
+        })
+    }
+
+    /// Inspect the currently staged rotation's abandonment metadata and promotion ticket, if any.
+    ///
+    /// Enables safe recovery via [`crate::abandon_orphaned_rotation`] when a process crashed
+    /// or signing was denied before [`crate::PendingRotation`] was persisted.
+    #[must_use]
+    pub fn staged_abandon_target(&self) -> Option<StagedAbandonTarget> {
+        let slot = self.staged.as_ref()?;
+        let aid = parse_identifier_qb64(&slot.aid_qb64)?;
+        let prior_said = parse_said_qb64(&slot.prior_said_qb64)?;
+        Some(StagedAbandonTarget {
+            command_id: slot.command_id,
+            aid,
+            prior_said,
+            next_sn: slot.next_sn,
+            promotion_ticket: slot.ticket.clone(),
         })
     }
 
@@ -919,12 +1088,14 @@ impl RotationCustody for SoftwareCustody {
         let prior_said_qb64 = order.prior_said.to_qb64();
         let ticket = compute_promotion_ticket(
             &self.derivation_seed,
-            order.command_id,
-            &aid_qb64,
-            &prior_said_qb64,
-            order.next_sn,
-            self.active_generation,
-            order.next_key_algorithm,
+            &TicketInputs {
+                command_id: order.command_id,
+                aid_qb64: &aid_qb64,
+                prior_said_qb64: &prior_said_qb64,
+                next_sn: order.next_sn,
+                active_generation: self.active_generation,
+                next_key_algorithm: order.next_key_algorithm,
+            },
         )?;
         let material = StagedKeyMaterial::new(
             self.next.verifying_key(),
@@ -940,7 +1111,7 @@ impl RotationCustody for SoftwareCustody {
             staged_next_next,
             next_key_commitment,
             ticket,
-            signed_rotation_said_qb64: None,
+            signed_latch: None,
         });
         Ok(material)
     }
@@ -959,16 +1130,25 @@ impl RotationCustody for SoftwareCustody {
         validate_rotation_body(slot, &self.next.verifying_key, rotation, order)?;
 
         let said_qb64 = order.rotation_said.to_qb64();
-        if let Some(latched_said) = &slot.signed_rotation_said_qb64 {
-            if latched_said != &said_qb64 {
-                return Err(CustodyError::ConflictingRotationPayload);
-            }
-        } else {
-            slot.signed_rotation_said_qb64 = Some(said_qb64);
+        let payload_digest = *blake3::hash(order.payload).as_bytes();
+        if let Some(latched) = &slot.signed_latch
+            && !latched.matches(&said_qb64, &payload_digest, order.index, order.ondex)
+        {
+            return Err(CustodyError::ConflictingRotationPayload);
         }
 
-        self.next
-            .sign_indexed(order.payload, order.index, Some(order.ondex))
+        let sig = self
+            .next
+            .sign_indexed(order.payload, order.index, Some(order.ondex))?;
+        if slot.signed_latch.is_none() {
+            slot.signed_latch = Some(SignedRotationLatch {
+                rotation_said_qb64: said_qb64,
+                payload_blake3_256: payload_digest,
+                index: order.index,
+                ondex: order.ondex,
+            });
+        }
+        Ok(sig)
     }
 
     fn promote_rotation(
@@ -977,8 +1157,8 @@ impl RotationCustody for SoftwareCustody {
     ) -> Result<PromotionReceipt, Self::Error> {
         if let Some(slot) = &self.staged {
             validate_promotion_order(slot, order)?;
-            let next_gen = self
-                .active_generation
+            let prior_active_generation = self.active_generation;
+            let next_gen = prior_active_generation
                 .checked_add(1)
                 .ok_or(CustodyError::GenerationOverflow)?;
             let Some(taken) = self.staged.take() else {
@@ -990,6 +1170,10 @@ impl RotationCustody for SoftwareCustody {
             self.last_promoted = Some(PromotedRecord {
                 command_id: taken.command_id,
                 aid_qb64: taken.aid_qb64,
+                prior_said_qb64: taken.prior_said_qb64,
+                next_sn: taken.next_sn,
+                prior_active_generation,
+                next_key_algorithm: taken.next_key_algorithm,
                 rotation_said_qb64: order.rotation_said.to_qb64(),
                 ticket: taken.ticket,
             });
@@ -1032,6 +1216,10 @@ impl RotationCustody for SoftwareCustody {
             self.last_abandoned = Some(AbandonedRecord {
                 command_id: taken.command_id,
                 aid_qb64: taken.aid_qb64,
+                prior_said_qb64: taken.prior_said_qb64,
+                next_sn: taken.next_sn,
+                active_generation: self.active_generation,
+                next_key_algorithm: taken.next_key_algorithm,
                 ticket: taken.ticket,
             });
             return Ok(AbandonReceipt::Abandoned);
@@ -1163,11 +1351,106 @@ fn validate_promotion_order(
     if &slot.ticket != order.promotion_ticket {
         return Err(CustodyError::TicketMismatch);
     }
-    let Some(latched_said) = &slot.signed_rotation_said_qb64 else {
+    let Some(latched) = &slot.signed_latch else {
         return Err(CustodyError::RotationNotSigned);
     };
-    if latched_said != &order.rotation_said.to_qb64() {
+    if latched.rotation_said_qb64 != order.rotation_said.to_qb64() {
         return Err(CustodyError::ConflictingRotationPayload);
+    }
+    Ok(())
+}
+
+fn validate_checkpoint_invariants(
+    derivation_seed: &SecretSeed,
+    checkpoint: &SoftwareCustodyCheckpoint,
+) -> Result<(), CustodyError> {
+    if checkpoint.active_algorithm.is_none()
+        && checkpoint.active_verifying_key_qb64.is_none()
+        && checkpoint.active_generation > MAX_PREPARABLE_GENERATION
+    {
+        return Err(CustodyError::InvalidCheckpoint);
+    }
+    if let Some(promoted) = &checkpoint.last_promoted {
+        validate_promoted_record(derivation_seed, checkpoint.active_generation, promoted)?;
+    }
+    if let Some(abandoned) = &checkpoint.last_abandoned {
+        validate_abandoned_record(derivation_seed, checkpoint.active_generation, abandoned)?;
+    }
+    validate_disjoint_checkpoint_commands(checkpoint)
+}
+
+fn validate_promoted_record(
+    derivation_seed: &SecretSeed,
+    active_generation: u64,
+    promoted: &PromotedRecord,
+) -> Result<(), CustodyError> {
+    if promoted.prior_active_generation >= active_generation
+        || parse_said_qb64(&promoted.rotation_said_qb64).is_none()
+    {
+        return Err(CustodyError::InvalidCheckpoint);
+    }
+    let expected = compute_promotion_ticket(
+        derivation_seed,
+        &TicketInputs {
+            command_id: promoted.command_id,
+            aid_qb64: &promoted.aid_qb64,
+            prior_said_qb64: &promoted.prior_said_qb64,
+            next_sn: promoted.next_sn,
+            active_generation: promoted.prior_active_generation,
+            next_key_algorithm: promoted.next_key_algorithm,
+        },
+    )?;
+    if expected != promoted.ticket {
+        return Err(CustodyError::InvalidCheckpoint);
+    }
+    Ok(())
+}
+
+fn validate_abandoned_record(
+    derivation_seed: &SecretSeed,
+    active_generation: u64,
+    abandoned: &AbandonedRecord,
+) -> Result<(), CustodyError> {
+    if abandoned.active_generation > active_generation {
+        return Err(CustodyError::InvalidCheckpoint);
+    }
+    let expected = compute_promotion_ticket(
+        derivation_seed,
+        &TicketInputs {
+            command_id: abandoned.command_id,
+            aid_qb64: &abandoned.aid_qb64,
+            prior_said_qb64: &abandoned.prior_said_qb64,
+            next_sn: abandoned.next_sn,
+            active_generation: abandoned.active_generation,
+            next_key_algorithm: abandoned.next_key_algorithm,
+        },
+    )?;
+    if expected != abandoned.ticket {
+        return Err(CustodyError::InvalidCheckpoint);
+    }
+    Ok(())
+}
+
+fn validate_disjoint_checkpoint_commands(
+    checkpoint: &SoftwareCustodyCheckpoint,
+) -> Result<(), CustodyError> {
+    let staged_id = checkpoint.staged.as_ref().map(|s| s.command_id);
+    let promoted_id = checkpoint.last_promoted.as_ref().map(|p| p.command_id);
+    let abandoned_id = checkpoint.last_abandoned.as_ref().map(|a| a.command_id);
+    if let (Some(s), Some(p)) = (staged_id, promoted_id)
+        && s == p
+    {
+        return Err(CustodyError::InvalidCheckpoint);
+    }
+    if let (Some(s), Some(a)) = (staged_id, abandoned_id)
+        && s == a
+    {
+        return Err(CustodyError::InvalidCheckpoint);
+    }
+    if let (Some(p), Some(a)) = (promoted_id, abandoned_id)
+        && p == a
+    {
+        return Err(CustodyError::InvalidCheckpoint);
     }
     Ok(())
 }
@@ -1201,6 +1484,11 @@ fn resume_staged_slot(
     if active_generation > MAX_PREPARABLE_GENERATION {
         return Err(CustodyError::GenerationOverflow);
     }
+    if let Some(latch) = &staged_cp.signed_latch
+        && parse_said_qb64(&latch.rotation_said_qb64).is_none()
+    {
+        return Err(CustodyError::InvalidCheckpoint);
+    }
     let staged_next_next = derive_generation_keypair(
         derivation_seed,
         active_generation + 2,
@@ -1211,12 +1499,14 @@ fn resume_staged_slot(
     }
     let expected_ticket = compute_promotion_ticket(
         derivation_seed,
-        staged_cp.command_id,
-        &staged_cp.aid_qb64,
-        &staged_cp.prior_said_qb64,
-        staged_cp.next_sn,
-        active_generation,
-        staged_cp.next_key_algorithm,
+        &TicketInputs {
+            command_id: staged_cp.command_id,
+            aid_qb64: &staged_cp.aid_qb64,
+            prior_said_qb64: &staged_cp.prior_said_qb64,
+            next_sn: staged_cp.next_sn,
+            active_generation,
+            next_key_algorithm: staged_cp.next_key_algorithm,
+        },
     )?;
     if expected_ticket != staged_cp.ticket {
         return Err(CustodyError::InvalidCheckpoint);
@@ -1231,8 +1521,17 @@ fn resume_staged_slot(
         staged_next_next,
         next_key_commitment,
         ticket: staged_cp.ticket.clone(),
-        signed_rotation_said_qb64: staged_cp.signed_rotation_said_qb64.clone(),
+        signed_latch: staged_cp.signed_latch.clone(),
     })
+}
+
+struct TicketInputs<'a> {
+    command_id: RotationCommandId,
+    aid_qb64: &'a str,
+    prior_said_qb64: &'a str,
+    next_sn: u128,
+    active_generation: u64,
+    next_key_algorithm: KeyAlgorithm,
 }
 
 fn derive_generation_keypair(
@@ -1241,7 +1540,7 @@ fn derive_generation_keypair(
     algorithm: KeyAlgorithm,
 ) -> Result<SoftwareKeyPair, CustodyError> {
     for counter in 0..MAX_P256_DERIVATION_ATTEMPTS {
-        let mut raw = derive_candidate_seed(derivation_seed, generation, algorithm, counter)?;
+        let mut raw = derive_candidate_seed(derivation_seed, generation, algorithm, counter);
         let Ok(seed) = SecretSeed::from_bytes(&mut raw) else {
             continue;
         };
@@ -1259,36 +1558,34 @@ fn derive_candidate_seed(
     generation: u64,
     algorithm: KeyAlgorithm,
     counter: u32,
-) -> Result<Zeroizing<[u8; 32]>, CustodyError> {
-    let mut hasher = Zeroizing::new(blake3::Hasher::new_keyed(derivation_seed.expose()?));
+) -> Zeroizing<[u8; 32]> {
+    let mut hasher = Zeroizing::new(blake3::Hasher::new_keyed(derivation_seed.expose()));
     hasher.update(GEN_DERIVATION_DOMAIN);
     hasher.update(&generation.to_le_bytes());
     hasher.update(&[algorithm.domain_tag()]);
     hasher.update(&counter.to_le_bytes());
-    Ok(Zeroizing::new(*hasher.finalize().as_bytes()))
+    let mut out = Zeroizing::new([0u8; 32]);
+    Zeroizing::new(hasher.finalize_xof()).fill(&mut *out);
+    out
 }
 
 fn compute_promotion_ticket(
     derivation_seed: &SecretSeed,
-    command_id: RotationCommandId,
-    aid_qb64: &str,
-    prior_said_qb64: &str,
-    next_sn: u128,
-    active_generation: u64,
-    next_key_algorithm: KeyAlgorithm,
+    inputs: &TicketInputs<'_>,
 ) -> Result<PromotionTicket, CustodyError> {
-    let mut key_hasher = Zeroizing::new(blake3::Hasher::new_keyed(derivation_seed.expose()?));
+    let mut key_hasher = Zeroizing::new(blake3::Hasher::new_keyed(derivation_seed.expose()));
     key_hasher.update(TICKET_KEY_DOMAIN);
-    let ticket_key = Zeroizing::new(*key_hasher.finalize().as_bytes());
+    let mut ticket_key = Zeroizing::new([0u8; 32]);
+    Zeroizing::new(key_hasher.finalize_xof()).fill(&mut *ticket_key);
 
     let mut mac_hasher = Zeroizing::new(blake3::Hasher::new_keyed(&ticket_key));
     mac_hasher.update(TICKET_MAC_DOMAIN);
-    mac_hasher.update(command_id.as_bytes());
-    update_len_prefixed(&mut mac_hasher, aid_qb64.as_bytes());
-    update_len_prefixed(&mut mac_hasher, prior_said_qb64.as_bytes());
-    mac_hasher.update(&next_sn.to_le_bytes());
-    mac_hasher.update(&active_generation.to_le_bytes());
-    mac_hasher.update(&[next_key_algorithm.domain_tag()]);
+    mac_hasher.update(inputs.command_id.as_bytes());
+    update_len_prefixed(&mut mac_hasher, inputs.aid_qb64.as_bytes());
+    update_len_prefixed(&mut mac_hasher, inputs.prior_said_qb64.as_bytes());
+    mac_hasher.update(&inputs.next_sn.to_le_bytes());
+    mac_hasher.update(&inputs.active_generation.to_le_bytes());
+    mac_hasher.update(&[inputs.next_key_algorithm.domain_tag()]);
     let tag = mac_hasher.finalize();
     PromotionTicket::new(tag.as_bytes().to_vec())
 }
@@ -1297,4 +1594,18 @@ fn update_len_prefixed(hasher: &mut blake3::Hasher, field: &[u8]) {
     let len = u64::try_from(field.len()).unwrap_or(u64::MAX);
     hasher.update(&len.to_le_bytes());
     hasher.update(field);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::HeapSeed;
+    use alloc::boxed::Box;
+    use zeroize::Zeroize;
+
+    #[test]
+    fn heap_seed_zeroize_clears_buffer() {
+        let mut seed = HeapSeed(Box::new([0xA5u8; 32]));
+        seed.zeroize();
+        assert_eq!(*seed.0, [0u8; 32]);
+    }
 }

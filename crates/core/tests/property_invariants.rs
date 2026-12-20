@@ -219,9 +219,11 @@ fn crash_and_rehydrate(harness: &mut E2eHarness) -> Result<(), TestCaseError> {
     let Ok(resumed) = SoftwareCustody::resume(seed, &cp) else {
         return Err(TestCaseError::fail("resume"));
     };
-    let Ok(rehyd) =
-        ControllerLedger::rehydrate(&harness.kel, pending_copy, harness.ctrl.last_promoted())
-    else {
+    let Ok(rehyd) = ControllerLedger::rehydrate(
+        &harness.kel,
+        pending_copy,
+        harness.ctrl.last_promoted().cloned(),
+    ) else {
         return Err(TestCaseError::fail("rehydrate"));
     };
     harness.custody = resumed;
@@ -292,7 +294,8 @@ fn step_e2e_op(harness: &mut E2eHarness, op: EndToEndOp) -> Result<(), TestCaseE
                 };
                 harness.kel = verified;
                 harness.stream = next_stream;
-                prop_assert!(harness.ctrl.observe_kel(&harness.kel).is_ok());
+                let observed = harness.ctrl.observe_kel(&harness.kel);
+                prop_assert!(observed.is_ok());
             }
         }
         EndToEndOp::CrashAndRehydrate => crash_and_rehydrate(harness)?,

@@ -31,6 +31,12 @@ pub enum FrameValidationError {
     /// Parsed event was not a rotation (`rot` or `drt`).
     #[error("pending rotation frame must contain a rot or drt event")]
     WrongEventKind,
+    /// Rotation event carried sequence number `0`, which is invalid for `rot`/`drt`.
+    #[error("pending rotation event sequence number must be at least 1")]
+    ZeroRotationSequence,
+    /// Rotation event carried a non-transferable prefix or verifying key.
+    #[error("pending rotation prefix and signing keys must be transferable")]
+    NonTransferableRotation,
     /// Rotation command identifier was all-zero.
     #[error("rotation command identifier must not be all-zero")]
     ZeroCommandId,
@@ -278,6 +284,9 @@ pub enum ControllerError<E: core::error::Error> {
     /// Signer's current verifying key is not an active signing key in the verified KEL.
     #[error("signer current verifying key is not active in the verified KEL")]
     SignerKeyNotActive,
+    /// Single active signer key does not satisfy the verified KEL's current signing threshold.
+    #[error("signer key does not satisfy the verified KEL current signing threshold")]
+    SigningThresholdUnsatisfied,
     /// Custody's exposed pre-rotated key does not open any commitment in the verified KEL's `n`.
     #[error("staged verifying key does not match any prior next-key commitment in verified KEL")]
     PreRotationCommitmentMismatch,

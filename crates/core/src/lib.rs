@@ -16,29 +16,31 @@ mod error;
 mod rotation;
 
 use alloc::vec::Vec;
-use cesr::core::matter::code::DigestCode;
+use cesr::core::matter::builder::MatterBuilder;
+use cesr::core::matter::code::{DigestCode, VerKeyCode};
 use cesr::crypto::{DigestError, digest};
 use keri_codec::{EventMessage, MessageLimits};
-use keri_events::{Digest, VerifyingKey};
+use keri_events::{BasicPrefix, Digest, Identifier, Said, VerifyingKey};
 use selo_verify::{DEFAULT_MESSAGE_LIMITS, MAX_WIRE_FRAME_BYTES};
 use serde::{Deserialize, Deserializer, Serialize, de};
 use subtle::ConstantTimeEq;
 
 pub use controller::{
     AnchoredInteraction, ControllerLedger, DelegatedInception, InceptedIdentity, InceptionConfig,
-    NextKeyStrategy, RotationPlan, abandon_rotation, delegate_incept, finalize_rotation, incept,
-    interact, prepare_rotation,
+    NextKeyStrategy, RotationPlan, abandon_orphaned_rotation, abandon_rotation, delegate_incept,
+    finalize_rotation, incept, interact, prepare_rotation,
 };
 pub use custody::{
     AbandonOrder, AbandonReceipt, CustodyPhase, KeyAlgorithm, KeyTransferability, PromotionOrder,
     PromotionReceipt, PromotionTicket, RotationCustody, SecretSeed, SignStagedOrder, Signer,
     SoftwareCustody, SoftwareCustodyCheckpoint, SoftwareKeyPair, StageRotationOrder,
-    StagedKeyMaterial,
+    StagedAbandonTarget, StagedKeyMaterial,
 };
 pub use error::{ControllerError, CustodyError, FrameValidationError, RotationTransitionError};
 pub use rotation::{
-    FinalizedRotation, KelCommitProof, LastPromotedRotation, PendingRotation, PrepareOutcome,
-    RotationCommandId, RotationKind, RotationLedger, RotationPhase,
+    FinalizedRotation, KelCommitProof, LastPromotedRotation, LedgerPromotionRecord,
+    PendingRotation, PrepareOutcome, RotationCommandId, RotationKind, RotationLedger,
+    RotationPhase,
 };
 
 /// Maximum length in bytes of an opaque device-scoped [`PromotionTicket`].
@@ -158,6 +160,35 @@ pub fn verify_pre_rotation_commitment(
     } else {
         Ok(CommitmentMatch::Mismatched)
     }
+}
+
+pub(crate) fn parse_said_qb64(qb64: &str) -> Option<Said<'static>> {
+    let matter = MatterBuilder::new()
+        .from_qualified_base64(qb64.as_bytes())
+        .ok()?;
+    if matter.to_qb64() != qb64 {
+        return None;
+    }
+    let narrowed = matter.narrow::<DigestCode>().ok()?;
+    Some(Said::from_matter(narrowed.into_static()))
+}
+
+pub(crate) fn parse_identifier_qb64(qb64: &str) -> Option<Identifier<'static>> {
+    let matter = MatterBuilder::new()
+        .from_qualified_base64(qb64.as_bytes())
+        .ok()?;
+    if matter.to_qb64() != qb64 {
+        return None;
+    }
+    if let Ok(digest_matter) = matter.clone().narrow::<DigestCode>() {
+        return Some(Identifier::SelfAddressing(Said::from_matter(
+            digest_matter.into_static(),
+        )));
+    }
+    let verkey_matter = matter.narrow::<VerKeyCode>().ok()?;
+    Some(Identifier::Basic(BasicPrefix::from_matter(
+        verkey_matter.into_static(),
+    )))
 }
 
 #[cfg(test)]

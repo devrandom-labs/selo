@@ -1,6 +1,7 @@
 //! Crash-safe 2-phase rotation state machine kernel (`RotationLedger`),
 //! validated [`PendingRotation`] wire records, and Kani bounded proofs.
 
+use alloc::string::String;
 use cesr::core::matter::code::DigestCode;
 use cesr::core::primitives::Number;
 use keri::Authority;
@@ -10,9 +11,9 @@ use selo_verify::DEFAULT_MESSAGE_LIMITS;
 use serde::{Deserialize, Deserializer, Serialize, Serializer, de};
 use subtle::ConstantTimeEq;
 
-use crate::CesrFrame;
 use crate::custody::{PromotionReceipt, PromotionTicket};
 use crate::error::{FrameValidationError, RotationTransitionError};
+use crate::{CesrFrame, parse_said_qb64};
 
 /// Maximum active key generation that can still stage a fresh `g + 2` pre-rotated key.
 pub(crate) const MAX_PREPARABLE_GENERATION: u64 = u64::MAX - 2;
@@ -97,16 +98,16 @@ pub enum RotationPhase {
     },
 }
 
-/// Durable idempotency record of the most recently finalized rotation promotion.
+/// Compact, heap-free, `Copy` promotion record held inside [`RotationLedger`].
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
-pub struct LastPromotedRotation {
+pub struct LedgerPromotionRecord {
     command_id: RotationCommandId,
     promoted_generation: u64,
     committed_sn: u128,
 }
 
-impl LastPromotedRotation {
-    /// Construct a durable record of a finalized rotation promotion.
+impl LedgerPromotionRecord {
+    /// Construct a compact ledger promotion record.
     #[must_use]
     pub const fn new(
         command_id: RotationCommandId,
@@ -139,6 +140,97 @@ impl LastPromotedRotation {
     }
 }
 
+/// Durable SAID-bound idempotency record of the most recently finalized rotation promotion.
+///
+/// Binds `(command_id, promoted_generation, committed_sn, rotation_said)` so restart
+/// rehydration refuses to adopt a competing/superseded rotation at the same sequence number.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct LastPromotedRotation {
+    record: LedgerPromotionRecord,
+    rotation_said: Said<'static>,
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct LastPromotedRotationWire {
+    command_id: RotationCommandId,
+    promoted_generation: u64,
+    committed_sn: u128,
+    rotation_said: String,
+}
+
+impl LastPromotedRotation {
+    /// Construct a durable SAID-bound record of a finalized rotation promotion.
+    #[must_use]
+    pub const fn new(
+        command_id: RotationCommandId,
+        promoted_generation: u64,
+        committed_sn: u128,
+        rotation_said: Said<'static>,
+    ) -> Self {
+        Self {
+            record: LedgerPromotionRecord::new(command_id, promoted_generation, committed_sn),
+            rotation_said,
+        }
+    }
+
+    /// Stable command identifier of the promoted rotation.
+    #[must_use]
+    pub const fn command_id(&self) -> RotationCommandId {
+        self.record.command_id
+    }
+
+    /// Active key generation reached by this promotion.
+    #[must_use]
+    pub const fn promoted_generation(&self) -> u64 {
+        self.record.promoted_generation
+    }
+
+    /// Sequence number at which the promoted rotation committed in the KEL.
+    #[must_use]
+    pub const fn committed_sn(&self) -> u128 {
+        self.record.committed_sn
+    }
+
+    /// Canonical committed rotation event SAID (`d`).
+    #[must_use]
+    pub const fn rotation_said(&self) -> &Said<'static> {
+        &self.rotation_said
+    }
+
+    /// Compact `Copy` ledger view for [`RotationLedger::from_parts`].
+    #[must_use]
+    pub const fn ledger_record(&self) -> LedgerPromotionRecord {
+        self.record
+    }
+}
+
+impl Serialize for LastPromotedRotation {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        let wire = LastPromotedRotationWire {
+            command_id: self.record.command_id,
+            promoted_generation: self.record.promoted_generation,
+            committed_sn: self.record.committed_sn,
+            rotation_said: self.rotation_said.to_qb64(),
+        };
+        wire.serialize(serializer)
+    }
+}
+
+impl<'de> Deserialize<'de> for LastPromotedRotation {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let wire = LastPromotedRotationWire::deserialize(deserializer)?;
+        let rotation_said = parse_said_qb64(&wire.rotation_said)
+            .ok_or_else(|| de::Error::custom("invalid CESR rotation_said"))?;
+        Ok(Self::new(
+            wire.command_id,
+            wire.promoted_generation,
+            wire.committed_sn,
+            rotation_said,
+        ))
+    }
+}
+
 /// Outcome of calling [`RotationLedger::prepare`].
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum PrepareOutcome {
@@ -153,9 +245,15 @@ pub enum PrepareOutcome {
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct RotationLedger {
     phase: RotationPhase,
-    last_promoted: Option<LastPromotedRotation>,
+    last_promoted: Option<LedgerPromotionRecord>,
     last_abandoned: Option<RotationCommandId>,
 }
+
+const _: () = assert!(!core::mem::needs_drop::<RotationLedger>());
+const _: () = assert!(!core::mem::needs_drop::<RotationTransitionError>());
+const _: () = assert!(!core::mem::needs_drop::<LedgerPromotionRecord>());
+const _: () = assert!(!core::mem::needs_drop::<RotationCommandId>());
+const _: () = assert!(!core::mem::needs_drop::<PromotionReceipt>());
 
 impl RotationLedger {
     /// Initial idle ledger immediately after inception (`active_generation = 0`, `committed_sn = 0`).
@@ -178,12 +276,14 @@ impl RotationLedger {
     /// - `last_promoted` (when present) must have `promoted_generation >= 1`,
     ///   `promoted_generation <= active_generation`, `committed_sn >= 1`,
     ///   `last_promoted.committed_sn <= phase.committed_sn`, and must not equal a `Prepared` `command_id`.
+    /// - `last_abandoned` (when present) must be distinct from any `Prepared` or `last_promoted` `command_id`.
     ///
     /// # Errors
     /// Returns [`RotationTransitionError::InvalidLedgerInvariant`] if any invariant fails.
     pub fn from_parts(
         phase: RotationPhase,
-        last_promoted: Option<LastPromotedRotation>,
+        last_promoted: Option<LedgerPromotionRecord>,
+        last_abandoned: Option<RotationCommandId>,
     ) -> Result<Self, RotationTransitionError> {
         let (active_generation, committed_sn) = match phase {
             RotationPhase::Idle {
@@ -196,14 +296,13 @@ impl RotationLedger {
                 command_id,
                 next_sn,
             } => {
-                if active_generation > MAX_PREPARABLE_GENERATION {
+                if active_generation > MAX_PREPARABLE_GENERATION
+                    || committed_sn.checked_add(1) != Some(next_sn)
+                {
                     return Err(RotationTransitionError::InvalidLedgerInvariant);
                 }
-                if committed_sn.checked_add(1) != Some(next_sn) {
-                    return Err(RotationTransitionError::InvalidLedgerInvariant);
-                }
-                if let Some(promoted) = last_promoted
-                    && promoted.command_id == command_id
+                if last_promoted.is_some_and(|p| p.command_id == command_id)
+                    || last_abandoned.is_some_and(|a| a == command_id)
                 {
                     return Err(RotationTransitionError::InvalidLedgerInvariant);
                 }
@@ -211,19 +310,23 @@ impl RotationLedger {
             }
         };
 
-        if let Some(promoted) = last_promoted
-            && (promoted.promoted_generation == 0
+        if let Some(promoted) = last_promoted {
+            if promoted.promoted_generation == 0
                 || promoted.promoted_generation > active_generation
                 || promoted.committed_sn == 0
-                || promoted.committed_sn > committed_sn)
-        {
-            return Err(RotationTransitionError::InvalidLedgerInvariant);
+                || promoted.committed_sn > committed_sn
+            {
+                return Err(RotationTransitionError::InvalidLedgerInvariant);
+            }
+            if last_abandoned.is_some_and(|a| a == promoted.command_id) {
+                return Err(RotationTransitionError::InvalidLedgerInvariant);
+            }
         }
 
         Ok(Self {
             phase,
             last_promoted,
-            last_abandoned: None,
+            last_abandoned,
         })
     }
 
@@ -255,10 +358,16 @@ impl RotationLedger {
         }
     }
 
-    /// Durable idempotency record of the last finalized rotation, if any.
+    /// Compact durable idempotency record of the last finalized rotation, if any.
     #[must_use]
-    pub const fn last_promoted(&self) -> Option<LastPromotedRotation> {
+    pub const fn last_promoted(&self) -> Option<LedgerPromotionRecord> {
         self.last_promoted
+    }
+
+    /// Command identifier of the most recently abandoned rotation, if any.
+    #[must_use]
+    pub const fn last_abandoned(&self) -> Option<RotationCommandId> {
+        self.last_abandoned
     }
 
     /// Prepare a new rotation at `requested_next_sn` without advancing `active_generation`.
@@ -359,7 +468,7 @@ impl RotationLedger {
                     active_generation: next_generation,
                     committed_sn: next_sn,
                 };
-                self.last_promoted = Some(LastPromotedRotation {
+                self.last_promoted = Some(LedgerPromotionRecord {
                     command_id,
                     promoted_generation: next_generation,
                     committed_sn: next_sn,
@@ -502,6 +611,18 @@ impl PendingRotation {
             return Err(FrameValidationError::TrailingBytes);
         }
         let parsed = extract_rotation(message.event())?;
+        if parsed.event.sn().value() == 0 {
+            return Err(FrameValidationError::ZeroRotationSequence);
+        }
+        if !parsed.event.prefix().is_transferable()
+            || parsed
+                .event
+                .keys()
+                .iter()
+                .any(|vk| !vk.as_matter().code().is_transferable())
+        {
+            return Err(FrameValidationError::NonTransferableRotation);
+        }
         validate_rotation_next_keys(parsed.event)?;
         Authority::new(parsed.event.keys(), parsed.event.threshold())
             .verify(message.body(), message.sigs())
@@ -652,7 +773,7 @@ pub struct FinalizedRotation {
 #[cfg(kani)]
 mod kani_proofs {
     use super::{
-        KelCommitProof, LastPromotedRotation, MAX_PREPARABLE_GENERATION, PrepareOutcome,
+        KelCommitProof, LedgerPromotionRecord, MAX_PREPARABLE_GENERATION, PrepareOutcome,
         RotationCommandId, RotationLedger, RotationPhase, RotationTransitionError,
     };
     use crate::custody::PromotionReceipt;
@@ -692,7 +813,17 @@ mod kani_proofs {
             let sn: u128 = kani::any();
             kani::assume(promoted_gen >= 1 && promoted_gen <= active_generation);
             kani::assume(sn >= 1 && sn <= committed_sn);
-            Some(LastPromotedRotation::new(cmd, promoted_gen, sn))
+            Some(LedgerPromotionRecord::new(cmd, promoted_gen, sn))
+        } else {
+            None
+        };
+        let has_abandoned: bool = kani::any();
+        let last_abandoned = if has_abandoned {
+            let cmd = any_command_id();
+            if let Some(promoted) = last_promoted {
+                kani::assume(cmd != promoted.command_id());
+            }
+            Some(cmd)
         } else {
             None
         };
@@ -702,6 +833,7 @@ mod kani_proofs {
                 committed_sn,
             },
             last_promoted,
+            last_abandoned,
         ) {
             Ok(ledger) => ledger,
             Err(_) => unreachable!(),
@@ -723,7 +855,18 @@ mod kani_proofs {
             kani::assume(cmd != pending_cmd);
             kani::assume(promoted_gen >= 1 && promoted_gen <= active_generation);
             kani::assume(sn >= 1 && sn <= committed_sn);
-            Some(LastPromotedRotation::new(cmd, promoted_gen, sn))
+            Some(LedgerPromotionRecord::new(cmd, promoted_gen, sn))
+        } else {
+            None
+        };
+        let has_abandoned: bool = kani::any();
+        let last_abandoned = if has_abandoned {
+            let cmd = any_command_id();
+            kani::assume(cmd != pending_cmd);
+            if let Some(promoted) = last_promoted {
+                kani::assume(cmd != promoted.command_id());
+            }
+            Some(cmd)
         } else {
             None
         };
@@ -735,6 +878,7 @@ mod kani_proofs {
                 next_sn,
             },
             last_promoted,
+            last_abandoned,
         ) {
             Ok(ledger) => PreparedFixture {
                 ledger,
@@ -761,23 +905,22 @@ mod kani_proofs {
 
         let other_cmd = any_command_id();
         let other_sn: u128 = kani::any();
+        let prep_result = ledger.prepare(other_cmd, other_sn);
         if other_cmd != pending_cmd || other_sn != next_sn {
             assert_eq!(
-                ledger.prepare(other_cmd, other_sn),
+                prep_result,
                 Err(RotationTransitionError::PendingRotationConflict)
             );
             assert_eq!(ledger, snapshot);
         } else {
-            assert_eq!(
-                ledger.prepare(other_cmd, other_sn),
-                Ok(PrepareOutcome::IdempotentReplay)
-            );
+            assert_eq!(prep_result, Ok(PrepareOutcome::IdempotentReplay));
             assert_eq!(ledger, snapshot);
         }
 
         let ixn_sn: u128 = kani::any();
+        let ixn_result = ledger.record_verified_interaction(ixn_sn);
         assert_eq!(
-            ledger.record_verified_interaction(ixn_sn),
+            ixn_result,
             Err(RotationTransitionError::PendingRotationConflict)
         );
         assert_eq!(ledger, snapshot);
@@ -786,7 +929,8 @@ mod kani_proofs {
     }
 
     /// Proof 2: Active generation never increments without `KelCommitProof::Committed`,
-    /// exact matching `command_id`, and `kel_committed_sn == next_sn`.
+    /// exact matching `command_id`, and `kel_committed_sn == next_sn`, and never increments
+    /// from `Idle`.
     #[kani::proof]
     fn generation_never_advances_without_committed_kel_proof() {
         let PreparedFixture {
@@ -811,10 +955,27 @@ mod kani_proofs {
             assert_eq!(ledger, before);
             assert_eq!(ledger.active_generation(), active_gen);
         }
+
+        let mut idle_ledger = any_valid_idle_ledger();
+        let idle_before = idle_ledger;
+        let idle_cmd = any_command_id();
+        let idle_sn: u128 = kani::any();
+        let idle_proof = any_proof();
+        let idle_res = idle_ledger.finalize(idle_cmd, idle_sn, idle_proof);
+        assert_eq!(idle_ledger, idle_before);
+        if let Some(promoted) = idle_before.last_promoted()
+            && promoted.command_id() == idle_cmd
+            && idle_proof == KelCommitProof::Committed
+            && idle_sn >= promoted.committed_sn()
+        {
+            assert_eq!(idle_res, Ok(PromotionReceipt::AlreadyPromoted));
+        } else {
+            assert!(idle_res.is_err());
+        }
     }
 
-    /// Proof 3: Finalize replay is idempotent (no double-increment) and finalized command IDs
-    /// cannot be reused to start a new rotation.
+    /// Proof 3: Finalize replay is idempotent (no double-increment) across symbolic proof flags
+    /// and finalized command IDs cannot be reused to start a new rotation.
     #[kani::proof]
     fn finalize_replay_is_idempotent_and_command_id_is_single_use() {
         let PreparedFixture {
@@ -824,31 +985,24 @@ mod kani_proofs {
             next_sn,
             ..
         } = any_valid_prepared_ledger();
-        assert_eq!(
-            ledger.finalize(pending_cmd, next_sn, KelCommitProof::Committed),
-            Ok(PromotionReceipt::Promoted)
-        );
+        let first = ledger.finalize(pending_cmd, next_sn, KelCommitProof::Committed);
+        assert_eq!(first, Ok(PromotionReceipt::Promoted));
         assert_eq!(ledger.active_generation(), active_gen + 1);
 
         let replay_sn: u128 = kani::any();
-        if replay_sn >= next_sn {
-            assert_eq!(
-                ledger.finalize(pending_cmd, replay_sn, KelCommitProof::Committed),
-                Ok(PromotionReceipt::AlreadyPromoted)
-            );
+        let replay_proof = any_proof();
+        let replay = ledger.finalize(pending_cmd, replay_sn, replay_proof);
+        if replay_proof == KelCommitProof::Committed && replay_sn >= next_sn {
+            assert_eq!(replay, Ok(PromotionReceipt::AlreadyPromoted));
             assert_eq!(ledger.active_generation(), active_gen + 1);
         } else {
-            assert_eq!(
-                ledger.finalize(pending_cmd, replay_sn, KelCommitProof::Committed),
-                Err(RotationTransitionError::KelNotCommitted)
-            );
+            assert_eq!(replay, Err(RotationTransitionError::KelNotCommitted));
+            assert_eq!(ledger.active_generation(), active_gen + 1);
         }
 
         let reuse_sn: u128 = kani::any();
-        assert_eq!(
-            ledger.prepare(pending_cmd, reuse_sn),
-            Err(RotationTransitionError::CommandAlreadyFinalized)
-        );
+        let reuse = ledger.prepare(pending_cmd, reuse_sn);
+        assert_eq!(reuse, Err(RotationTransitionError::CommandAlreadyFinalized));
     }
 
     /// Proof 4: Abandonment restores exact prior `(active_generation, committed_sn)` when
@@ -883,14 +1037,13 @@ mod kani_proofs {
                 }
             );
             let reuse_sn: u128 = kani::any();
-            assert_eq!(
-                ledger.prepare(pending_cmd, reuse_sn),
-                Err(RotationTransitionError::CommandAlreadyAbandoned)
-            );
+            let reuse = ledger.prepare(pending_cmd, reuse_sn);
+            assert_eq!(reuse, Err(RotationTransitionError::CommandAlreadyAbandoned));
         }
     }
 
-    /// Proof 5: Checked arithmetic prevents overflow across the full `(u64, u128)` boundary space.
+    /// Proof 5: Checked arithmetic prevents overflow across `prepare`,
+    /// `record_verified_interaction`, and `finalize` over the full `(u64, u128)` boundary space.
     #[kani::proof]
     fn checked_arithmetic_prevents_overflow() {
         let mut ledger = any_valid_idle_ledger();
@@ -903,7 +1056,8 @@ mod kani_proofs {
             assert!(matches!(
                 prep,
                 Err(RotationTransitionError::SequenceOverflow
-                    | RotationTransitionError::CommandAlreadyFinalized)
+                    | RotationTransitionError::CommandAlreadyFinalized
+                    | RotationTransitionError::CommandAlreadyAbandoned)
             ));
             assert_eq!(ledger, before);
         } else if before.active_generation() > MAX_PREPARABLE_GENERATION {
@@ -911,12 +1065,27 @@ mod kani_proofs {
                 prep,
                 Err(RotationTransitionError::GenerationOverflow
                     | RotationTransitionError::SequenceMismatch { .. }
-                    | RotationTransitionError::CommandAlreadyFinalized)
+                    | RotationTransitionError::CommandAlreadyFinalized
+                    | RotationTransitionError::CommandAlreadyAbandoned)
             ));
             assert_eq!(ledger, before);
         } else if prep.is_ok() {
             assert_eq!(ledger.active_generation(), before.active_generation());
             assert_eq!(ledger.committed_sn(), before.committed_sn());
+            let fin = ledger.finalize(cmd, req_sn, KelCommitProof::Committed);
+            assert_eq!(fin, Ok(PromotionReceipt::Promoted));
+            assert_eq!(ledger.active_generation(), before.active_generation() + 1);
+        }
+
+        let mut ixn_ledger = before;
+        let ixn_sn: u128 = kani::any();
+        let ixn_res = ixn_ledger.record_verified_interaction(ixn_sn);
+        if before.committed_sn() == u128::MAX {
+            assert_eq!(ixn_res, Err(RotationTransitionError::SequenceOverflow));
+            assert_eq!(ixn_ledger, before);
+        } else if ixn_res.is_ok() {
+            assert_eq!(ixn_ledger.committed_sn(), before.committed_sn() + 1);
+            assert_eq!(ixn_ledger.active_generation(), before.active_generation());
         }
     }
 }

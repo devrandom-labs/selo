@@ -105,6 +105,20 @@ fn verify_recovery_rotation_from_reserve(
     let cmd3 = cmd_from_byte(3)?;
     let plan3 = RotationPlan::new(cmd3, KeyAlgorithm::Secp256r1);
     let pending3 = prepare_rotation(&mut recovered_ctrl, &mut recovery_custody, kel2, &plan3)?;
+
+    // Checkpoint and resume mid-recovery (`RecoveryPending` + `Staged`) using external recovery key.
+    let mid_rec_cp = recovery_custody.checkpoint();
+    assert!(matches!(
+        SoftwareCustody::resume(seed_from_byte(35)?, &mid_rec_cp),
+        Err(CustodyError::InvalidCheckpoint)
+    ));
+    let reserve2_reloaded = SoftwareKeyPair::from_seed(KeyAlgorithm::Ed25519, seed_from_byte(34)?)?;
+    let mut recovery_custody = SoftwareCustody::resume_with_external_key(
+        seed_from_byte(35)?,
+        reserve2_reloaded,
+        &mid_rec_cp,
+    )?;
+
     stream.extend_from_slice(pending3.rotation_frame().as_bytes());
     stream.extend_from_slice(&sign_witness_receipt(
         pending3.rotation_frame(),
@@ -114,9 +128,39 @@ fn verify_recovery_rotation_from_reserve(
     let kel3 = verifier().verify_kel_stream(stream)?;
     let fin3 = finalize_rotation(&mut recovered_ctrl, &mut recovery_custody, &kel3, cmd3)?;
     assert_eq!(fin3.active_generation, 3);
+
+    // Checkpoint and resume post-recovery (`Available` external active key + derived next key).
+    let post_rec_cp = recovery_custody.checkpoint();
+    let reserve2_post = SoftwareKeyPair::from_seed(KeyAlgorithm::Ed25519, seed_from_byte(34)?)?;
+    let mut recovery_custody = SoftwareCustody::resume_with_external_key(
+        seed_from_byte(35)?,
+        reserve2_post,
+        &post_rec_cp,
+    )?;
     let sig = recovery_custody.sign_indexed(b"recovered-ok", 0, Some(0))?;
     let vk = recovery_custody.current_verifying_key()?;
     verify(vk.as_matter(), b"recovered-ok", &sig)?;
+
+    // One further rotation moves both active and next onto `derivation_seed`, so plain `resume` works.
+    let cmd4 = cmd_from_byte(4)?;
+    let pending4 = prepare_rotation(
+        &mut recovered_ctrl,
+        &mut recovery_custody,
+        &kel3,
+        &RotationPlan::new(cmd4, KeyAlgorithm::Ed25519),
+    )?;
+    stream.extend_from_slice(pending4.rotation_frame().as_bytes());
+    stream.extend_from_slice(&sign_witness_receipt(
+        pending4.rotation_frame(),
+        witness_second_kp,
+        0,
+    )?);
+    let kel4 = verifier().verify_kel_stream(stream)?;
+    let fin4 = finalize_rotation(&mut recovered_ctrl, &mut recovery_custody, &kel4, cmd4)?;
+    assert_eq!(fin4.active_generation, 4);
+    let post_rot_cp = recovery_custody.checkpoint();
+    let resumed_plain = SoftwareCustody::resume(seed_from_byte(35)?, &post_rot_cp)?;
+    assert_eq!(resumed_plain.active_generation(), 4);
     Ok(())
 }
 
@@ -204,7 +248,7 @@ fn multi_rotation_algorithm_agility_witness_changes_and_reserve_key_ondex() -> T
     verify_recovery_rotation_from_reserve(
         &mut stream,
         &kel2,
-        controller.last_promoted(),
+        controller.last_promoted().cloned(),
         reserve2,
         &second_witness_kp,
     )

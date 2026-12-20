@@ -19,7 +19,7 @@ use selo_verify::VerifiedKel;
 
 use crate::custody::{
     AbandonOrder, AbandonReceipt, KeyAlgorithm, PromotionOrder, RotationCustody, SignStagedOrder,
-    Signer, StageRotationOrder, StagedKeyMaterial,
+    Signer, StageRotationOrder, StagedAbandonTarget, StagedKeyMaterial,
 };
 use crate::error::ControllerError;
 use crate::rotation::{
@@ -27,6 +27,7 @@ use crate::rotation::{
     RotationCommandId, RotationKind, RotationLedger, RotationPhase,
 };
 use crate::{CesrFrame, CommitmentMatch, verify_pre_rotation_commitment};
+use subtle::ConstantTimeEq;
 
 /// Configuration for incepting a transferable Root (`icp`) or Delegated (`dip`) AID.
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -204,11 +205,10 @@ pub struct ControllerLedger {
     aid: Identifier<'static>,
     delegator: Option<Identifier<'static>>,
     latest_said: Said<'static>,
-    last_est_sn: u128,
     last_est_said: Said<'static>,
     rotation_ledger: RotationLedger,
     pending_rotation: Option<PendingRotation>,
-    last_promoted_said: Option<Said<'static>>,
+    last_promoted: Option<LastPromotedRotation>,
 }
 
 impl ControllerLedger {
@@ -221,16 +221,15 @@ impl ControllerLedger {
             aid,
             delegator,
             latest_said: inception_said.clone(),
-            last_est_sn: 0,
             last_est_said: inception_said,
             rotation_ledger: RotationLedger::at_inception(),
             pending_rotation: None,
-            last_promoted_said: None,
+            last_promoted: None,
         }
     }
 
     /// Rehydrate a [`ControllerLedger`] across a restart from a verified KEL plus optional
-    /// durable `pending_rotation` and `last_promoted` records.
+    /// durable `pending_rotation` and SAID-bound `last_promoted` records.
     ///
     /// Supports both pre-KEL-commit crashes (where `verified_kel` is still at `pending.next_sn() - 1`)
     /// and post-KEL-commit crashes (where `verified_kel` already committed `pending` at
@@ -251,24 +250,13 @@ impl ControllerLedger {
         }
         let aid = state.prefix().clone().into_static();
         let delegator = state.delegator().cloned().map(Identifier::into_static);
-        let last_promoted_said = validate_last_promoted_in_kel(verified_kel, last_promoted)?;
+        validate_last_promoted_in_kel(verified_kel, last_promoted.as_ref())?;
 
         match pending_rotation {
-            None => rehydrate_idle(
-                verified_kel,
-                aid,
-                delegator,
-                last_promoted,
-                last_promoted_said,
-            ),
-            Some(pending) => rehydrate_prepared(
-                verified_kel,
-                aid,
-                delegator,
-                pending,
-                last_promoted,
-                last_promoted_said,
-            ),
+            None => rehydrate_idle(verified_kel, aid, delegator, last_promoted),
+            Some(pending) => {
+                rehydrate_prepared(verified_kel, aid, delegator, pending, last_promoted)
+            }
         }
     }
 
@@ -370,10 +358,10 @@ impl ControllerLedger {
         self.pending_rotation.as_ref()
     }
 
-    /// Durable idempotency record of the last promoted rotation, if any.
+    /// Durable SAID-bound idempotency record of the last promoted rotation, if any.
     #[must_use]
-    pub const fn last_promoted(&self) -> Option<LastPromotedRotation> {
-        self.rotation_ledger.last_promoted()
+    pub const fn last_promoted(&self) -> Option<&LastPromotedRotation> {
+        self.last_promoted.as_ref()
     }
 }
 
@@ -437,12 +425,15 @@ pub fn incept<S: Signer>(
         .keys(vec![current_vk])
         .threshold(SigningThreshold::Simple(1))
         .next_keys(config.next_key_digests.clone())
+        .next_threshold(
+            config
+                .next_threshold
+                .clone()
+                .unwrap_or(SigningThreshold::Simple(1)),
+        )
         .witnesses(config.witnesses.clone())
         .config(config.config_traits.clone())
         .anchors(config.anchors.clone());
-    if let Some(nt) = &config.next_threshold {
-        builder = builder.next_threshold(nt.clone());
-    }
     if let Some(toad) = config.witness_threshold {
         builder = builder.witness_threshold(toad);
     }
@@ -484,12 +475,15 @@ pub fn delegate_incept<S: Signer>(
         .keys(vec![current_vk])
         .threshold(SigningThreshold::Simple(1))
         .next_keys(config.next_key_digests.clone())
+        .next_threshold(
+            config
+                .next_threshold
+                .clone()
+                .unwrap_or(SigningThreshold::Simple(1)),
+        )
         .witnesses(config.witnesses.clone())
         .config(config.config_traits.clone())
         .anchors(config.anchors.clone());
-    if let Some(nt) = &config.next_threshold {
-        builder = builder.next_threshold(nt.clone());
-    }
     if let Some(toad) = config.witness_threshold {
         builder = builder.witness_threshold(toad);
     }
@@ -539,7 +533,7 @@ pub fn interact<S: Signer>(
             source: crate::error::RotationTransitionError::PendingRotationConflict,
         });
     }
-    validate_kel_matches_idle_controller(controller, verified_kel)?;
+    validate_kel_matches_controller(controller, verified_kel)?;
     let state = verified_kel.state();
     if state.is_establishment_only() {
         return Err(ControllerError::EstablishmentOnly);
@@ -548,6 +542,9 @@ pub fn interact<S: Signer>(
         .current_verifying_key()
         .map_err(|source| ControllerError::Custody { source })?;
     let key_index = locate_active_key_index(state.keys(), &signer_vk)?;
+    if !state.threshold().satisfied_by_sorted_unique(&[key_index]) {
+        return Err(ControllerError::SigningThresholdUnsatisfied);
+    }
     let next_sn = state
         .sn()
         .value()
@@ -590,7 +587,7 @@ pub fn prepare_rotation<C: RotationCustody>(
     verified_kel: &VerifiedKel,
     plan: &RotationPlan,
 ) -> Result<PendingRotation, ControllerError<C::Error>> {
-    validate_kel_for_prepare(controller, verified_kel)?;
+    validate_kel_matches_controller(controller, verified_kel)?;
     let state = verified_kel.state();
     let next_sn = controller
         .committed_sn()
@@ -610,6 +607,19 @@ pub fn prepare_rotation<C: RotationCustody>(
         next_threshold,
     } = &plan.next_key_strategy;
     validate_blake3_512_digests_optional(reserve_digests)?;
+
+    let pre_next_commitment = custody
+        .next_key_commitment()
+        .map_err(|source| ControllerError::Custody { source })?;
+    pre_validate_commitment_and_plan(
+        controller,
+        &state,
+        next_sn,
+        &pre_next_commitment,
+        reserve_digests,
+        next_threshold.as_ref(),
+        plan,
+    )?;
 
     let stage_order = StageRotationOrder {
         command_id: plan.command_id,
@@ -632,7 +642,7 @@ pub fn prepare_rotation<C: RotationCustody>(
         controller,
         state.witnesses(),
         next_sn,
-        &staged,
+        staged.exposed_verifying_key(),
         next_keys,
         next_threshold.as_ref(),
         plan,
@@ -689,15 +699,14 @@ pub fn finalize_rotation<C: RotationCustody>(
     if let Some(pending) = controller.pending_rotation.clone() {
         return finalize_prepared_rotation(controller, custody, verified_kel, &pending, command_id);
     }
-    if let Some(promoted) = controller.rotation_ledger.last_promoted()
+    if let Some(promoted) = controller.last_promoted.clone()
         && promoted.command_id() == command_id
     {
-        let Some(promoted_said) = controller.last_promoted_said.clone() else {
-            return Err(ControllerError::InvalidRehydrationState);
-        };
         let committed_ev = verified_kel.event_at(promoted.committed_sn());
         let proof = match committed_ev {
-            Some(ev) if ev.coordinate().said() == &promoted_said => KelCommitProof::Committed,
+            Some(ev) if ev.coordinate().said() == promoted.rotation_said() => {
+                KelCommitProof::Committed
+            }
             _ => KelCommitProof::NotCommitted,
         };
         let receipt = controller
@@ -707,9 +716,9 @@ pub fn finalize_rotation<C: RotationCustody>(
         return Ok(FinalizedRotation {
             command_id,
             aid: controller.aid.clone(),
-            rotation_said: promoted_said,
+            rotation_said: promoted.rotation_said().clone(),
             committed_sn: promoted.committed_sn(),
-            active_generation: controller.active_generation(),
+            active_generation: promoted.promoted_generation(),
             receipt,
         });
     }
@@ -793,6 +802,76 @@ pub fn abandon_rotation<C: RotationCustody>(
     Ok(receipt)
 }
 
+/// Abandon an orphaned staged custody slot (where `controller` is `Idle` because a crash or
+/// signing denial occurred before [`PendingRotation`] was persisted) after confirming against
+/// a fresh witness-quorum `verified_kel` that `target.next_sn()` has NOT committed.
+///
+/// # Trust Scope
+///
+/// Callers MUST supply a fresh, witness-quorum `VerifiedKel` confirming no event has committed
+/// at `target.next_sn()` and that the staged rotation was never transmitted or was rejected.
+///
+/// # Errors
+/// Returns [`ControllerError`] if `controller` already holds a `PendingRotation` (use
+/// [`abandon_rotation`] instead), `verified_kel` disagrees with `controller`/`target` or has
+/// already committed an event at `target.next_sn()`, or `custody` rejects abandonment.
+pub fn abandon_orphaned_rotation<C: RotationCustody>(
+    controller: &ControllerLedger,
+    custody: &mut C,
+    verified_kel: &VerifiedKel,
+    target: &StagedAbandonTarget,
+) -> Result<AbandonReceipt, ControllerError<C::Error>> {
+    if controller.pending_rotation.is_some() {
+        return Err(ControllerError::Transition {
+            source: crate::error::RotationTransitionError::PendingRotationConflict,
+        });
+    }
+    if target.aid() != &controller.aid {
+        return Err(ControllerError::AidMismatch);
+    }
+    validate_kel_identity(controller, verified_kel)?;
+    let expected_next_sn =
+        controller
+            .committed_sn()
+            .checked_add(1)
+            .ok_or(ControllerError::Transition {
+                source: crate::error::RotationTransitionError::SequenceOverflow,
+            })?;
+    if target.next_sn() != expected_next_sn {
+        return Err(ControllerError::Transition {
+            source: crate::error::RotationTransitionError::SequenceMismatch {
+                expected: expected_next_sn,
+                actual: target.next_sn(),
+            },
+        });
+    }
+    let state = verified_kel.state();
+    if state.sn().value() < controller.committed_sn() {
+        return Err(ControllerError::StaleKelHead {
+            expected_sn: controller.committed_sn(),
+            actual_sn: state.sn().value(),
+        });
+    }
+    let Some(prior_ev) = verified_kel.event_at(controller.committed_sn()) else {
+        return Err(ControllerError::KelHeadMismatch);
+    };
+    if prior_ev.coordinate().said() != target.prior_said() {
+        return Err(ControllerError::KelHeadMismatch);
+    }
+    if verified_kel.event_at(target.next_sn()).is_some() {
+        return Err(ControllerError::RotationAlreadyCommitted);
+    }
+
+    let order = AbandonOrder {
+        command_id: target.command_id(),
+        aid: &controller.aid,
+        promotion_ticket: target.promotion_ticket(),
+    };
+    custody
+        .abandon_rotation(&order)
+        .map_err(|source| ControllerError::Custody { source })
+}
+
 fn finalize_prepared_rotation<C: RotationCustody>(
     controller: &mut ControllerLedger,
     custody: &mut C,
@@ -834,12 +913,16 @@ fn finalize_prepared_rotation<C: RotationCustody>(
 
     controller.rotation_ledger = preview_ledger;
     controller.pending_rotation = None;
-    controller.last_est_sn = pending.next_sn();
     controller.last_est_said = pending.rotation_said().clone();
     controller.latest_said = pending.rotation_said().clone();
-    controller.last_promoted_said = Some(pending.rotation_said().clone());
     let committed_sn = pending.next_sn();
     let active_generation = controller.active_generation();
+    controller.last_promoted = Some(LastPromotedRotation::new(
+        command_id,
+        active_generation,
+        committed_sn,
+        pending.rotation_said().clone(),
+    ));
     controller
         .observe_kel(verified_kel)
         .map_err(lift_infallible_error)?;
@@ -884,6 +967,9 @@ fn lift_infallible_error<E: core::error::Error>(
         },
         ControllerError::KelHeadMismatch => ControllerError::KelHeadMismatch,
         ControllerError::SignerKeyNotActive => ControllerError::SignerKeyNotActive,
+        ControllerError::SigningThresholdUnsatisfied => {
+            ControllerError::SigningThresholdUnsatisfied
+        }
         ControllerError::PreRotationCommitmentMismatch => {
             ControllerError::PreRotationCommitmentMismatch
         }
@@ -986,11 +1072,64 @@ fn resolve_pre_rotation_ondex<E: core::error::Error>(
     Err(ControllerError::PreRotationCommitmentMismatch)
 }
 
+fn pre_validate_commitment_and_plan<E: core::error::Error>(
+    controller: &ControllerLedger,
+    state: &keri::KeyState<'_>,
+    next_sn: u128,
+    pre_next_commitment: &Digest<'static>,
+    reserve_digests: &[Digest<'static>],
+    next_threshold: Option<&SigningThreshold>,
+    plan: &RotationPlan,
+) -> Result<(), ControllerError<E>> {
+    if state
+        .next_keys()
+        .iter()
+        .all(|d| *d.as_matter().code() == DigestCode::Blake3_512)
+    {
+        let matched_idx = state
+            .next_keys()
+            .iter()
+            .enumerate()
+            .find(|(_, d)| {
+                bool::from(
+                    d.as_matter()
+                        .raw()
+                        .ct_eq(pre_next_commitment.as_matter().raw()),
+                )
+            })
+            .map(|(idx, _)| idx);
+        let Some(idx) = matched_idx else {
+            return Err(ControllerError::PreRotationCommitmentMismatch);
+        };
+        let Ok(ondex) = u32::try_from(idx) else {
+            return Err(ControllerError::PreRotationCommitmentMismatch);
+        };
+        if !state.next_threshold().satisfied_by_sorted_unique(&[ondex]) {
+            return Err(ControllerError::PreRotationThresholdUnsatisfied);
+        }
+    }
+    if let Some(sample_vk) = state.keys().first() {
+        let mut dry_next_keys = Vec::with_capacity(1 + reserve_digests.len());
+        dry_next_keys.push(pre_next_commitment.clone());
+        dry_next_keys.extend(reserve_digests.iter().cloned());
+        let _ = build_rotation_event(
+            controller,
+            state.witnesses(),
+            next_sn,
+            &sample_vk.clone().into_static(),
+            dry_next_keys,
+            next_threshold,
+            plan,
+        )?;
+    }
+    Ok(())
+}
+
 fn build_rotation_event<E: core::error::Error>(
     controller: &ControllerLedger,
     prior_witnesses: &[BasicPrefix<'_>],
     next_sn: u128,
-    staged: &StagedKeyMaterial,
+    exposed_verifying_key: &VerifyingKey<'static>,
     next_keys: Vec<Digest<'static>>,
     next_threshold: Option<&SigningThreshold>,
     plan: &RotationPlan,
@@ -1000,21 +1139,22 @@ fn build_rotation_event<E: core::error::Error>(
         .cloned()
         .map(BasicPrefix::into_static)
         .collect();
+    let effective_nt = next_threshold
+        .cloned()
+        .unwrap_or(SigningThreshold::Simple(1));
     if controller.delegator.is_some() {
         let mut builder = DelegatedRotationBuilder::new()
             .prefix(controller.aid.clone())
             .prior_event_said(controller.latest_said.clone())
-            .keys(vec![staged.exposed_verifying_key().clone()])
+            .keys(vec![exposed_verifying_key.clone()])
             .prior_witnesses(owned_prior_wits)
             .sn(next_sn)
             .threshold(SigningThreshold::Simple(1))
             .next_keys(next_keys)
+            .next_threshold(effective_nt)
             .witness_removals(plan.witness_removals.clone())
             .witness_additions(plan.witness_additions.clone())
             .anchors(plan.anchors.clone());
-        if let Some(nt) = next_threshold {
-            builder = builder.next_threshold(nt.clone());
-        }
         if let Some(bt) = plan.witness_threshold {
             builder = builder.witness_threshold(bt);
         }
@@ -1025,17 +1165,15 @@ fn build_rotation_event<E: core::error::Error>(
     let mut builder = RotationBuilder::new()
         .prefix(controller.aid.clone())
         .prior_event_said(controller.latest_said.clone())
-        .keys(vec![staged.exposed_verifying_key().clone()])
+        .keys(vec![exposed_verifying_key.clone()])
         .prior_witnesses(owned_prior_wits)
         .sn(next_sn)
         .threshold(SigningThreshold::Simple(1))
         .next_keys(next_keys)
+        .next_threshold(effective_nt)
         .witness_removals(plan.witness_removals.clone())
         .witness_additions(plan.witness_additions.clone())
         .anchors(plan.anchors.clone());
-    if let Some(nt) = next_threshold {
-        builder = builder.next_threshold(nt.clone());
-    }
     if let Some(bt) = plan.witness_threshold {
         builder = builder.witness_threshold(bt);
     }
@@ -1061,25 +1199,7 @@ fn validate_kel_identity<E: core::error::Error>(
     Ok(())
 }
 
-fn validate_kel_matches_idle_controller<E: core::error::Error>(
-    controller: &ControllerLedger,
-    verified_kel: &VerifiedKel,
-) -> Result<(), ControllerError<E>> {
-    validate_kel_identity(controller, verified_kel)?;
-    let state = verified_kel.state();
-    if state.sn().value() != controller.committed_sn() {
-        return Err(ControllerError::StaleKelHead {
-            expected_sn: controller.committed_sn(),
-            actual_sn: state.sn().value(),
-        });
-    }
-    if state.latest_said() != &controller.latest_said {
-        return Err(ControllerError::KelHeadMismatch);
-    }
-    Ok(())
-}
-
-fn validate_kel_for_prepare<E: core::error::Error>(
+fn validate_kel_matches_controller<E: core::error::Error>(
     controller: &ControllerLedger,
     verified_kel: &VerifiedKel,
 ) -> Result<(), ControllerError<E>> {
@@ -1099,10 +1219,10 @@ fn validate_kel_for_prepare<E: core::error::Error>(
 
 fn validate_last_promoted_in_kel(
     verified_kel: &VerifiedKel,
-    last_promoted: Option<LastPromotedRotation>,
-) -> Result<Option<Said<'static>>, ControllerError<Infallible>> {
+    last_promoted: Option<&LastPromotedRotation>,
+) -> Result<(), ControllerError<Infallible>> {
     let Some(promoted) = last_promoted else {
-        return Ok(None);
+        return Ok(());
     };
     let Some(ev) = verified_kel.event_at(promoted.committed_sn()) else {
         return Err(ControllerError::InvalidRehydrationState);
@@ -1113,7 +1233,14 @@ fn validate_last_promoted_in_kel(
     ) {
         return Err(ControllerError::InvalidRehydrationState);
     }
-    Ok(Some(ev.coordinate().said().clone()))
+    if ev.coordinate().said() != promoted.rotation_said() {
+        return Err(ControllerError::InvalidRehydrationState);
+    }
+    let expected_gen = count_rotations_up_to(verified_kel, promoted.committed_sn())?;
+    if promoted.promoted_generation() != expected_gen {
+        return Err(ControllerError::InvalidRehydrationState);
+    }
+    Ok(())
 }
 
 fn rehydrate_idle(
@@ -1121,7 +1248,6 @@ fn rehydrate_idle(
     aid: Identifier<'static>,
     delegator: Option<Identifier<'static>>,
     last_promoted: Option<LastPromotedRotation>,
-    last_promoted_said: Option<Said<'static>>,
 ) -> Result<ControllerLedger, ControllerError<Infallible>> {
     let state = verified_kel.state();
     let committed_sn = state.sn().value();
@@ -1131,18 +1257,20 @@ fn rehydrate_idle(
             active_generation,
             committed_sn,
         },
-        last_promoted,
+        last_promoted
+            .as_ref()
+            .map(LastPromotedRotation::ledger_record),
+        None,
     )
     .map_err(|source| ControllerError::Transition { source })?;
     Ok(ControllerLedger {
         aid,
         delegator,
         latest_said: state.latest_said().clone().into_static(),
-        last_est_sn: state.last_establishment().sn.value(),
         last_est_said: state.last_establishment().said.clone().into_static(),
         rotation_ledger,
         pending_rotation: None,
-        last_promoted_said,
+        last_promoted,
     })
 }
 
@@ -1152,7 +1280,6 @@ fn rehydrate_prepared(
     delegator: Option<Identifier<'static>>,
     pending: PendingRotation,
     last_promoted: Option<LastPromotedRotation>,
-    last_promoted_said: Option<Said<'static>>,
 ) -> Result<ControllerLedger, ControllerError<Infallible>> {
     if pending.aid() != &aid {
         return Err(ControllerError::AidMismatch);
@@ -1175,7 +1302,7 @@ fn rehydrate_prepared(
         return Err(ControllerError::KelHeadMismatch);
     }
     let active_generation = count_rotations_up_to(verified_kel, prior_sn)?;
-    let est_ref = latest_establishment_up_to(verified_kel, prior_sn)?;
+    let last_est_said = latest_establishment_said_up_to(verified_kel, prior_sn)?;
     let rotation_ledger = RotationLedger::from_parts(
         RotationPhase::Prepared {
             active_generation,
@@ -1183,24 +1310,21 @@ fn rehydrate_prepared(
             command_id: pending.command_id(),
             next_sn: pending.next_sn(),
         },
-        last_promoted,
+        last_promoted
+            .as_ref()
+            .map(LastPromotedRotation::ledger_record),
+        None,
     )
     .map_err(|source| ControllerError::Transition { source })?;
     Ok(ControllerLedger {
         aid,
         delegator,
         latest_said: prior_ev.coordinate().said().clone(),
-        last_est_sn: est_ref.sn,
-        last_est_said: est_ref.said,
+        last_est_said,
         rotation_ledger,
         pending_rotation: Some(pending),
-        last_promoted_said,
+        last_promoted,
     })
-}
-
-struct EstablishmentHead {
-    sn: u128,
-    said: Said<'static>,
 }
 
 fn count_rotations_up_to(
@@ -1226,11 +1350,11 @@ fn count_rotations_up_to(
     Ok(rotations)
 }
 
-fn latest_establishment_up_to(
+fn latest_establishment_said_up_to(
     verified_kel: &VerifiedKel,
     max_sn: u128,
-) -> Result<EstablishmentHead, ControllerError<Infallible>> {
-    let mut latest: Option<EstablishmentHead> = None;
+) -> Result<Said<'static>, ControllerError<Infallible>> {
+    let mut latest: Option<Said<'static>> = None;
     for ev in verified_kel.events() {
         let sn = ev.coordinate().sn().value();
         if sn > max_sn {
@@ -1243,10 +1367,7 @@ fn latest_establishment_up_to(
                 | KeriEvent::Rotation(_)
                 | KeriEvent::DelegatedRotation(_)
         ) {
-            latest = Some(EstablishmentHead {
-                sn,
-                said: ev.coordinate().said().clone(),
-            });
+            latest = Some(ev.coordinate().said().clone());
         }
     }
     latest.ok_or(ControllerError::InvalidRehydrationState)
