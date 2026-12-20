@@ -12,8 +12,16 @@ description = "Bombay MeshIdentity / IdentityPort adapter and typed mTLS Zenoh R
 selo-core = { workspace = true, features = ["std"] }
 selo-verify = { workspace = true, features = ["std"] }
 bombay = { workspace = true, features = ["remote"] }
+cesr = { workspace = true, features = ["core", "crypto", "std"] }
+keri-events = { workspace = true, features = ["std"] }
+keri = { workspace = true, features = ["std"] }
+p256 = { version = "0.13.2", default-features = false, features = ["ecdsa"] }
 serde = { workspace = true, features = ["std"] }
 thiserror = { workspace = true, features = ["std"] }
+
+[dev-dependencies]
+bombay = { workspace = true, features = ["remote", "conformance"] }
+tokio = { version = "1", features = ["macros", "rt-multi-thread"] }
 
 [lints]
 workspace = true
