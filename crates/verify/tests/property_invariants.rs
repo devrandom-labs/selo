@@ -386,11 +386,31 @@ proptest! {
             .verify_kel_stream(&base)
             .map_err(|e| TestCaseError::fail(e.to_string()))?;
 
+        // 1. Strict canonical body tamper-evidence: flipping ANY byte in the signed JSON
+        // body MUST ALWAYS fail verification.
+        let body_len = base_kel.events()[0].body_bytes().len();
+        let body_pos = raw_offset % body_len;
+        let mut flipped_body = base.clone();
+        flipped_body[body_pos] ^= flip_mask;
+        prop_assert!(verifier.verify_kel_stream(&flipped_body).is_err());
+
+        // 2. Whole-stream mutation safety: mutating any byte anywhere in the stream
+        // (including CESR attachments) either fails closed or — for benign CESR base64
+        // alignment bits in 2-char indexed signatures — preserves the exact verified KEL.
         let pos = raw_offset % base.len();
         let mut flipped = base.clone();
         flipped[pos] ^= flip_mask;
-        prop_assert!(verifier.verify_kel_stream(&flipped).is_err());
+        if let Ok(mutated_kel) = verifier.verify_kel_stream(&flipped) {
+            prop_assert_eq!(mutated_kel.event_count(), base_kel.event_count());
+            prop_assert_eq!(mutated_kel.min_verified_toad(), base_kel.min_verified_toad());
+            for (lhs, rhs) in mutated_kel.events().iter().zip(base_kel.events().iter()) {
+                prop_assert_eq!(lhs.coordinate(), rhs.coordinate());
+                prop_assert_eq!(lhs.body_bytes(), rhs.body_bytes());
+            }
+        }
 
+        // 3. Truncation: every proper prefix fails except exact frame boundaries of
+        // multi-event streams.
         let truncated = &base[..pos];
         if fixture_idx == 1 && pos == ISSUER_ICP.len() {
             let prefix_kel = verifier
