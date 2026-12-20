@@ -528,6 +528,24 @@ fn delegated_recovery_rules_b1_and_b2_supersedes_and_yields() -> TestOutcome {
     )?;
     assert_eq!(recovered_b1.state().latest_said(), challenger_drt.said());
 
+    // Stream Undecided path: challenger anchored at earlier delegator sn=2 vs incumbent at sn=3
+    // reaches SameSnVerdict::Undecided; valid sig -> UndecidedRecovery, forged sig -> UnauthenticatedConflict.
+    assert!(matches!(
+        verifier.verify_delegated_kel_stream(
+            &concat(&[&sub_dip_frame, &challenger_frame, &incumbent_frame]),
+            &del_kel_b1,
+        ),
+        Err(VerifyError::UndecidedRecovery { sn: 1 })
+    ));
+    let forged_incumbent_frame = sign_event(&incumbent_drt, &del_k0.pair, &[])?;
+    assert!(matches!(
+        verifier.verify_delegated_kel_stream(
+            &concat(&[&sub_dip_frame, &challenger_frame, &forged_incumbent_frame]),
+            &del_kel_b1,
+        ),
+        Err(VerifyError::UnauthenticatedConflict { sn: 1, .. })
+    ));
+
     // Rule B2: same delegating event with [incumbent, challenger] -> later seal supersedes.
     let del_ixn_both = build_anchor_ixn(
         &del_aid,
