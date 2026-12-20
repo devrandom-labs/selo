@@ -3462,10 +3462,15 @@ name = "selo-bombay"
 version = "0.1.0"
 dependencies = [
  "bombay-rs",
+ "cesr-rs",
+ "keri-events",
+ "keri-rs",
+ "p256",
  "selo-core",
  "selo-verify",
  "serde",
  "thiserror",
+ "tokio",
 ]
 
 [[package]]

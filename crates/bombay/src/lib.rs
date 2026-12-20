@@ -4,9 +4,26 @@
 //! [`CesrFrame`] bytes (HLD §3.2) so outer JSON framing never breaks SAIDs or
 //! cryptographic signatures.
 
+mod identity;
+mod proof_wire;
+
 use bombay::ports::identity::NodeAid;
 use selo_core::{CesrFrame, WakeClass};
 use serde::{Deserialize, Serialize};
+
+pub use identity::{
+    DelegationSource, InfraNodeAid, InfraTrustStatus, KeyDirectory, KeyLookupError, MeshAuthority,
+    ResolvedKeyAuthority, SeloIdentityError, SeloIdentityProvider, SeloMeshConfig,
+    SeloMeshIdentity, StaticDelegationSource, TopicAuthorityStatus, TopicPublicationGrant,
+    VerifiedKelDirectory, bootstrap_infra_node_aid, verify_deployment_roots,
+};
+pub use proof_wire::{
+    DELEGATION_GRANT_DOMAIN, MAX_ADV_ENDPOINTS, MAX_ADV_PROTOCOLS, MAX_DELEGATION_DEPTH,
+    MAX_ENDPOINT_STR_BYTES, MAX_IDENTITY_STR_BYTES, MAX_PROOF_ENVELOPE_BYTES, MAX_PROTECTED_BYTES,
+    MAX_SCOPES_PER_GRANT, PROOF_DOMAIN, PROOF_WIRE_VERSION, ProofEnvelope, ProofEnvelopeBody,
+    ProofSignature, SignedDelegationGrant, decode_proof_envelope,
+    delegation_grant_signing_transcript, encode_proof_envelope, proof_signing_transcript,
+};
 
 mod serde_node_aid {
     use bombay::ports::identity::NodeAid;
