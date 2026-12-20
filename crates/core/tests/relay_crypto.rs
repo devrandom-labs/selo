@@ -1,0 +1,1916 @@
+//! Comprehensive unit, adversarial, security, secret-hygiene, and property-based tests
+//! for RFC 9180 HPKE `XWing + AesGcm256` Relay E2EE and Push-Decrypt Subkey teaser crypto.
+
+use core::cmp::Ordering;
+use core::convert::Infallible;
+use core::hash::{Hash, Hasher};
+use core::sync::atomic::{AtomicUsize, Ordering as AtomicOrdering};
+use std::collections::hash_map::DefaultHasher;
+use std::collections::{BTreeSet, HashSet};
+
+use cesr::core::indexer::IndexerBuilder;
+use cesr::core::indexer::code::IndexedSigCode;
+use cesr::core::primitives::{Cigar, Siger};
+use keri::Rejection;
+use keri_codec::InceptionBuilder;
+use keri_events::{BasicPrefix, Identifier, SigningThreshold, VerifyingKey};
+use p256::elliptic_curve::ops::Reduce;
+use p256::{Scalar, U256};
+use proptest::prelude::*;
+use selo_core::{
+    CommandId, DecryptionKeySlot, EnvelopeContext, ExposeSecret, InceptionConfig, KeyAlgorithm,
+    KeyTransferability, MAX_INNER_SIGNATURES, MAX_PUSH_TEASER_WIRE_BYTES,
+    MAX_RELAY_ENVELOPE_WIRE_BYTES, MIN_SEALED_WIRE_BYTES, RelayCryptoError, RetirePreviousOutcome,
+    SealedPushTeaser, SealedRelayEnvelope, SecretSeed, SenderAuthority, SenderSigningSlot, Signer,
+    SoftwareCustody, SoftwareKeyPair, TryCryptoRng, TryRng, WakeClass, XWING_ENCAPPED_KEY_BYTES,
+    XWING_KEY_ID_BYTES, XWING_PUBLIC_KEY_BYTES, XWingEncryptionKeyring, XWingKeyId, XWingKeyPair,
+    XWingKeyPurpose, XWingKeySlot, XWingPublicKey, delegate_incept, envelope_signing_transcript,
+    incept, interact, open_push_teaser, open_relay, parse_non_transferable_basic_prefix,
+    pq_pre_rotation_commitment, seal_push_teaser, seal_push_teaser_with_signatures, seal_relay,
+    seal_relay_with_signatures,
+};
+use selo_verify::{VerificationPolicy, VerifiedKel, Verifier};
+
+type TestOutcome = Result<(), Box<dyn core::error::Error>>;
+
+/// Deterministic sans-IO test CSPRNG backed by BLAKE3 XOF (zero ambient OS entropy).
+struct DeterministicTestRng {
+    seed: [u8; 32],
+    counter: u64,
+}
+
+impl DeterministicTestRng {
+    fn from_tag(tag: &[u8]) -> Self {
+        let hash = blake3::hash(tag);
+        Self {
+            seed: *hash.as_bytes(),
+            counter: 0,
+        }
+    }
+
+    fn fill_block(&mut self, dst: &mut [u8]) {
+        let mut hasher = blake3::Hasher::new_keyed(&self.seed);
+        hasher.update(&self.counter.to_le_bytes());
+        self.counter = self.counter.wrapping_add(1);
+        let mut reader = hasher.finalize_xof();
+        reader.fill(dst);
+    }
+}
+
+impl TryRng for DeterministicTestRng {
+    type Error = Infallible;
+
+    fn try_next_u32(&mut self) -> Result<u32, Self::Error> {
+        let mut buf = [0u8; 4];
+        self.fill_block(&mut buf);
+        Ok(u32::from_le_bytes(buf))
+    }
+
+    fn try_next_u64(&mut self) -> Result<u64, Self::Error> {
+        let mut buf = [0u8; 8];
+        self.fill_block(&mut buf);
+        Ok(u64::from_le_bytes(buf))
+    }
+
+    fn try_fill_bytes(&mut self, dst: &mut [u8]) -> Result<(), Self::Error> {
+        self.fill_block(dst);
+        Ok(())
+    }
+}
+
+impl TryCryptoRng for DeterministicTestRng {}
+
+struct CountingSigner<'a, S: Signer> {
+    inner: &'a S,
+    sign_calls: AtomicUsize,
+}
+
+impl<'a, S: Signer> CountingSigner<'a, S> {
+    fn new(inner: &'a S) -> Self {
+        Self {
+            inner,
+            sign_calls: AtomicUsize::new(0),
+        }
+    }
+
+    fn calls(&self) -> usize {
+        self.sign_calls.load(AtomicOrdering::SeqCst)
+    }
+}
+
+impl<S: Signer> Signer for CountingSigner<'_, S> {
+    type Error = S::Error;
+
+    fn current_verifying_key(&self) -> Result<VerifyingKey<'static>, Self::Error> {
+        self.inner.current_verifying_key()
+    }
+
+    fn sign_indexed(
+        &self,
+        payload: &[u8],
+        index: u32,
+        ondex: Option<u32>,
+    ) -> Result<Siger<'static>, Self::Error> {
+        self.sign_calls.fetch_add(1, AtomicOrdering::SeqCst);
+        self.inner.sign_indexed(payload, index, ondex)
+    }
+
+    fn sign_unindexed(&self, payload: &[u8]) -> Result<Cigar<'static>, Self::Error> {
+        self.inner.sign_unindexed(payload)
+    }
+}
+
+struct ControllerFixture {
+    custody: SoftwareCustody,
+    kel: VerifiedKel,
+    aid: Identifier<'static>,
+}
+
+struct MultisigFixture {
+    kel: VerifiedKel,
+    aid: Identifier<'static>,
+}
+
+fn test_seed(tag: u8) -> Result<SecretSeed, Box<dyn core::error::Error>> {
+    let mut raw = *blake3::hash(&[b's', b'e', b'e', b'd', tag]).as_bytes();
+    Ok(SecretSeed::from_bytes(&mut raw)?)
+}
+
+fn incept_controller(
+    algorithm: KeyAlgorithm,
+    seed_tag: u8,
+) -> Result<ControllerFixture, Box<dyn core::error::Error>> {
+    let custody = SoftwareCustody::from_seed(algorithm, test_seed(seed_tag)?)?;
+    let config = InceptionConfig::from_custody(&custody)?;
+    let incepted = incept(&custody, &config)?;
+    let verifier = Verifier::new(VerificationPolicy::standard());
+    let kel = verifier.verify_kel_stream(incepted.inception_frame.as_bytes())?;
+    let aid = incepted.aid;
+    Ok(ControllerFixture { custody, kel, aid })
+}
+
+fn make_context(
+    sender_aid: &Identifier<'static>,
+    recipient_aid: &Identifier<'static>,
+    command_payload: &[u8],
+    wake_class: WakeClass,
+) -> Result<EnvelopeContext, Box<dyn core::error::Error>> {
+    let command_id = CommandId::derive(sender_aid, recipient_aid, command_payload)?;
+    Ok(EnvelopeContext::new(
+        sender_aid.clone(),
+        recipient_aid.clone(),
+        command_id,
+        wake_class,
+    ))
+}
+
+fn make_keypair(
+    purpose: XWingKeyPurpose,
+    tag: u8,
+) -> Result<XWingKeyPair, Box<dyn core::error::Error>> {
+    Ok(XWingKeyPair::from_seed(purpose, test_seed(tag)?))
+}
+
+/// All 7 RFC 7748 Curve25519 low-order u-coordinates plus a non-canonical high-bit-set `2^255`.
+const X25519_LOW_ORDER_POINTS: [[u8; 32]; 8] = [
+    [0; 32],
+    [
+        1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+        0, 0,
+    ],
+    [
+        0xe0, 0xeb, 0x7a, 0x7c, 0x3b, 0x41, 0xb8, 0xae, 0x16, 0x56, 0xe3, 0xfa, 0xf1, 0x9f, 0xc4,
+        0x6a, 0xda, 0x09, 0x8d, 0xeb, 0x9c, 0x32, 0xb1, 0xfd, 0x86, 0x62, 0x05, 0x16, 0x5f, 0x49,
+        0xb8, 0x00,
+    ],
+    [
+        0x5f, 0x9c, 0x95, 0xbc, 0xa3, 0x50, 0x8c, 0x24, 0xb1, 0xd0, 0xb1, 0x55, 0x9c, 0x83, 0xef,
+        0x5b, 0x04, 0x44, 0x5c, 0xc4, 0x58, 0x1c, 0x8e, 0x86, 0xd8, 0x22, 0x4e, 0xdd, 0xd0, 0x9f,
+        0x11, 0x57,
+    ],
+    [
+        0xec, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff,
+        0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff,
+        0xff, 0x7f,
+    ],
+    [
+        0xed, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff,
+        0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff,
+        0xff, 0x7f,
+    ],
+    [
+        0xee, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff,
+        0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff,
+        0xff, 0x7f,
+    ],
+    [
+        0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+        0, 0x80,
+    ],
+];
+
+fn incept_multisig_kel(
+    members: &[&SoftwareKeyPair],
+    threshold: SigningThreshold,
+) -> Result<MultisigFixture, Box<dyn core::error::Error>> {
+    let mut keys = Vec::with_capacity(members.len());
+    let mut next_digests = Vec::with_capacity(members.len());
+    for kp in members {
+        let vk = kp.current_verifying_key()?;
+        next_digests.push(pq_pre_rotation_commitment(&vk)?);
+        keys.push(vk);
+    }
+    let icp = InceptionBuilder::new()
+        .keys(keys)
+        .threshold(threshold.clone())
+        .next_keys(next_digests)
+        .next_threshold(threshold)
+        .build()?;
+
+    let mut attached = Vec::with_capacity(members.len());
+    for (idx, kp) in members.iter().enumerate() {
+        let index = u32::try_from(idx)?;
+        attached.push(kp.sign_indexed(icp.as_bytes(), index, None)?);
+    }
+    let group = cesr_stream::group::ControllerIdxSigs::from_indexed_signatures(&attached)?;
+    let framed = icp.frame_v1(&group, None)?;
+    let verifier = Verifier::new(VerificationPolicy::standard());
+    let kel = verifier.verify_kel_stream(&framed)?;
+    let aid = kel.state().prefix().clone().into_static();
+    Ok(MultisigFixture { kel, aid })
+}
+
+fn high_s_twin(
+    low_siger: &Siger<'static>,
+    index: u32,
+) -> Result<Siger<'static>, Box<dyn core::error::Error>> {
+    let raw_low = low_siger.raw();
+    assert_eq!(raw_low.len(), 64);
+    let mut high_raw = [0u8; 64];
+    high_raw[..32].copy_from_slice(&raw_low[..32]);
+    let s_scalar = Scalar::reduce(U256::from_be_slice(&raw_low[32..64]));
+    high_raw[32..64].copy_from_slice(&(-s_scalar).to_bytes());
+    assert_ne!(high_raw, raw_low);
+    let indexer = IndexerBuilder::new()
+        .with_code(IndexedSigCode::ECDSA256r1Crt)
+        .with_index(index)?
+        .with_raw(high_raw.to_vec())?;
+    Ok(Siger::new(indexer))
+}
+
+fn assert_relay_round_trip(
+    alg: KeyAlgorithm,
+    tag: u8,
+    payload: &[u8],
+    rng: &mut DeterministicTestRng,
+) -> TestOutcome {
+    let sender = incept_controller(alg, tag)?;
+    let recipient = incept_controller(KeyAlgorithm::Ed25519, tag + 10)?;
+    let relay_keyring =
+        XWingEncryptionKeyring::new(make_keypair(XWingKeyPurpose::RelayEnvelope, tag + 20)?);
+    let ctx = make_context(
+        &sender.aid,
+        &recipient.aid,
+        b"cmd:approve-pr:42",
+        WakeClass::UserActionRequired,
+    )?;
+    let slot = SenderSigningSlot::from_verified_kel(&sender.custody, &sender.kel)?;
+    let sealed = seal_relay(&ctx, relay_keyring.active_public_key(), &slot, payload, rng)?;
+    assert_eq!(sealed.recipient_key_id(), relay_keyring.active_key_id());
+    assert_eq!(
+        sealed.encapped_key_bytes().as_slice(),
+        &sealed.as_bytes()
+            [2 + XWING_KEY_ID_BYTES..2 + XWING_KEY_ID_BYTES + XWING_ENCAPPED_KEY_BYTES]
+    );
+    assert_ne!(sealed.ciphertext_bytes(), b"");
+
+    let reparsed = SealedRelayEnvelope::from_bytes(sealed.clone().into_bytes())?;
+    assert_eq!(reparsed, sealed);
+
+    let opened = open_relay(
+        &ctx,
+        &relay_keyring,
+        SenderAuthority::from(&sender.kel),
+        &reparsed,
+    )?;
+    assert_eq!(opened.plaintext(), payload);
+    assert_eq!(opened.context(), &ctx);
+    assert_eq!(
+        opened.decrypted_with(),
+        DecryptionKeySlot::Active {
+            version: 1,
+            key_id: relay_keyring.active_key_id(),
+        }
+    );
+    assert_eq!(opened.verified_signature_count(), 1);
+    assert_eq!(opened.into_plaintext().as_slice(), payload);
+    Ok(())
+}
+
+#[test]
+#[cfg_attr(miri, ignore)]
+fn round_trip_relay_ed25519_and_p256() -> TestOutcome {
+    let mut rng = DeterministicTestRng::from_tag(b"round-trip-relay");
+    for (alg, tag) in [(KeyAlgorithm::Ed25519, 1u8), (KeyAlgorithm::Secp256r1, 2u8)] {
+        assert_relay_round_trip(alg, tag, b"", &mut rng)?;
+        assert_relay_round_trip(
+            alg,
+            tag,
+            b"Research agent finished - approve PR merge?",
+            &mut rng,
+        )?;
+    }
+    Ok(())
+}
+
+#[test]
+#[cfg_attr(miri, ignore)]
+fn round_trip_push_teaser_ed25519_and_p256() -> TestOutcome {
+    let mut rng = DeterministicTestRng::from_tag(b"round-trip-push");
+    for (alg, tag) in [(KeyAlgorithm::Ed25519, 3u8), (KeyAlgorithm::Secp256r1, 4u8)] {
+        let sender = incept_controller(alg, tag)?;
+        let recipient = incept_controller(KeyAlgorithm::Ed25519, tag + 10)?;
+        let push_keyring =
+            XWingEncryptionKeyring::new(make_keypair(XWingKeyPurpose::PushTeaser, tag + 30)?);
+        let ctx = make_context(
+            &sender.aid,
+            &recipient.aid,
+            b"cmd:push:42",
+            WakeClass::UserActionRequired,
+        )?;
+        let slot = SenderSigningSlot::from_verified_kel(&sender.custody, &sender.kel)?;
+        let teaser_pt = b"Research agent finished -- approve PR merge?";
+        let sealed_teaser = seal_push_teaser(
+            &ctx,
+            push_keyring.active_public_key(),
+            &slot,
+            teaser_pt,
+            &mut rng,
+        )?;
+        assert!(sealed_teaser.as_bytes().len() <= MAX_PUSH_TEASER_WIRE_BYTES);
+        assert_eq!(
+            sealed_teaser.recipient_key_id(),
+            push_keyring.active_key_id()
+        );
+        assert_eq!(
+            sealed_teaser.encapped_key_bytes().as_slice(),
+            &sealed_teaser.as_bytes()
+                [2 + XWING_KEY_ID_BYTES..2 + XWING_KEY_ID_BYTES + XWING_ENCAPPED_KEY_BYTES]
+        );
+        assert_ne!(sealed_teaser.ciphertext_bytes(), b"");
+
+        let reparsed = SealedPushTeaser::from_bytes(sealed_teaser.clone().into_bytes())?;
+        let opened = open_push_teaser(
+            &ctx,
+            &push_keyring,
+            SenderAuthority::from(&sender.kel),
+            &reparsed,
+        )?;
+        assert_eq!(opened.plaintext(), teaser_pt);
+        assert_eq!(opened.context(), &ctx);
+        assert_eq!(
+            opened.decrypted_with(),
+            DecryptionKeySlot::Active {
+                version: 1,
+                key_id: push_keyring.active_key_id(),
+            }
+        );
+        assert_eq!(opened.verified_signature_count(), 1);
+        assert_eq!(opened.into_plaintext().as_slice(), teaser_pt);
+    }
+    Ok(())
+}
+
+#[test]
+#[cfg_attr(miri, ignore)]
+fn round_trip_large_relay_payload_and_delegated_aid() -> TestOutcome {
+    let mut rng = DeterministicTestRng::from_tag(b"large-delegated");
+    let root_custody = SoftwareCustody::from_seed(KeyAlgorithm::Ed25519, test_seed(41)?)?;
+    let root_config = InceptionConfig::from_custody(&root_custody)?;
+    let root_icp = incept(&root_custody, &root_config)?;
+    let verifier = Verifier::new(VerificationPolicy::standard());
+    let root_kel = verifier.verify_kel_stream(root_icp.inception_frame.as_bytes())?;
+
+    let agent_custody = SoftwareCustody::from_seed(KeyAlgorithm::Secp256r1, test_seed(42)?)?;
+    let agent_config = InceptionConfig::from_custody(&agent_custody)?;
+    let delegated = delegate_incept(root_icp.aid.clone(), &agent_custody, &agent_config)?;
+    let anchor = interact(
+        &root_icp.controller,
+        &root_custody,
+        &root_kel,
+        vec![delegated.anchor_seal.clone()],
+    )?;
+    let mut full_root = root_icp.inception_frame.as_bytes().to_vec();
+    full_root.extend_from_slice(anchor.interaction_frame.as_bytes());
+    let verified_root = verifier.verify_kel_stream(&full_root)?;
+    let agent_kel = verifier
+        .verify_delegated_kel_stream(delegated.inception_frame.as_bytes(), &verified_root)?;
+
+    let recipient = incept_controller(KeyAlgorithm::Ed25519, 43)?;
+    let relay_keyring = XWingEncryptionKeyring::new(XWingKeyPair::generate(
+        XWingKeyPurpose::RelayEnvelope,
+        &mut rng,
+    )?);
+
+    let ctx = make_context(
+        &delegated.aid,
+        &recipient.aid,
+        b"large-command-64k",
+        WakeClass::BackgroundSync,
+    )?;
+    let large_payload = vec![0x5Au8; 65_536];
+    let slot = SenderSigningSlot::from_verified_kel(&agent_custody, &agent_kel)?;
+    let sealed = seal_relay(
+        &ctx,
+        relay_keyring.active_public_key(),
+        &slot,
+        &large_payload,
+        &mut rng,
+    )?;
+    let opened = open_relay(
+        &ctx,
+        &relay_keyring,
+        SenderAuthority::VerifiedKel(&agent_kel),
+        &sealed,
+    )?;
+    assert_eq!(opened.plaintext(), large_payload.as_slice());
+    Ok(())
+}
+
+#[test]
+#[cfg_attr(miri, ignore)]
+fn non_transferable_basic_prefix_round_trip() -> TestOutcome {
+    let mut rng = DeterministicTestRng::from_tag(b"basic-prefix-ok");
+    let recipient = incept_controller(KeyAlgorithm::Ed25519, 50)?;
+    let relay_keyring =
+        XWingEncryptionKeyring::new(make_keypair(XWingKeyPurpose::RelayEnvelope, 51)?);
+
+    for (alg, seed_tag) in [
+        (KeyAlgorithm::Ed25519, 52u8),
+        (KeyAlgorithm::Secp256r1, 53u8),
+    ] {
+        let infra_kp = SoftwareKeyPair::from_seed_with_transferability(
+            alg,
+            KeyTransferability::NonTransferable,
+            test_seed(seed_tag)?,
+        )?;
+        let prefix = infra_kp.basic_prefix();
+        assert_eq!(
+            parse_non_transferable_basic_prefix(&prefix.as_matter().to_qb64())?,
+            prefix
+        );
+
+        let sender_aid = Identifier::Basic(prefix.clone());
+        let ctx = make_context(
+            &sender_aid,
+            &recipient.aid,
+            b"watcher-alert-1",
+            WakeClass::UserActionRequired,
+        )?;
+        let slot = SenderSigningSlot::single_key(&infra_kp);
+        let sealed = seal_relay(
+            &ctx,
+            relay_keyring.active_public_key(),
+            &slot,
+            b"duplicity-alarm",
+            &mut rng,
+        )?;
+        let opened = open_relay(
+            &ctx,
+            &relay_keyring,
+            SenderAuthority::from(&prefix),
+            &sealed,
+        )?;
+        assert_eq!(opened.plaintext(), b"duplicity-alarm");
+        assert_eq!(opened.verified_signature_count(), 1);
+
+        let wrong_infra = SoftwareKeyPair::from_seed_with_transferability(
+            alg,
+            KeyTransferability::NonTransferable,
+            test_seed(seed_tag + 100)?,
+        )?;
+        let wrong_slot = SenderSigningSlot::single_key(&wrong_infra);
+        assert!(matches!(
+            seal_relay(
+                &ctx,
+                relay_keyring.active_public_key(),
+                &wrong_slot,
+                b"spoof",
+                &mut rng
+            ),
+            Err(RelayCryptoError::SenderAidMismatch)
+        ));
+        let wrong_prefix = wrong_infra.basic_prefix();
+        assert!(matches!(
+            open_relay(
+                &ctx,
+                &relay_keyring,
+                SenderAuthority::BasicPrefix(&wrong_prefix),
+                &sealed,
+            ),
+            Err(RelayCryptoError::SenderAidMismatch)
+        ));
+    }
+    Ok(())
+}
+
+#[test]
+#[cfg_attr(miri, ignore)]
+fn transferable_basic_prefix_refused_without_kel() -> TestOutcome {
+    let mut rng = DeterministicTestRng::from_tag(b"basic-prefix-deny");
+    let recipient = incept_controller(KeyAlgorithm::Ed25519, 54)?;
+    let relay_keyring =
+        XWingEncryptionKeyring::new(make_keypair(XWingKeyPurpose::RelayEnvelope, 55)?);
+
+    for (alg, seed_tag) in [
+        (KeyAlgorithm::Ed25519, 56u8),
+        (KeyAlgorithm::Secp256r1, 57u8),
+    ] {
+        let transferable_kp = SoftwareKeyPair::from_seed(alg, test_seed(seed_tag)?)?;
+        let transferable_prefix: BasicPrefix<'static> = transferable_kp.basic_prefix();
+        assert!(matches!(
+            parse_non_transferable_basic_prefix(&transferable_prefix.as_matter().to_qb64()),
+            Err(RelayCryptoError::TransferableBasicPrefixRequiresKel)
+        ));
+
+        let transferable_aid = Identifier::Basic(transferable_prefix.clone());
+        let ctx = make_context(
+            &transferable_aid,
+            &recipient.aid,
+            b"bypass-attempt",
+            WakeClass::UserActionRequired,
+        )?;
+        let slot = SenderSigningSlot::single_key(&transferable_kp);
+        let sealed = seal_relay(
+            &ctx,
+            relay_keyring.active_public_key(),
+            &slot,
+            b"forged-after-rotation",
+            &mut rng,
+        )?;
+        assert!(matches!(
+            open_relay(
+                &ctx,
+                &relay_keyring,
+                SenderAuthority::BasicPrefix(&transferable_prefix),
+                &sealed,
+            ),
+            Err(RelayCryptoError::TransferableBasicPrefixRequiresKel)
+        ));
+    }
+
+    assert!(matches!(
+        parse_non_transferable_basic_prefix("not-qb64"),
+        Err(RelayCryptoError::InvalidContextEncoding)
+    ));
+    // Regression vectors discovered by Bolero libFuzzer: embedded `=` padding must fail closed without panicking.
+    for fuzz_vector in ["", "RA----0=", "RJfRJJ0=JJ1"] {
+        assert!(matches!(
+            parse_non_transferable_basic_prefix(fuzz_vector),
+            Err(RelayCryptoError::InvalidContextEncoding)
+        ));
+        assert!(matches!(
+            CommandId::from_qb64(fuzz_vector),
+            Err(RelayCryptoError::InvalidCommandId)
+        ));
+    }
+    let said_qb64 = CommandId::derive(&recipient.aid, &recipient.aid, b"x")?.to_qb64();
+    assert!(matches!(
+        parse_non_transferable_basic_prefix(&said_qb64),
+        Err(RelayCryptoError::InvalidContextEncoding)
+    ));
+    Ok(())
+}
+
+#[test]
+#[cfg_attr(miri, ignore)]
+fn multisig_relay_and_push_teaser_threshold_enforcement() -> TestOutcome {
+    let mut rng = DeterministicTestRng::from_tag(b"multisig-threshold");
+    let kp0 = SoftwareKeyPair::from_seed(KeyAlgorithm::Secp256r1, test_seed(60)?)?;
+    let kp1 = SoftwareKeyPair::from_seed(KeyAlgorithm::Secp256r1, test_seed(61)?)?;
+    let kp2 = SoftwareKeyPair::from_seed(KeyAlgorithm::Ed25519, test_seed(62)?)?;
+
+    let multisig = incept_multisig_kel(&[&kp0, &kp1, &kp2], SigningThreshold::Simple(2))?;
+    let recipient = incept_controller(KeyAlgorithm::Ed25519, 63)?;
+    let relay_keyring =
+        XWingEncryptionKeyring::new(make_keypair(XWingKeyPurpose::RelayEnvelope, 64)?);
+    let push_keyring = XWingEncryptionKeyring::new(make_keypair(XWingKeyPurpose::PushTeaser, 65)?);
+
+    let ctx = make_context(
+        &multisig.aid,
+        &recipient.aid,
+        b"multisig-cmd-1",
+        WakeClass::UserActionRequired,
+    )?;
+
+    let single_slot = SenderSigningSlot::at_index(&kp0, 0);
+    let single_sealed = seal_relay(
+        &ctx,
+        relay_keyring.active_public_key(),
+        &single_slot,
+        b"needs-two",
+        &mut rng,
+    )?;
+    assert!(matches!(
+        open_relay(
+            &ctx,
+            &relay_keyring,
+            SenderAuthority::VerifiedKel(&multisig.kel),
+            &single_sealed,
+        ),
+        Err(RelayCryptoError::SenderAuthenticationFailed {
+            source: Rejection::MissingSignatures { verified: 1, .. }
+        })
+    ));
+
+    let relay_tx = envelope_signing_transcript(
+        XWingKeyPurpose::RelayEnvelope,
+        &ctx,
+        relay_keyring.active_public_key(),
+        b"approved-by-two",
+    )?;
+    let s0 = kp0.sign_indexed(relay_tx.as_slice(), 0, None)?;
+    let s2 = kp2.sign_indexed(relay_tx.as_slice(), 2, None)?;
+    let ms_relay = seal_relay_with_signatures(
+        &ctx,
+        relay_keyring.active_public_key(),
+        &[s0.clone(), s2],
+        b"approved-by-two",
+        &mut rng,
+    )?;
+    let opened_ms = open_relay(
+        &ctx,
+        &relay_keyring,
+        SenderAuthority::VerifiedKel(&multisig.kel),
+        &ms_relay,
+    )?;
+    assert_eq!(opened_ms.plaintext(), b"approved-by-two");
+    assert_eq!(opened_ms.verified_signature_count(), 2);
+
+    let push_tx = envelope_signing_transcript(
+        XWingKeyPurpose::PushTeaser,
+        &ctx,
+        push_keyring.active_public_key(),
+        b"approve co-sign?",
+    )?;
+    let ps0 = kp0.sign_indexed(push_tx.as_slice(), 0, None)?;
+    let ps1 = kp1.sign_indexed(push_tx.as_slice(), 1, None)?;
+    let ms_teaser = seal_push_teaser_with_signatures(
+        &ctx,
+        push_keyring.active_public_key(),
+        &[ps0, ps1],
+        b"approve co-sign?",
+        &mut rng,
+    )?;
+    assert!(ms_teaser.as_bytes().len() <= MAX_PUSH_TEASER_WIRE_BYTES);
+    let opened_teaser = open_push_teaser(
+        &ctx,
+        &push_keyring,
+        SenderAuthority::VerifiedKel(&multisig.kel),
+        &ms_teaser,
+    )?;
+    assert_eq!(opened_teaser.plaintext(), b"approve co-sign?");
+    assert_eq!(opened_teaser.verified_signature_count(), 2);
+    Ok(())
+}
+
+#[test]
+#[cfg_attr(miri, ignore)]
+fn pre_signed_signature_count_boundaries() -> TestOutcome {
+    let mut rng = DeterministicTestRng::from_tag(b"sig-count-bounds");
+    let sender = incept_controller(KeyAlgorithm::Ed25519, 64)?;
+    let recipient = incept_controller(KeyAlgorithm::Ed25519, 65)?;
+    let relay_keyring =
+        XWingEncryptionKeyring::new(make_keypair(XWingKeyPurpose::RelayEnvelope, 66)?);
+    let ctx = make_context(
+        &sender.aid,
+        &recipient.aid,
+        b"sig-bounds",
+        WakeClass::BackgroundSync,
+    )?;
+    let tx = envelope_signing_transcript(
+        XWingKeyPurpose::RelayEnvelope,
+        &ctx,
+        relay_keyring.active_public_key(),
+        b"x",
+    )?;
+    let s0 = sender.custody.sign_indexed(tx.as_slice(), 0, None)?;
+
+    assert!(matches!(
+        seal_relay_with_signatures(&ctx, relay_keyring.active_public_key(), &[], b"x", &mut rng),
+        Err(RelayCryptoError::InvalidSignatureCount { actual: 0, .. })
+    ));
+    let exact_max_sigs = vec![s0.clone(); MAX_INNER_SIGNATURES];
+    let sealed_16 = seal_relay_with_signatures(
+        &ctx,
+        relay_keyring.active_public_key(),
+        &exact_max_sigs,
+        b"x",
+        &mut rng,
+    )?;
+    assert_eq!(sealed_16.recipient_key_id(), relay_keyring.active_key_id());
+    let too_many = vec![s0; MAX_INNER_SIGNATURES + 1];
+    assert!(matches!(
+        seal_relay_with_signatures(
+            &ctx,
+            relay_keyring.active_public_key(),
+            &too_many,
+            b"x",
+            &mut rng
+        ),
+        Err(RelayCryptoError::InvalidSignatureCount { actual: 17, .. })
+    ));
+    Ok(())
+}
+
+#[test]
+#[cfg_attr(miri, ignore)]
+fn p256_malleable_twin_deduplicates_by_key_index() -> TestOutcome {
+    let mut rng = DeterministicTestRng::from_tag(b"p256-malleable");
+    let kp0 = SoftwareKeyPair::from_seed(KeyAlgorithm::Secp256r1, test_seed(66)?)?;
+    let kp1 = SoftwareKeyPair::from_seed(KeyAlgorithm::Secp256r1, test_seed(67)?)?;
+    let recipient = incept_controller(KeyAlgorithm::Ed25519, 68)?;
+    let relay_keyring =
+        XWingEncryptionKeyring::new(make_keypair(XWingKeyPurpose::RelayEnvelope, 69)?);
+
+    // 2-of-2 KEL: low-S + high-S twin of index 0 MUST fail with verified: 1!
+    let two_of_two = incept_multisig_kel(&[&kp0, &kp1], SigningThreshold::Simple(2))?;
+    let ctx2 = make_context(
+        &two_of_two.aid,
+        &recipient.aid,
+        b"malleable-2-of-2",
+        WakeClass::UserActionRequired,
+    )?;
+    let tx2 = envelope_signing_transcript(
+        XWingKeyPurpose::RelayEnvelope,
+        &ctx2,
+        relay_keyring.active_public_key(),
+        b"twin-attack",
+    )?;
+    let low2 = kp0.sign_indexed(tx2.as_slice(), 0, None)?;
+    let high2 = high_s_twin(&low2, 0)?;
+    let twin_sealed = seal_relay_with_signatures(
+        &ctx2,
+        relay_keyring.active_public_key(),
+        &[low2, high2],
+        b"twin-attack",
+        &mut rng,
+    )?;
+    assert!(matches!(
+        open_relay(
+            &ctx2,
+            &relay_keyring,
+            SenderAuthority::VerifiedKel(&two_of_two.kel),
+            &twin_sealed,
+        ),
+        Err(RelayCryptoError::SenderAuthenticationFailed {
+            source: Rejection::MissingSignatures { verified: 1, .. }
+        })
+    ));
+
+    // 1-of-1 KEL: low-S + high-S twin of index 0 MUST report verified_signature_count() == 1!
+    let one_of_one = incept_multisig_kel(&[&kp0], SigningThreshold::Simple(1))?;
+    let ctx1 = make_context(
+        &one_of_one.aid,
+        &recipient.aid,
+        b"malleable-1-of-1",
+        WakeClass::BackgroundSync,
+    )?;
+    let tx1 = envelope_signing_transcript(
+        XWingKeyPurpose::RelayEnvelope,
+        &ctx1,
+        relay_keyring.active_public_key(),
+        b"twin-check",
+    )?;
+    let low1 = kp0.sign_indexed(tx1.as_slice(), 0, None)?;
+    let high1 = high_s_twin(&low1, 0)?;
+    let sealed_1 = seal_relay_with_signatures(
+        &ctx1,
+        relay_keyring.active_public_key(),
+        &[low1, high1],
+        b"twin-check",
+        &mut rng,
+    )?;
+    let opened_1 = open_relay(
+        &ctx1,
+        &relay_keyring,
+        SenderAuthority::VerifiedKel(&one_of_one.kel),
+        &sealed_1,
+    )?;
+    assert_eq!(opened_1.verified_signature_count(), 1);
+    Ok(())
+}
+
+#[test]
+#[cfg_attr(miri, ignore)]
+fn bit_flip_tamper_across_all_wire_segments() -> TestOutcome {
+    let mut rng = DeterministicTestRng::from_tag(b"bit-flip");
+    let sender = incept_controller(KeyAlgorithm::Ed25519, 70)?;
+    let recipient = incept_controller(KeyAlgorithm::Ed25519, 71)?;
+    let relay_keyring =
+        XWingEncryptionKeyring::new(make_keypair(XWingKeyPurpose::RelayEnvelope, 72)?);
+    let ctx = make_context(
+        &sender.aid,
+        &recipient.aid,
+        b"tamper-cmd",
+        WakeClass::UserActionRequired,
+    )?;
+    let slot = SenderSigningSlot::single_key(&sender.custody);
+    let sealed = seal_relay(
+        &ctx,
+        relay_keyring.active_public_key(),
+        &slot,
+        b"secret-payload-for-tamper-check",
+        &mut rng,
+    )?;
+    let orig = sealed.as_bytes();
+
+    let mut bad_ver = orig.to_vec();
+    bad_ver[0] ^= 0x01;
+    assert!(matches!(
+        SealedRelayEnvelope::from_bytes(bad_ver),
+        Err(RelayCryptoError::UnsupportedWireVersion { version: 0x00 })
+    ));
+
+    let mut bad_purpose = orig.to_vec();
+    bad_purpose[1] = 0x02;
+    assert!(matches!(
+        SealedRelayEnvelope::from_bytes(bad_purpose),
+        Err(RelayCryptoError::WirePurposeMismatch {
+            expected: XWingKeyPurpose::RelayEnvelope,
+            actual: 0x02
+        })
+    ));
+
+    let mut bad_kid = orig.to_vec();
+    bad_kid[2] ^= 0x80;
+    let parsed_kid = SealedRelayEnvelope::from_bytes(bad_kid)?;
+    assert!(matches!(
+        open_relay(
+            &ctx,
+            &relay_keyring,
+            SenderAuthority::VerifiedKel(&sender.kel),
+            &parsed_kid
+        ),
+        Err(RelayCryptoError::UnknownRecipientKey { .. })
+    ));
+
+    let tamper_offsets = [
+        2 + XWING_KEY_ID_BYTES,
+        2 + XWING_KEY_ID_BYTES + 1088,
+        orig.len() - 32,
+        orig.len() - 1,
+    ];
+    for offset in tamper_offsets {
+        let mut flipped = orig.to_vec();
+        flipped[offset] ^= 0x01;
+        let parsed = SealedRelayEnvelope::from_bytes(flipped)?;
+        assert!(matches!(
+            open_relay(
+                &ctx,
+                &relay_keyring,
+                SenderAuthority::VerifiedKel(&sender.kel),
+                &parsed,
+            ),
+            Err(RelayCryptoError::HpkeOpen { .. })
+        ));
+    }
+    Ok(())
+}
+
+#[test]
+#[cfg_attr(miri, ignore)]
+fn non_contributory_x25519_rejected_on_both_sender_and_receiver() -> TestOutcome {
+    let mut rng = DeterministicTestRng::from_tag(b"non-contrib");
+    let sender = incept_controller(KeyAlgorithm::Ed25519, 75)?;
+    let recipient = incept_controller(KeyAlgorithm::Ed25519, 76)?;
+    let relay_keyring =
+        XWingEncryptionKeyring::new(make_keypair(XWingKeyPurpose::RelayEnvelope, 77)?);
+
+    let valid_pk = relay_keyring.active_public_key().as_bytes();
+    for low_order in X25519_LOW_ORDER_POINTS {
+        let mut poisoned_pk = *valid_pk;
+        poisoned_pk[1184..1216].copy_from_slice(&low_order);
+        assert!(matches!(
+            XWingPublicKey::from_bytes(XWingKeyPurpose::RelayEnvelope, &poisoned_pk),
+            Err(RelayCryptoError::NonContributoryPublicKey)
+        ));
+    }
+    assert!(matches!(
+        XWingPublicKey::from_bytes(XWingKeyPurpose::RelayEnvelope, &[0u8; 10]),
+        Err(RelayCryptoError::InvalidPublicKeyLength { actual: 10 })
+    ));
+    let invalid_mlkem = [0xFFu8; XWING_PUBLIC_KEY_BYTES];
+    assert!(matches!(
+        XWingPublicKey::from_bytes(XWingKeyPurpose::RelayEnvelope, &invalid_mlkem),
+        Err(RelayCryptoError::InvalidPublicKey { .. })
+    ));
+
+    let ctx = make_context(
+        &sender.aid,
+        &recipient.aid,
+        b"non-contrib-decap",
+        WakeClass::BackgroundSync,
+    )?;
+    let slot = SenderSigningSlot::single_key(&sender.custody);
+    let sealed = seal_relay(
+        &ctx,
+        relay_keyring.active_public_key(),
+        &slot,
+        b"payload",
+        &mut rng,
+    )?;
+    for low_order in X25519_LOW_ORDER_POINTS {
+        let mut bad_wire = sealed.as_bytes().to_vec();
+        bad_wire[18 + 1088..18 + 1120].copy_from_slice(&low_order);
+        let parsed = SealedRelayEnvelope::from_bytes(bad_wire)?;
+        assert!(matches!(
+            open_relay(
+                &ctx,
+                &relay_keyring,
+                SenderAuthority::VerifiedKel(&sender.kel),
+                &parsed,
+            ),
+            Err(RelayCryptoError::HpkeOpen {
+                source: selo_core::HpkeError::DecapError
+            })
+        ));
+    }
+    Ok(())
+}
+
+#[test]
+#[cfg_attr(miri, ignore)]
+fn wrong_aad_mutations_fail_closed() -> TestOutcome {
+    let mut rng = DeterministicTestRng::from_tag(b"wrong-aad");
+    let alice = incept_controller(KeyAlgorithm::Ed25519, 80)?;
+    let bob = incept_controller(KeyAlgorithm::Ed25519, 81)?;
+    let charlie = incept_controller(KeyAlgorithm::Ed25519, 82)?;
+    let bob_keyring =
+        XWingEncryptionKeyring::new(make_keypair(XWingKeyPurpose::RelayEnvelope, 83)?);
+
+    let ctx = make_context(
+        &alice.aid,
+        &bob.aid,
+        b"cmd-original",
+        WakeClass::UserActionRequired,
+    )?;
+    let alice_slot = SenderSigningSlot::from_verified_kel(&alice.custody, &alice.kel)?;
+    let sealed = seal_relay(
+        &ctx,
+        bob_keyring.active_public_key(),
+        &alice_slot,
+        b"approve transfer $100",
+        &mut rng,
+    )?;
+
+    let wrong_sender_ctx = EnvelopeContext::new(
+        bob.aid.clone(),
+        bob.aid.clone(),
+        ctx.command_id().clone(),
+        WakeClass::UserActionRequired,
+    );
+    assert!(matches!(
+        open_relay(
+            &wrong_sender_ctx,
+            &bob_keyring,
+            SenderAuthority::VerifiedKel(&bob.kel),
+            &sealed,
+        ),
+        Err(RelayCryptoError::HpkeOpen { .. })
+    ));
+
+    let wrong_contexts = [
+        EnvelopeContext::new(
+            alice.aid.clone(),
+            charlie.aid.clone(),
+            ctx.command_id().clone(),
+            WakeClass::UserActionRequired,
+        ),
+        EnvelopeContext::new(
+            alice.aid.clone(),
+            bob.aid.clone(),
+            CommandId::derive(&alice.aid, &bob.aid, b"cmd-swapped")?,
+            WakeClass::UserActionRequired,
+        ),
+        EnvelopeContext::new(
+            alice.aid.clone(),
+            bob.aid.clone(),
+            ctx.command_id().clone(),
+            WakeClass::BackgroundSync,
+        ),
+    ];
+    for wrong_ctx in wrong_contexts {
+        assert!(matches!(
+            open_relay(
+                &wrong_ctx,
+                &bob_keyring,
+                SenderAuthority::VerifiedKel(&alice.kel),
+                &sealed,
+            ),
+            Err(RelayCryptoError::HpkeOpen { .. })
+        ));
+    }
+    Ok(())
+}
+
+#[test]
+#[cfg_attr(miri, ignore)]
+fn spoofed_sender_wrong_key_and_aid_mismatches() -> TestOutcome {
+    let mut rng = DeterministicTestRng::from_tag(b"spoof-wrong-key");
+    let alice = incept_controller(KeyAlgorithm::Ed25519, 80)?;
+    let bob = incept_controller(KeyAlgorithm::Ed25519, 81)?;
+    let bob_keyring =
+        XWingEncryptionKeyring::new(make_keypair(XWingKeyPurpose::RelayEnvelope, 83)?);
+    let charlie_keyring =
+        XWingEncryptionKeyring::new(make_keypair(XWingKeyPurpose::RelayEnvelope, 84)?);
+
+    let ctx = make_context(
+        &alice.aid,
+        &bob.aid,
+        b"cmd-original",
+        WakeClass::UserActionRequired,
+    )?;
+    let alice_slot = SenderSigningSlot::from_verified_kel(&alice.custody, &alice.kel)?;
+    let sealed = seal_relay(
+        &ctx,
+        bob_keyring.active_public_key(),
+        &alice_slot,
+        b"approve transfer $100",
+        &mut rng,
+    )?;
+
+    assert!(matches!(
+        open_relay(
+            &ctx,
+            &charlie_keyring,
+            SenderAuthority::VerifiedKel(&alice.kel),
+            &sealed,
+        ),
+        Err(RelayCryptoError::UnknownRecipientKey { .. })
+    ));
+
+    let bob_spoof_slot = SenderSigningSlot::single_key(&bob.custody);
+    let spoofed = seal_relay(
+        &ctx,
+        bob_keyring.active_public_key(),
+        &bob_spoof_slot,
+        b"spoofed from bob",
+        &mut rng,
+    )?;
+    assert!(matches!(
+        open_relay(
+            &ctx,
+            &bob_keyring,
+            SenderAuthority::VerifiedKel(&alice.kel),
+            &spoofed,
+        ),
+        Err(RelayCryptoError::SenderAuthenticationFailed { .. })
+    ));
+
+    assert!(matches!(
+        SenderSigningSlot::from_verified_kel(&bob.custody, &alice.kel),
+        Err(RelayCryptoError::SenderKeyNotActive)
+    ));
+    let bob_sender_ctx = make_context(&bob.aid, &bob.aid, b"mismatch", WakeClass::BackgroundSync)?;
+    assert!(matches!(
+        seal_relay(
+            &bob_sender_ctx,
+            bob_keyring.active_public_key(),
+            &alice_slot,
+            b"mismatch",
+            &mut rng,
+        ),
+        Err(RelayCryptoError::SenderAidMismatch)
+    ));
+    assert!(matches!(
+        open_relay(
+            &ctx,
+            &bob_keyring,
+            SenderAuthority::VerifiedKel(&bob.kel),
+            &sealed,
+        ),
+        Err(RelayCryptoError::SenderAidMismatch)
+    ));
+    Ok(())
+}
+
+#[test]
+#[cfg_attr(miri, ignore)]
+fn davis_surreptitious_forwarding_rejected() -> TestOutcome {
+    let mut rng = DeterministicTestRng::from_tag(b"davis-forward");
+    let alice = incept_controller(KeyAlgorithm::Ed25519, 80)?;
+    let bob = incept_controller(KeyAlgorithm::Ed25519, 81)?;
+    let charlie = incept_controller(KeyAlgorithm::Ed25519, 82)?;
+    let bob_keyring =
+        XWingEncryptionKeyring::new(make_keypair(XWingKeyPurpose::RelayEnvelope, 83)?);
+    let charlie_keyring =
+        XWingEncryptionKeyring::new(make_keypair(XWingKeyPurpose::RelayEnvelope, 84)?);
+
+    let ctx = make_context(
+        &alice.aid,
+        &bob.aid,
+        b"cmd-original",
+        WakeClass::UserActionRequired,
+    )?;
+    let alice_to_bob_tx = envelope_signing_transcript(
+        XWingKeyPurpose::RelayEnvelope,
+        &ctx,
+        bob_keyring.active_public_key(),
+        b"i love you",
+    )?;
+    let alice_sig = alice
+        .custody
+        .sign_indexed(alice_to_bob_tx.as_slice(), 0, None)?;
+    let forwarded_ctx = make_context(
+        &alice.aid,
+        &charlie.aid,
+        b"cmd-original",
+        WakeClass::UserActionRequired,
+    )?;
+    let forwarded = seal_relay_with_signatures(
+        &forwarded_ctx,
+        charlie_keyring.active_public_key(),
+        &[alice_sig],
+        b"i love you",
+        &mut rng,
+    )?;
+    assert!(matches!(
+        open_relay(
+            &forwarded_ctx,
+            &charlie_keyring,
+            SenderAuthority::VerifiedKel(&alice.kel),
+            &forwarded,
+        ),
+        Err(RelayCryptoError::SenderAuthenticationFailed { .. })
+    ));
+    Ok(())
+}
+
+#[test]
+#[cfg_attr(miri, ignore)]
+fn cross_purpose_refusal_across_keys_keyrings_and_wire_frames() -> TestOutcome {
+    let mut rng = DeterministicTestRng::from_tag(b"cross-purpose");
+    let alice = incept_controller(KeyAlgorithm::Ed25519, 86)?;
+    let bob = incept_controller(KeyAlgorithm::Ed25519, 87)?;
+    let bob_relay = XWingEncryptionKeyring::new(make_keypair(XWingKeyPurpose::RelayEnvelope, 88)?);
+    let bob_push = XWingEncryptionKeyring::new(make_keypair(XWingKeyPurpose::PushTeaser, 89)?);
+
+    let ctx = make_context(
+        &alice.aid,
+        &bob.aid,
+        b"purpose-cmd",
+        WakeClass::BackgroundSync,
+    )?;
+    let slot = SenderSigningSlot::single_key(&alice.custody);
+    let valid_relay = seal_relay(&ctx, bob_relay.active_public_key(), &slot, b"hi", &mut rng)?;
+    let valid_teaser =
+        seal_push_teaser(&ctx, bob_push.active_public_key(), &slot, b"hi", &mut rng)?;
+
+    assert!(matches!(
+        seal_relay(&ctx, bob_push.active_public_key(), &slot, b"x", &mut rng),
+        Err(RelayCryptoError::KeyPurposeMismatch {
+            expected: XWingKeyPurpose::RelayEnvelope,
+            actual: XWingKeyPurpose::PushTeaser
+        })
+    ));
+    assert!(matches!(
+        seal_push_teaser(&ctx, bob_relay.active_public_key(), &slot, b"x", &mut rng),
+        Err(RelayCryptoError::KeyPurposeMismatch {
+            expected: XWingKeyPurpose::PushTeaser,
+            actual: XWingKeyPurpose::RelayEnvelope
+        })
+    ));
+    assert!(matches!(
+        open_relay(
+            &ctx,
+            &bob_push,
+            SenderAuthority::VerifiedKel(&alice.kel),
+            &valid_relay
+        ),
+        Err(RelayCryptoError::KeyPurposeMismatch {
+            expected: XWingKeyPurpose::RelayEnvelope,
+            actual: XWingKeyPurpose::PushTeaser
+        })
+    ));
+    assert!(matches!(
+        open_push_teaser(
+            &ctx,
+            &bob_relay,
+            SenderAuthority::VerifiedKel(&alice.kel),
+            &valid_teaser
+        ),
+        Err(RelayCryptoError::KeyPurposeMismatch {
+            expected: XWingKeyPurpose::PushTeaser,
+            actual: XWingKeyPurpose::RelayEnvelope
+        })
+    ));
+    assert!(matches!(
+        SealedRelayEnvelope::from_bytes(valid_teaser.as_bytes().to_vec()),
+        Err(RelayCryptoError::WirePurposeMismatch { .. })
+    ));
+    assert!(matches!(
+        SealedPushTeaser::from_bytes(valid_relay.as_bytes().to_vec()),
+        Err(RelayCryptoError::WirePurposeMismatch { .. })
+    ));
+    assert!(matches!(
+        envelope_signing_transcript(
+            XWingKeyPurpose::PushTeaser,
+            &ctx,
+            bob_relay.active_public_key(),
+            b"x"
+        ),
+        Err(RelayCryptoError::KeyPurposeMismatch { .. })
+    ));
+    Ok(())
+}
+
+#[test]
+#[cfg_attr(miri, ignore)]
+fn keyring_rotation_and_previous_key_decryption() -> TestOutcome {
+    let mut rng = DeterministicTestRng::from_tag(b"keyring-rotation");
+    let sender = incept_controller(KeyAlgorithm::Ed25519, 90)?;
+    let recipient = incept_controller(KeyAlgorithm::Ed25519, 91)?;
+
+    let k1 = make_keypair(XWingKeyPurpose::RelayEnvelope, 92)?;
+    let k1_push = make_keypair(XWingKeyPurpose::PushTeaser, 92)?;
+    assert_ne!(k1.public_key().as_bytes(), k1_push.public_key().as_bytes());
+    assert_ne!(k1.key_id(), k1_push.key_id());
+
+    let mut keyring = XWingEncryptionKeyring::new(k1);
+    assert_eq!(keyring.active_version(), 1);
+    assert_eq!(keyring.previous_version(), None);
+    assert_eq!(keyring.previous_key_id(), None);
+    assert!(keyring.previous_public_key().is_none());
+    assert!(keyring.previous_slot().is_none());
+    assert_eq!(
+        keyring.retire_previous(),
+        RetirePreviousOutcome::AlreadyEmpty
+    );
+
+    let slot = SenderSigningSlot::single_key(&sender.custody);
+    let ctx1 = make_context(
+        &sender.aid,
+        &recipient.aid,
+        b"v1",
+        WakeClass::BackgroundSync,
+    )?;
+    let sealed_v1 = seal_relay(
+        &ctx1,
+        keyring.active_public_key(),
+        &slot,
+        b"in-flight-v1",
+        &mut rng,
+    )?;
+
+    let v1_id = keyring.active_key_id();
+    assert_eq!(
+        keyring.rotate(make_keypair(XWingKeyPurpose::RelayEnvelope, 93)?)?,
+        2
+    );
+    assert_eq!(keyring.previous_version(), Some(1));
+    assert_eq!(keyring.previous_key_id(), Some(v1_id));
+    assert!(keyring.previous_public_key().is_some());
+
+    let opened_v1 = open_relay(
+        &ctx1,
+        &keyring,
+        SenderAuthority::VerifiedKel(&sender.kel),
+        &sealed_v1,
+    )?;
+    assert_eq!(opened_v1.plaintext(), b"in-flight-v1");
+    assert_eq!(
+        opened_v1.decrypted_with(),
+        DecryptionKeySlot::Previous {
+            version: 1,
+            key_id: v1_id,
+        }
+    );
+    Ok(())
+}
+
+#[test]
+#[cfg_attr(miri, ignore)]
+fn keyring_third_rotation_drops_grandparent_and_retire_previous_zeroes_slot() -> TestOutcome {
+    let mut rng = DeterministicTestRng::from_tag(b"keyring-retire");
+    let sender = incept_controller(KeyAlgorithm::Ed25519, 90)?;
+    let recipient = incept_controller(KeyAlgorithm::Ed25519, 91)?;
+    let slot = SenderSigningSlot::single_key(&sender.custody);
+
+    let mut keyring =
+        XWingEncryptionKeyring::new(make_keypair(XWingKeyPurpose::RelayEnvelope, 92)?);
+    let ctx1 = make_context(
+        &sender.aid,
+        &recipient.aid,
+        b"v1",
+        WakeClass::BackgroundSync,
+    )?;
+    let sealed_v1 = seal_relay(&ctx1, keyring.active_public_key(), &slot, b"v1", &mut rng)?;
+    let v1_id = keyring.active_key_id();
+
+    keyring.rotate(make_keypair(XWingKeyPurpose::RelayEnvelope, 93)?)?;
+    let ctx2 = make_context(
+        &sender.aid,
+        &recipient.aid,
+        b"v2",
+        WakeClass::BackgroundSync,
+    )?;
+    let sealed_v2 = seal_relay(&ctx2, keyring.active_public_key(), &slot, b"v2", &mut rng)?;
+    let v2_id = keyring.active_key_id();
+
+    assert_eq!(
+        keyring.rotate(make_keypair(XWingKeyPurpose::RelayEnvelope, 94)?)?,
+        3
+    );
+    assert!(matches!(
+        open_relay(
+            &ctx1,
+            &keyring,
+            SenderAuthority::VerifiedKel(&sender.kel),
+            &sealed_v1,
+        ),
+        Err(RelayCryptoError::UnknownRecipientKey { key_id }) if key_id == v1_id
+    ));
+    assert_eq!(
+        open_relay(
+            &ctx2,
+            &keyring,
+            SenderAuthority::VerifiedKel(&sender.kel),
+            &sealed_v2,
+        )?
+        .decrypted_with(),
+        DecryptionKeySlot::Previous {
+            version: 2,
+            key_id: v2_id,
+        }
+    );
+
+    assert_eq!(
+        keyring.retire_previous(),
+        RetirePreviousOutcome::Retired {
+            version: 2,
+            key_id: v2_id,
+        }
+    );
+    assert!(matches!(
+        open_relay(
+            &ctx2,
+            &keyring,
+            SenderAuthority::VerifiedKel(&sender.kel),
+            &sealed_v2,
+        ),
+        Err(RelayCryptoError::UnknownRecipientKey { key_id }) if key_id == v2_id
+    ));
+    Ok(())
+}
+
+#[test]
+#[cfg_attr(miri, ignore)]
+fn keyring_persistence_round_trip_via_secret_box() -> TestOutcome {
+    let mut rng = DeterministicTestRng::from_tag(b"keyring-persist");
+    let sender = incept_controller(KeyAlgorithm::Ed25519, 95)?;
+    let recipient = incept_controller(KeyAlgorithm::Ed25519, 96)?;
+    let slot = SenderSigningSlot::single_key(&sender.custody);
+
+    let mut keyring =
+        XWingEncryptionKeyring::new(make_keypair(XWingKeyPurpose::RelayEnvelope, 97)?);
+    let ctx1 = make_context(
+        &sender.aid,
+        &recipient.aid,
+        b"p1",
+        WakeClass::BackgroundSync,
+    )?;
+    let sealed_v1 = seal_relay(&ctx1, keyring.active_public_key(), &slot, b"one", &mut rng)?;
+
+    keyring.rotate(make_keypair(XWingKeyPurpose::RelayEnvelope, 98)?)?;
+    let ctx2 = make_context(
+        &sender.aid,
+        &recipient.aid,
+        b"p2",
+        WakeClass::BackgroundSync,
+    )?;
+    let sealed_v2 = seal_relay(&ctx2, keyring.active_public_key(), &slot, b"two", &mut rng)?;
+
+    let active_seed =
+        SecretSeed::from_secret_box(keyring.active_slot().key_pair().export_xwing_seed())?;
+    let prev_slot = keyring
+        .previous_slot()
+        .ok_or("previous slot must exist after rotation")?;
+    let prev_seed = SecretSeed::from_secret_box(prev_slot.key_pair().export_xwing_seed())?;
+    let reloaded = XWingEncryptionKeyring::from_slots(
+        XWingKeySlot::new(
+            keyring.active_version(),
+            XWingKeyPair::from_xwing_seed(XWingKeyPurpose::RelayEnvelope, active_seed),
+        )?,
+        Some(XWingKeySlot::new(
+            prev_slot.version(),
+            XWingKeyPair::from_xwing_seed(XWingKeyPurpose::RelayEnvelope, prev_seed),
+        )?),
+    )?;
+    assert_eq!(
+        open_relay(
+            &ctx1,
+            &reloaded,
+            SenderAuthority::VerifiedKel(&sender.kel),
+            &sealed_v1
+        )?
+        .plaintext(),
+        b"one"
+    );
+    assert_eq!(
+        open_relay(
+            &ctx2,
+            &reloaded,
+            SenderAuthority::VerifiedKel(&sender.kel),
+            &sealed_v2
+        )?
+        .plaintext(),
+        b"two"
+    );
+    Ok(())
+}
+
+#[test]
+#[cfg_attr(miri, ignore)]
+fn keyring_rotate_guards_reject_duplicates_rollback_and_overflow() -> TestOutcome {
+    let mut keyring =
+        XWingEncryptionKeyring::new(make_keypair(XWingKeyPurpose::RelayEnvelope, 97)?);
+    assert!(matches!(
+        keyring.rotate(make_keypair(XWingKeyPurpose::RelayEnvelope, 97)?),
+        Err(RelayCryptoError::DuplicateKeyInRotation)
+    ));
+    assert!(matches!(
+        keyring.rotate(make_keypair(XWingKeyPurpose::PushTeaser, 98)?),
+        Err(RelayCryptoError::KeyPurposeMismatch { .. })
+    ));
+
+    keyring.rotate(make_keypair(XWingKeyPurpose::RelayEnvelope, 98)?)?;
+    assert!(matches!(
+        keyring.rotate(make_keypair(XWingKeyPurpose::RelayEnvelope, 97)?),
+        Err(RelayCryptoError::DuplicateKeyInRotation)
+    ));
+
+    let mut max_ring = XWingEncryptionKeyring::from_slots(
+        XWingKeySlot::new(u64::MAX, make_keypair(XWingKeyPurpose::RelayEnvelope, 99)?)?,
+        None,
+    )?;
+    assert!(matches!(
+        max_ring.rotate(make_keypair(XWingKeyPurpose::RelayEnvelope, 100)?),
+        Err(RelayCryptoError::VersionOverflow)
+    ));
+    Ok(())
+}
+
+#[test]
+#[cfg_attr(miri, ignore)]
+fn keyring_from_slots_guards_reject_zero_non_monotonic_purpose_and_duplicate() -> TestOutcome {
+    assert!(matches!(
+        XWingKeySlot::new(0, make_keypair(XWingKeyPurpose::RelayEnvelope, 99)?),
+        Err(RelayCryptoError::InvalidKeyVersion)
+    ));
+    assert!(matches!(
+        XWingEncryptionKeyring::from_slots(
+            XWingKeySlot::new(2, make_keypair(XWingKeyPurpose::RelayEnvelope, 99)?)?,
+            Some(XWingKeySlot::new(
+                2,
+                make_keypair(XWingKeyPurpose::RelayEnvelope, 100)?
+            )?),
+        ),
+        Err(RelayCryptoError::InvalidKeyVersion)
+    ));
+    assert!(matches!(
+        XWingEncryptionKeyring::from_slots(
+            XWingKeySlot::new(2, make_keypair(XWingKeyPurpose::RelayEnvelope, 99)?)?,
+            Some(XWingKeySlot::new(
+                1,
+                make_keypair(XWingKeyPurpose::PushTeaser, 100)?
+            )?),
+        ),
+        Err(RelayCryptoError::KeyPurposeMismatch { .. })
+    ));
+    assert!(matches!(
+        XWingEncryptionKeyring::from_slots(
+            XWingKeySlot::new(2, make_keypair(XWingKeyPurpose::RelayEnvelope, 99)?)?,
+            Some(XWingKeySlot::new(
+                1,
+                make_keypair(XWingKeyPurpose::RelayEnvelope, 99)?
+            )?),
+        ),
+        Err(RelayCryptoError::DuplicateKeyInRotation)
+    ));
+    Ok(())
+}
+
+#[test]
+#[cfg_attr(miri, ignore)]
+fn push_teaser_exact_2048_byte_bound_and_oversized_refusal() -> TestOutcome {
+    let mut rng = DeterministicTestRng::from_tag(b"teaser-bound");
+    let sender = incept_controller(KeyAlgorithm::Ed25519, 100)?;
+    let recipient = incept_controller(KeyAlgorithm::Ed25519, 101)?;
+    let push_keyring = XWingEncryptionKeyring::new(make_keypair(XWingKeyPurpose::PushTeaser, 102)?);
+    let ctx = make_context(
+        &sender.aid,
+        &recipient.aid,
+        b"bound-check",
+        WakeClass::UserActionRequired,
+    )?;
+
+    let counting = CountingSigner::new(&sender.custody);
+    let slot = SenderSigningSlot::single_key(&counting);
+
+    let exact_max_pt = vec![b'A'; MAX_PUSH_TEASER_WIRE_BYTES - MIN_SEALED_WIRE_BYTES];
+    let sealed_exact = seal_push_teaser(
+        &ctx,
+        push_keyring.active_public_key(),
+        &slot,
+        &exact_max_pt,
+        &mut rng,
+    )?;
+    assert_eq!(sealed_exact.as_bytes().len(), MAX_PUSH_TEASER_WIRE_BYTES);
+    assert_eq!(counting.calls(), 1);
+    let opened = open_push_teaser(
+        &ctx,
+        &push_keyring,
+        SenderAuthority::VerifiedKel(&sender.kel),
+        &sealed_exact,
+    )?;
+    assert_eq!(opened.plaintext(), exact_max_pt.as_slice());
+
+    let over_by_one_pt = vec![b'B'; exact_max_pt.len() + 1];
+    assert!(matches!(
+        seal_push_teaser(
+            &ctx,
+            push_keyring.active_public_key(),
+            &slot,
+            &over_by_one_pt,
+            &mut rng,
+        ),
+        Err(RelayCryptoError::PushTeaserTooLarge {
+            wire_bytes: 2_049,
+            max_bytes: MAX_PUSH_TEASER_WIRE_BYTES
+        })
+    ));
+    assert_eq!(counting.calls(), 1);
+
+    let pre_tx = envelope_signing_transcript(
+        XWingKeyPurpose::PushTeaser,
+        &ctx,
+        push_keyring.active_public_key(),
+        &over_by_one_pt,
+    )?;
+    let pre_sig = sender.custody.sign_indexed(pre_tx.as_slice(), 0, None)?;
+    assert!(matches!(
+        seal_push_teaser_with_signatures(
+            &ctx,
+            push_keyring.active_public_key(),
+            &[pre_sig],
+            &over_by_one_pt,
+            &mut rng,
+        ),
+        Err(RelayCryptoError::PushTeaserTooLarge {
+            wire_bytes: 2_049,
+            max_bytes: MAX_PUSH_TEASER_WIRE_BYTES
+        })
+    ));
+
+    let mut over_wire = sealed_exact.as_bytes().to_vec();
+    over_wire.push(0x00);
+    assert!(matches!(
+        SealedPushTeaser::from_bytes(over_wire),
+        Err(RelayCryptoError::PushTeaserTooLarge {
+            wire_bytes: 2_049,
+            max_bytes: MAX_PUSH_TEASER_WIRE_BYTES
+        })
+    ));
+    Ok(())
+}
+
+#[test]
+#[cfg_attr(miri, ignore)]
+fn sealed_wire_from_bytes_min_and_max_bounds() {
+    assert!(matches!(
+        SealedPushTeaser::from_bytes(vec![0u8; MIN_SEALED_WIRE_BYTES - 1]),
+        Err(RelayCryptoError::WireFrameTooShort {
+            actual: 1_249,
+            min: MIN_SEALED_WIRE_BYTES
+        })
+    ));
+    assert!(matches!(
+        SealedRelayEnvelope::from_bytes(vec![0u8; MIN_SEALED_WIRE_BYTES - 1]),
+        Err(RelayCryptoError::WireFrameTooShort {
+            actual: 1_249,
+            min: MIN_SEALED_WIRE_BYTES
+        })
+    ));
+    assert!(matches!(
+        SealedRelayEnvelope::from_bytes(vec![0u8; MAX_RELAY_ENVELOPE_WIRE_BYTES + 1]),
+        Err(RelayCryptoError::RelayEnvelopeTooLarge { .. })
+    ));
+}
+
+#[test]
+#[cfg_attr(miri, ignore)]
+fn secret_debug_redaction_for_keys_keyrings_and_opened_envelopes() -> TestOutcome {
+    let mut rng = DeterministicTestRng::from_tag(b"debug-redact");
+    let sender = incept_controller(KeyAlgorithm::Ed25519, 110)?;
+    let recipient = incept_controller(KeyAlgorithm::Ed25519, 111)?;
+    let kp = make_keypair(XWingKeyPurpose::RelayEnvelope, 112)?;
+    let pk = kp.public_key().clone();
+    let seed_hex = format!("{:02x?}", kp.export_xwing_seed().expose_secret());
+    let keyring = XWingEncryptionKeyring::new(kp);
+
+    let keyring_dbg = format!("{keyring:?}");
+    assert!(keyring_dbg.contains("[REDACTED]"));
+    assert!(!keyring_dbg.contains(&seed_hex));
+    assert!(format!("{pk:?}").contains("XWingPublicKey"));
+
+    let ctx = make_context(
+        &sender.aid,
+        &recipient.aid,
+        b"serde-cmd",
+        WakeClass::BackgroundSync,
+    )?;
+    let slot = SenderSigningSlot::single_key(&sender.custody);
+    let secret_msg = b"TOP_SECRET_PLAINTEXT_TOKEN_999";
+    let sealed = seal_relay(&ctx, &pk, &slot, secret_msg, &mut rng)?;
+    let opened = open_relay(
+        &ctx,
+        &keyring,
+        SenderAuthority::VerifiedKel(&sender.kel),
+        &sealed,
+    )?;
+    let opened_dbg = format!("{opened:?}");
+    assert!(opened_dbg.contains("OpenedRelayEnvelope"));
+    assert!(!opened_dbg.contains("TOP_SECRET_PLAINTEXT_TOKEN_999"));
+
+    let push_keyring = XWingEncryptionKeyring::new(make_keypair(XWingKeyPurpose::PushTeaser, 113)?);
+    let sealed_teaser = seal_push_teaser(
+        &ctx,
+        push_keyring.active_public_key(),
+        &slot,
+        secret_msg,
+        &mut rng,
+    )?;
+    let opened_teaser = open_push_teaser(
+        &ctx,
+        &push_keyring,
+        SenderAuthority::VerifiedKel(&sender.kel),
+        &sealed_teaser,
+    )?;
+    let opened_teaser_dbg = format!("{opened_teaser:?}");
+    assert!(opened_teaser_dbg.contains("OpenedPushTeaser"));
+    assert!(!opened_teaser_dbg.contains("TOP_SECRET_PLAINTEXT_TOKEN_999"));
+    Ok(())
+}
+
+#[test]
+#[cfg_attr(miri, ignore)]
+fn key_id_ord_hash_and_partial_cmp_laws() -> TestOutcome {
+    let kp = make_keypair(XWingKeyPurpose::RelayEnvelope, 112)?;
+    let pk = kp.public_key().clone();
+    let kid = kp.key_id();
+
+    let kid_other = XWingKeyId::from_bytes([0xFF; XWING_KEY_ID_BYTES]);
+    assert_eq!(kid.partial_cmp(&kid_other), Some(kid.cmp(&kid_other)));
+    assert_ne!(kid, kid_other);
+    let mut h1 = DefaultHasher::new();
+    kid.hash(&mut h1);
+    let mut h2 = DefaultHasher::new();
+    kid_other.hash(&mut h2);
+    assert_ne!(h1.finish(), h2.finish());
+    let mut kid_btree = BTreeSet::new();
+    kid_btree.insert(kid);
+    kid_btree.insert(kid_other);
+    assert_eq!(kid_btree.len(), 2);
+    let mut kid_hashset = HashSet::new();
+    kid_hashset.insert(kid);
+    kid_hashset.insert(XWingKeyId::derive(
+        XWingKeyPurpose::RelayEnvelope,
+        pk.as_bytes(),
+    ));
+    assert_eq!(kid_hashset.len(), 1);
+    assert!(format!("{kid:?}").starts_with("XWingKeyId("));
+    Ok(())
+}
+
+#[test]
+#[cfg_attr(miri, ignore)]
+fn command_id_ord_hash_and_partial_cmp_laws() -> TestOutcome {
+    let sender = incept_controller(KeyAlgorithm::Ed25519, 110)?;
+    let recipient = incept_controller(KeyAlgorithm::Ed25519, 111)?;
+    let cmd1 = CommandId::derive(&sender.aid, &recipient.aid, b"cmd-1")?;
+    let cmd2 = CommandId::derive(&sender.aid, &recipient.aid, b"cmd-2")?;
+    assert_eq!(CommandId::from_said(cmd1.as_said().clone()), cmd1);
+    assert_eq!(CommandId::from_qb64(&cmd1.to_qb64())?, cmd1);
+    assert_ne!(cmd1, cmd2);
+    assert_eq!(cmd1.partial_cmp(&cmd2), Some(cmd1.cmp(&cmd2)));
+    assert_eq!(cmd1.partial_cmp(&cmd1), Some(Ordering::Equal));
+    let mut ch1 = DefaultHasher::new();
+    cmd1.hash(&mut ch1);
+    let mut ch2 = DefaultHasher::new();
+    cmd2.hash(&mut ch2);
+    assert_ne!(ch1.finish(), ch2.finish());
+    assert!(matches!(
+        CommandId::from_qb64("invalid-said"),
+        Err(RelayCryptoError::InvalidCommandId)
+    ));
+    let mut cmd_btree = BTreeSet::new();
+    cmd_btree.insert(cmd1.clone());
+    cmd_btree.insert(cmd2.clone());
+    cmd_btree.insert(cmd1.clone());
+    assert_eq!(cmd_btree.len(), 2);
+    let mut cmd_hashset = HashSet::new();
+    cmd_hashset.insert(cmd1);
+    cmd_hashset.insert(cmd2);
+    assert_eq!(cmd_hashset.len(), 2);
+    Ok(())
+}
+
+#[test]
+#[cfg_attr(miri, ignore)]
+fn fail_closed_serde_across_all_wire_and_context_dtos() -> TestOutcome {
+    let mut rng = DeterministicTestRng::from_tag(b"serde-dtos");
+    let sender = incept_controller(KeyAlgorithm::Ed25519, 114)?;
+    let recipient = incept_controller(KeyAlgorithm::Ed25519, 115)?;
+    let relay_ring =
+        XWingEncryptionKeyring::new(make_keypair(XWingKeyPurpose::RelayEnvelope, 116)?);
+    let push_ring = XWingEncryptionKeyring::new(make_keypair(XWingKeyPurpose::PushTeaser, 117)?);
+
+    let ctx = make_context(
+        &sender.aid,
+        &recipient.aid,
+        b"dto-cmd",
+        WakeClass::UserActionRequired,
+    )?;
+    let slot = SenderSigningSlot::single_key(&sender.custody);
+    let sealed = seal_relay(
+        &ctx,
+        relay_ring.active_public_key(),
+        &slot,
+        b"body",
+        &mut rng,
+    )?;
+    let teaser = seal_push_teaser(
+        &ctx,
+        push_ring.active_public_key(),
+        &slot,
+        b"peek",
+        &mut rng,
+    )?;
+    let pk = relay_ring.active_public_key().clone();
+    let kid = pk.key_id();
+    let cmd = ctx.command_id().clone();
+
+    assert_eq!(
+        serde_json::from_str::<EnvelopeContext>(&serde_json::to_string(&ctx)?)?,
+        ctx
+    );
+    assert!(matches!(
+        EnvelopeContext::from_qb64("bad", "bad", &cmd.to_qb64(), WakeClass::BackgroundSync),
+        Err(RelayCryptoError::InvalidContextEncoding)
+    ));
+
+    assert_eq!(
+        serde_json::from_str::<XWingKeyId>(&serde_json::to_string(&kid)?)?,
+        kid
+    );
+    assert!(
+        serde_json::from_str::<XWingKeyId>(
+            r#"{"bytes":[0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0],"extra":1}"#
+        )
+        .is_err()
+    );
+
+    assert_eq!(
+        serde_json::from_str::<XWingPublicKey>(&serde_json::to_string(&pk)?)?,
+        pk
+    );
+    assert!(
+        serde_json::from_str::<XWingPublicKey>(r#"{"purpose":"RelayEnvelope","bytes":[1,2,3]}"#)
+            .is_err()
+    );
+
+    assert_eq!(
+        serde_json::from_str::<CommandId>(&serde_json::to_string(&cmd)?)?,
+        cmd
+    );
+    assert!(serde_json::from_str::<CommandId>(r#"{"said":"bad"}"#).is_err());
+
+    assert_eq!(
+        serde_json::from_str::<SealedRelayEnvelope>(&serde_json::to_string(&sealed)?)?,
+        sealed
+    );
+    assert!(serde_json::from_str::<SealedRelayEnvelope>(r#"{"bytes":[1,2,3]}"#).is_err());
+
+    assert_eq!(
+        serde_json::from_str::<SealedPushTeaser>(&serde_json::to_string(&teaser)?)?,
+        teaser
+    );
+    assert!(serde_json::from_str::<SealedPushTeaser>(r#"{"bytes":[1,2,3]}"#).is_err());
+    Ok(())
+}
+
+/// Bounded end-to-end smoke test executed directly under Miri (`-Zmiri-many-seeds=0..2`)
+/// exercising X-Wing ML-KEM-768 + X25519 + HKDF-SHA256 + AES-256-GCM seal/open, `SecretBox`
+/// seed handoff, `ZeroizeOnDrop`, and non-transferable basic prefix auth without exceeding CI budgets.
+#[test]
+fn miri_exercised_xwing_relay_push_and_secret_box_smoke() -> TestOutcome {
+    let mut rng = DeterministicTestRng::from_tag(b"miri-smoke");
+    let infra = SoftwareKeyPair::from_seed_with_transferability(
+        KeyAlgorithm::Ed25519,
+        KeyTransferability::NonTransferable,
+        test_seed(120)?,
+    )?;
+    let prefix = infra.basic_prefix();
+    let aid = Identifier::Basic(prefix.clone());
+    let ctx = make_context(&aid, &aid, b"miri-cmd", WakeClass::UserActionRequired)?;
+    let slot = SenderSigningSlot::single_key(&infra);
+
+    let push_kp = make_keypair(XWingKeyPurpose::PushTeaser, 121)?;
+    let seed = SecretSeed::from_secret_box(push_kp.export_xwing_seed())?;
+    let reloaded = XWingEncryptionKeyring::new(XWingKeyPair::from_xwing_seed(
+        XWingKeyPurpose::PushTeaser,
+        seed,
+    ));
+    let sealed = seal_push_teaser(&ctx, reloaded.active_public_key(), &slot, b"hi", &mut rng)?;
+    assert!(sealed.as_bytes().len() <= MAX_PUSH_TEASER_WIRE_BYTES);
+    let opened = open_push_teaser(
+        &ctx,
+        &reloaded,
+        SenderAuthority::BasicPrefix(&prefix),
+        &sealed,
+    )?;
+    assert_eq!(opened.plaintext(), b"hi");
+    assert_eq!(opened.verified_signature_count(), 1);
+    Ok(())
+}
+
+proptest! {
+    #![proptest_config(ProptestConfig::with_cases(24))]
+
+    #[test]
+    #[cfg_attr(miri, ignore)]
+    fn prop_relay_and_push_teaser_round_trip_and_bound(
+        payload in proptest::collection::vec(any::<u8>(), 0..=1_200),
+        wake_idx in 0u8..2u8,
+        seed_byte in 1u8..=200u8,
+    ) {
+        let mut rng = DeterministicTestRng::from_tag(&[b'p', seed_byte]);
+        let Ok(sender) = incept_controller(KeyAlgorithm::Ed25519, seed_byte) else {
+            prop_assert!(false, "sender inception failed");
+            return Ok(());
+        };
+        let Ok(recipient) = incept_controller(KeyAlgorithm::Ed25519, seed_byte.wrapping_add(1).max(1)) else {
+            prop_assert!(false, "recipient inception failed");
+            return Ok(());
+        };
+        let wake = if wake_idx == 0 {
+            WakeClass::UserActionRequired
+        } else {
+            WakeClass::BackgroundSync
+        };
+        let Ok(ctx) = make_context(&sender.aid, &recipient.aid, &payload, wake) else {
+            prop_assert!(false, "context construction failed");
+            return Ok(());
+        };
+        let slot = SenderSigningSlot::single_key(&sender.custody);
+
+        let Ok(relay_kp) = make_keypair(XWingKeyPurpose::RelayEnvelope, seed_byte) else {
+            prop_assert!(false, "relay keypair failed");
+            return Ok(());
+        };
+        let relay_ring = XWingEncryptionKeyring::new(relay_kp);
+        let Ok(sealed) = seal_relay(&ctx, relay_ring.active_public_key(), &slot, &payload, &mut rng) else {
+            prop_assert!(false, "relay seal failed");
+            return Ok(());
+        };
+        let Ok(opened) = open_relay(&ctx, &relay_ring, SenderAuthority::VerifiedKel(&sender.kel), &sealed) else {
+            prop_assert!(false, "relay open failed");
+            return Ok(());
+        };
+        prop_assert_eq!(opened.plaintext(), payload.as_slice());
+
+        let Ok(push_kp) = make_keypair(XWingKeyPurpose::PushTeaser, seed_byte) else {
+            prop_assert!(false, "push keypair failed");
+            return Ok(());
+        };
+        let push_ring = XWingEncryptionKeyring::new(push_kp);
+        let max_pt = MAX_PUSH_TEASER_WIRE_BYTES - MIN_SEALED_WIRE_BYTES;
+        let teaser_res = seal_push_teaser(&ctx, push_ring.active_public_key(), &slot, &payload, &mut rng);
+        if payload.len() <= max_pt {
+            let Ok(sealed_t) = teaser_res else {
+                prop_assert!(false, "teaser <= 2 KiB must succeed");
+                return Ok(());
+            };
+            prop_assert!(sealed_t.as_bytes().len() <= MAX_PUSH_TEASER_WIRE_BYTES);
+            let Ok(opened_t) = open_push_teaser(&ctx, &push_ring, SenderAuthority::VerifiedKel(&sender.kel), &sealed_t) else {
+                prop_assert!(false, "teaser open failed");
+                return Ok(());
+            };
+            prop_assert_eq!(opened_t.plaintext(), payload.as_slice());
+        } else {
+            let too_large = matches!(teaser_res, Err(RelayCryptoError::PushTeaserTooLarge { .. }));
+            prop_assert!(too_large);
+        }
+    }
+}

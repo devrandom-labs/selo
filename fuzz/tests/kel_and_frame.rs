@@ -6,8 +6,10 @@
 //! coverage-guided fuzzing with ASan on the pinned nightly toolchain (`nix develop .#fuzz`).
 
 use selo_core::{
-    CesrFrame, KelCommitProof, PendingRotation, PromotionReceipt, RotationCommandId,
-    RotationLedger, RotationPhase,
+    CesrFrame, CommandId, EnvelopeContext, KelCommitProof, PendingRotation, PromotionReceipt,
+    RotationCommandId, RotationLedger, RotationPhase, SealedPushTeaser, SealedRelayEnvelope,
+    SecretSeed, SenderAuthority, WakeClass, XWingEncryptionKeyring, XWingKeyPair, XWingKeyPurpose,
+    XWingPublicKey, open_push_teaser, open_relay, parse_non_transferable_basic_prefix,
 };
 use selo_verify::{VerificationPolicy, Verifier};
 
@@ -127,6 +129,71 @@ fn pending_rotation_and_ledger_never_panic() {
                     assert_eq!(ledger.active_generation(), before.active_generation());
                 }
             }
+        }
+    });
+}
+
+#[test]
+fn xwing_relay_and_push_teaser_never_panic() {
+    let verifier = Verifier::new(VerificationPolicy::standard());
+    let Ok(sender_kel) = verifier.verify_kel_stream(PINNED_ISSUER_ICP) else {
+        panic!("pinned issuer-icp fixture must verify");
+    };
+    let sender_aid = sender_kel.state().prefix().clone().into_static();
+    let Ok(command_id) = CommandId::derive(&sender_aid, &sender_aid, b"fuzz-cmd") else {
+        panic!("command id derivation must succeed");
+    };
+    let ctx = EnvelopeContext::new(
+        sender_aid.clone(),
+        sender_aid,
+        command_id,
+        WakeClass::UserActionRequired,
+    );
+
+    let mut relay_seed_bytes = [0x21u8; 32];
+    let Ok(relay_seed) = SecretSeed::from_bytes(&mut relay_seed_bytes) else {
+        panic!("non-zero seed");
+    };
+    let relay_ring =
+        XWingEncryptionKeyring::new(XWingKeyPair::from_seed(XWingKeyPurpose::RelayEnvelope, relay_seed));
+
+    let mut push_seed_bytes = [0x42u8; 32];
+    let Ok(push_seed) = SecretSeed::from_bytes(&mut push_seed_bytes) else {
+        panic!("non-zero seed");
+    };
+    let push_ring =
+        XWingEncryptionKeyring::new(XWingKeyPair::from_seed(XWingKeyPurpose::PushTeaser, push_seed));
+
+    bolero::check!().for_each(|input: &[u8]| {
+        let _ = XWingPublicKey::from_bytes(XWingKeyPurpose::RelayEnvelope, input);
+        let _ = XWingPublicKey::from_bytes(XWingKeyPurpose::PushTeaser, input);
+        let _ = serde_json::from_slice::<XWingPublicKey>(input);
+        let _ = serde_json::from_slice::<EnvelopeContext>(input);
+        let _ = serde_json::from_slice::<CommandId>(input);
+        let _ = serde_json::from_slice::<SealedRelayEnvelope>(input);
+        let _ = serde_json::from_slice::<SealedPushTeaser>(input);
+
+        if let Ok(text) = core::str::from_utf8(input) {
+            let _ = CommandId::from_qb64(text);
+            let _ = parse_non_transferable_basic_prefix(text);
+        }
+
+        if let Ok(sealed) = SealedRelayEnvelope::from_bytes(input.to_vec()) {
+            let _ = open_relay(
+                &ctx,
+                &relay_ring,
+                SenderAuthority::VerifiedKel(&sender_kel),
+                &sealed,
+            );
+        }
+        if let Ok(sealed) = SealedPushTeaser::from_bytes(input.to_vec()) {
+            assert!(sealed.as_bytes().len() <= selo_core::MAX_PUSH_TEASER_WIRE_BYTES);
+            let _ = open_push_teaser(
+                &ctx,
+                &push_ring,
+                SenderAuthority::VerifiedKel(&sender_kel),
+                &sealed,
+            );
         }
     });
 }

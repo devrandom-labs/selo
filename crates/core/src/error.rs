@@ -8,9 +8,12 @@ use cesr::core::indexer::error::IndexerValidationError;
 use cesr::core::matter::error::MatterBuildError;
 use cesr::crypto::DigestError;
 use cesr_stream::ParseError;
+use hpke::HpkeError;
 use keri::Rejection;
 use keri_codec::{CodecError, EventMessageError, FrameError};
 use selo_verify::MAX_WIRE_FRAME_BYTES;
+
+use crate::relay_crypto::{XWingKeyId, XWingKeyPurpose};
 
 /// Failure constructing or validating a [`crate::CesrFrame`] or [`crate::PendingRotation`].
 #[derive(Debug, thiserror::Error)]
@@ -305,4 +308,154 @@ pub enum ControllerError<E: core::error::Error> {
     /// Rehydration inputs (`VerifiedKel`, `PendingRotation`, `LastPromotedRotation`) are inconsistent.
     #[error("controller rehydration inputs are inconsistent with verified KEL")]
     InvalidRehydrationState,
+}
+
+/// Failure during RFC 9180 HPKE `XWing + AesGcm256` Relay E2EE or Push-Teaser operations.
+#[derive(Debug, thiserror::Error)]
+pub enum RelayCryptoError<E: core::error::Error> {
+    /// Sender signing backend failed.
+    #[error("sender signer backend failed: {source}")]
+    Signer {
+        /// Authoritative signer error.
+        #[source]
+        source: E,
+    },
+    /// Secret seed or custody construction failed.
+    #[error("secret seed validation failed: {source}")]
+    Custody {
+        /// Authoritative custody error.
+        #[source]
+        source: CustodyError,
+    },
+    /// CESR matter primitive construction failed.
+    #[error("CESR primitive encoding failed: {source}")]
+    KeyEncoding {
+        /// Underlying CESR matter build failure.
+        #[source]
+        source: MatterBuildError,
+    },
+    /// X-Wing public key byte slice length did not equal 1,216 bytes.
+    #[error("X-Wing public key must be 1216 bytes, got {actual}")]
+    InvalidPublicKeyLength {
+        /// Observed byte length.
+        actual: usize,
+    },
+    /// X-Wing public key failed RFC 9180 / ML-KEM-768 encapsulation key validation.
+    #[error("X-Wing public key encoding is invalid: {source}")]
+    InvalidPublicKey {
+        /// Authoritative HPKE error.
+        #[source]
+        source: HpkeError,
+    },
+    /// X-Wing public key carried a non-contributory low-order X25519 point.
+    #[error("X-Wing public key contains a non-contributory X25519 point")]
+    NonContributoryPublicKey,
+    /// Key slot version was `0` or `previous.version >= active.version`.
+    #[error("X-Wing key slot version must be >= 1 and strictly monotonic across active/previous")]
+    InvalidKeyVersion,
+    /// Key or keyring purpose disagreed with the requested Relay or Push-Teaser operation.
+    #[error("X-Wing key purpose mismatch: expected {expected:?}, got {actual:?}")]
+    KeyPurposeMismatch {
+        /// Required key purpose.
+        expected: XWingKeyPurpose,
+        /// Supplied key purpose.
+        actual: XWingKeyPurpose,
+    },
+    /// Keyring rotation or rehydration reused an existing active or previous key.
+    #[error("X-Wing keyring rotation cannot reuse the active or previous key")]
+    DuplicateKeyInRotation,
+    /// Keyring version counter reached `u64::MAX`.
+    #[error("X-Wing keyring version counter overflow")]
+    VersionOverflow,
+    /// Command identifier qb64 string was malformed or non-canonical.
+    #[error("command identifier must be a canonical CESR SAID")]
+    InvalidCommandId,
+    /// Routing context qb64 encoding or field length bounds were invalid.
+    #[error("envelope context encoding or field length bounds are invalid")]
+    InvalidContextEncoding,
+    /// A transferable basic prefix (`D...` / `1AAJ...`) was supplied without a verified KEL.
+    #[error("transferable basic prefix requires VerifiedKel sender authority")]
+    TransferableBasicPrefixRequiresKel,
+    /// Sealed wire frame was shorter than the minimum valid sealed envelope size.
+    #[error("sealed wire frame length {actual} is shorter than minimum {min} bytes")]
+    WireFrameTooShort {
+        /// Observed byte length.
+        actual: usize,
+        /// Minimum valid byte length.
+        min: usize,
+    },
+    /// Outer sealed wire version byte was unsupported.
+    #[error("unsupported sealed wire version {version}")]
+    UnsupportedWireVersion {
+        /// Observed wire version byte.
+        version: u8,
+    },
+    /// Outer sealed wire purpose byte disagreed with the expected envelope type.
+    #[error("sealed wire purpose mismatch: expected {expected:?}, got tag {actual:#04x}")]
+    WirePurposeMismatch {
+        /// Expected key purpose.
+        expected: XWingKeyPurpose,
+        /// Observed wire purpose byte.
+        actual: u8,
+    },
+    /// Push teaser exceeded the hard `2 KiB` (`2,048`-byte) wire limit.
+    #[error("sealed push teaser is {wire_bytes} bytes, exceeding hard {max_bytes}-byte limit")]
+    PushTeaserTooLarge {
+        /// Computed or observed wire byte length.
+        wire_bytes: usize,
+        /// Maximum permitted wire bytes (`2,048`).
+        max_bytes: usize,
+    },
+    /// Relay envelope exceeded the bounded `1 MiB` wire ceiling.
+    #[error("sealed relay envelope is {wire_bytes} bytes, exceeding {max_bytes}-byte limit")]
+    RelayEnvelopeTooLarge {
+        /// Computed or observed wire byte length.
+        wire_bytes: usize,
+        /// Maximum permitted wire bytes (`1,048,576`).
+        max_bytes: usize,
+    },
+    /// Signer's current verifying key is not an active signing key in the verified KEL.
+    #[error("sender signer verifying key is not active in the supplied verified KEL")]
+    SenderKeyNotActive,
+    /// Signature list was empty or exceeded `MAX_INNER_SIGNATURES`.
+    #[error("inner signature count {actual} must be within 1..={max}")]
+    InvalidSignatureCount {
+        /// Supplied signature count.
+        actual: usize,
+        /// Maximum permitted signature count.
+        max: usize,
+    },
+    /// RFC 9180 HPKE seal operation failed.
+    #[error("RFC 9180 HPKE seal failed: {source}")]
+    HpkeSeal {
+        /// Authoritative HPKE error.
+        #[source]
+        source: HpkeError,
+    },
+    /// Neither `active` nor `previous` key in the keyring matched `recipient_key_id`.
+    #[error("unknown recipient X-Wing key ID {key_id:?}")]
+    UnknownRecipientKey {
+        /// Wire key ID requested by the sealed envelope.
+        key_id: XWingKeyId,
+    },
+    /// RFC 9180 HPKE decapsulation or AES-256-GCM AEAD authentication failed.
+    #[error("RFC 9180 HPKE open failed: {source}")]
+    HpkeOpen {
+        /// Authoritative HPKE error.
+        #[source]
+        source: HpkeError,
+    },
+    /// Decrypted inner payload failed strict canonical framing validation.
+    #[error("decrypted inner payload is malformed or contains trailing bytes")]
+    MalformedInnerPayload,
+    /// Sender authority or latched signing AID disagreed with `context.sender_aid()`.
+    #[error("sender authority identifier does not match envelope context sender_aid")]
+    SenderAidMismatch,
+    /// Inner KERI signature verification against sender authority failed.
+    #[error("sender KERI signature verification failed: {source}")]
+    SenderAuthenticationFailed {
+        /// Authoritative KERI signature rejection.
+        #[source]
+        source: Rejection,
+    },
 }
