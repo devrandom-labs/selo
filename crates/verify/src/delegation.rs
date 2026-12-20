@@ -277,6 +277,7 @@ mod kani_proofs {
     }
 
     #[kani::proof]
+    #[kani::unwind(8)]
     fn proof_seal_matches_coordinate_reflexive_and_symmetric() {
         let a_aid_code = pick_code();
         let a_said_code = pick_code();
@@ -324,6 +325,7 @@ mod kani_proofs {
     }
 
     #[kani::proof]
+    #[kani::unwind(8)]
     fn proof_seal_matches_coordinate_rejects_any_single_field_mutation() {
         let aid_idx: usize = kani::any();
         kani::assume(aid_idx < SAMPLE_CODES.len());
@@ -386,6 +388,7 @@ mod kani_proofs {
     }
 
     #[kani::proof]
+    #[kani::unwind(8)]
     fn proof_first_matching_anchor_soundness_and_minimality() {
         let target_aid: [u8; 2] = kani::any();
         let target_said: [u8; 2] = kani::any();
@@ -441,10 +444,11 @@ mod kani_proofs {
             Some(idx) => {
                 assert!(idx < slots.len());
                 assert!(matched[idx]);
-                let mut earlier = 0;
-                while earlier < idx {
-                    assert!(!matched[earlier]);
-                    earlier += 1;
+                if idx > 0 {
+                    assert!(!matched[0]);
+                }
+                if idx > 1 {
+                    assert!(!matched[1]);
                 }
             }
             None => {
