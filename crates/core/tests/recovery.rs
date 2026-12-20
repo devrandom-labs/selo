@@ -175,13 +175,34 @@ fn encode_custom_bytes<Ck: Checksum>(hrp_str: &str, payload: &[u8]) -> String {
         .collect()
 }
 
-fn alternate_bech32_char(ch: char, upper: bool) -> char {
-    if upper {
-        if ch == 'Q' { 'P' } else { 'Q' }
-    } else if ch == 'q' {
-        'p'
-    } else {
-        'q'
+#[derive(Clone, Copy)]
+enum CardLetterCase {
+    Lower,
+    Upper,
+}
+
+#[derive(Clone, Copy)]
+enum RecoveryTier {
+    Tier1Card,
+    Tier2Kit,
+}
+
+fn alternate_bech32_char(ch: char, case: CardLetterCase) -> char {
+    match case {
+        CardLetterCase::Upper => {
+            if ch == 'Q' {
+                'P'
+            } else {
+                'Q'
+            }
+        }
+        CardLetterCase::Lower => {
+            if ch == 'q' {
+                'p'
+            } else {
+                'q'
+            }
+        }
     }
 }
 
@@ -193,13 +214,13 @@ fn mutate_char_at(input: &str, char_idx: usize, replacement: char) -> String {
 
 fn run_full_recovery_rotation_for_algorithm(
     algorithm: KeyAlgorithm,
-    use_tier2_kit: bool,
+    tier: RecoveryTier,
 ) -> TestOutcome {
-    let tag = match (algorithm, use_tier2_kit) {
-        (KeyAlgorithm::Ed25519, true) => b"tier2-ed25519".as_slice(),
-        (KeyAlgorithm::Secp256r1, true) => b"tier2-p256".as_slice(),
-        (KeyAlgorithm::Ed25519, false) => b"tier1-ed25519".as_slice(),
-        (KeyAlgorithm::Secp256r1, false) => b"tier1-p256".as_slice(),
+    let tag = match (algorithm, tier) {
+        (KeyAlgorithm::Ed25519, RecoveryTier::Tier2Kit) => b"tier2-ed25519".as_slice(),
+        (KeyAlgorithm::Secp256r1, RecoveryTier::Tier2Kit) => b"tier2-p256".as_slice(),
+        (KeyAlgorithm::Ed25519, RecoveryTier::Tier1Card) => b"tier1-ed25519".as_slice(),
+        (KeyAlgorithm::Secp256r1, RecoveryTier::Tier1Card) => b"tier1-p256".as_slice(),
         _ => b"other".as_slice(),
     };
     let mut rng = DeterministicRng::from_tag(tag);
@@ -217,39 +238,42 @@ fn run_full_recovery_rotation_for_algorithm(
         CommitmentMatch::Matched
     );
 
-    let (recovered_keypair, backed_up_seed) = if use_tier2_kit {
-        let passphrase = make_passphrase("lost-phone-recovery-passphrase")?;
-        let secret_key = RecoverySecretKey::generate(&mut rng)?;
-        let kit = seal_recovery_kit(
-            incepted.aid.clone(),
-            &recovery_card,
-            &passphrase,
-            &secret_key,
-            Argon2Params::constrained(),
-            &mut rng,
-        )?;
-        let decoded_wire = RecoveryKit::from_wire_bytes(&kit.to_wire_bytes())?;
-        assert_eq!(decoded_wire, kit);
-        let decoded_json: RecoveryKit = serde_json::from_str(&serde_json::to_string(&kit)?)?;
-        assert_eq!(decoded_json, kit);
+    let (recovered_keypair, backed_up_seed) = match tier {
+        RecoveryTier::Tier2Kit => {
+            let passphrase = make_passphrase("lost-phone-recovery-passphrase")?;
+            let secret_key = RecoverySecretKey::generate(&mut rng)?;
+            let kit = seal_recovery_kit(
+                incepted.aid.clone(),
+                &recovery_card,
+                &passphrase,
+                &secret_key,
+                Argon2Params::constrained(),
+                &mut rng,
+            )?;
+            let decoded_wire = RecoveryKit::from_wire_bytes(&kit.to_wire_bytes())?;
+            assert_eq!(decoded_wire, kit);
+            let decoded_json: RecoveryKit = serde_json::from_str(&serde_json::to_string(&kit)?)?;
+            assert_eq!(decoded_json, kit);
 
-        let opened: OpenedRecoveryKit =
-            open_recovery_kit(&decoded_json, &incepted.aid, &passphrase, &secret_key)?;
-        assert_eq!(
-            opened.matches_kel_next_commitments(&verified_icp)?,
-            CommitmentMatch::Matched
-        );
-        let exported = opened.export_seed();
-        (opened.into_keypair(), exported)
-    } else {
-        let printable = recovery_card.to_printable_groups();
-        let decoded = RecoveryCard::from_bech32m(&printable)?;
-        assert_eq!(
-            decoded.matches_kel_next_commitments(&verified_icp),
-            CommitmentMatch::Matched
-        );
-        let exported = decoded.export_seed();
-        (decoded.into_keypair(), exported)
+            let opened: OpenedRecoveryKit =
+                open_recovery_kit(&decoded_json, &incepted.aid, &passphrase, &secret_key)?;
+            assert_eq!(
+                opened.matches_kel_next_commitments(&verified_icp)?,
+                CommitmentMatch::Matched
+            );
+            let exported = opened.export_seed();
+            (opened.into_keypair(), exported)
+        }
+        RecoveryTier::Tier1Card => {
+            let printable = recovery_card.to_printable_groups();
+            let decoded = RecoveryCard::from_bech32m(&printable)?;
+            assert_eq!(
+                decoded.matches_kel_next_commitments(&verified_icp),
+                CommitmentMatch::Matched
+            );
+            let exported = decoded.export_seed();
+            (decoded.into_keypair(), exported)
+        }
     };
 
     let mut recovery_custody = SoftwareCustody::for_recovery(
@@ -288,16 +312,16 @@ fn run_full_recovery_rotation_for_algorithm(
 #[test]
 #[cfg_attr(miri, ignore)]
 fn tier2_full_recovery_lifecycle_ed25519_and_p256() -> TestOutcome {
-    run_full_recovery_rotation_for_algorithm(KeyAlgorithm::Ed25519, true)?;
-    run_full_recovery_rotation_for_algorithm(KeyAlgorithm::Secp256r1, true)?;
+    run_full_recovery_rotation_for_algorithm(KeyAlgorithm::Ed25519, RecoveryTier::Tier2Kit)?;
+    run_full_recovery_rotation_for_algorithm(KeyAlgorithm::Secp256r1, RecoveryTier::Tier2Kit)?;
     Ok(())
 }
 
 #[test]
 #[cfg_attr(miri, ignore)]
 fn tier1_offline_card_recovery_lifecycle_ed25519_and_p256() -> TestOutcome {
-    run_full_recovery_rotation_for_algorithm(KeyAlgorithm::Ed25519, false)?;
-    run_full_recovery_rotation_for_algorithm(KeyAlgorithm::Secp256r1, false)?;
+    run_full_recovery_rotation_for_algorithm(KeyAlgorithm::Ed25519, RecoveryTier::Tier1Card)?;
+    run_full_recovery_rotation_for_algorithm(KeyAlgorithm::Secp256r1, RecoveryTier::Tier1Card)?;
     Ok(())
 }
 
@@ -361,6 +385,34 @@ fn tier2_rfc9106_standard_64mib_seal_and_open_round_trip() -> TestOutcome {
     Ok(())
 }
 
+const EXPECTED_GOLDEN_CARD_BECH32M: &str =
+    "selorec1qyqmqv3tvd4022knjsamnh20fawkq2zmn98tkjg3p7tjpcvwwrwrpwguhq0xk";
+const EXPECTED_GOLDEN_CARD_GROUPED: &str =
+    "SELOREC1-QYQM-QV3T-VD40-22KN-JSAM-NH20-FAWK-Q2ZM-N98T-KJG3-P7TJ-PCVW-WRWR-PWGU-HQ0X-K";
+const EXPECTED_GOLDEN_SK_BECH32M: &str =
+    "selokey1q8mu2jq5f8ecxs0jx5dj5wgafrf5d78vd8gzczukd52r49f3zucrcqk0f29";
+const EXPECTED_GOLDEN_SK_GROUPED: &str =
+    "SELOKEY1-Q8MU-2JQ5-F8EC-XS0J-X5DJ-5WGA-FRF5-D78V-D8GZ-CZUK-D52R-49F3-ZUCR-CQK0-F29";
+const EXPECTED_GOLDEN_KEY_COMMITMENT: [u8; 32] = [
+    86, 182, 254, 187, 188, 250, 120, 37, 51, 60, 141, 135, 172, 159, 220, 59, 233, 241, 40, 81,
+    14, 153, 20, 41, 253, 138, 12, 178, 85, 146, 43, 28,
+];
+const EXPECTED_GOLDEN_KIT_WIRE: [u8; 282] = [
+    83, 82, 75, 49, 1, 1, 0, 0, 76, 0, 0, 0, 0, 2, 0, 0, 0, 1, 108, 233, 211, 112, 72, 255, 240,
+    101, 249, 13, 127, 175, 195, 195, 139, 40, 56, 11, 252, 162, 217, 67, 82, 155, 117, 48, 210,
+    169, 237, 27, 195, 41, 0, 51, 39, 65, 81, 111, 87, 168, 171, 16, 105, 102, 86, 182, 254, 187,
+    188, 250, 120, 37, 51, 60, 141, 135, 172, 159, 220, 59, 233, 241, 40, 81, 14, 153, 20, 41, 253,
+    138, 12, 178, 85, 146, 43, 28, 0, 44, 69, 72, 82, 101, 71, 70, 49, 55, 104, 113, 118, 82, 72,
+    115, 80, 48, 53, 54, 102, 105, 111, 73, 113, 48, 48, 75, 53, 98, 119, 79, 89, 79, 95, 69, 105,
+    95, 114, 106, 69, 50, 90, 76, 48, 99, 0, 88, 48, 68, 66, 72, 120, 110, 45, 52, 108, 102, 79,
+    72, 84, 49, 108, 121, 90, 104, 118, 84, 66, 119, 80, 89, 120, 56, 76, 53, 105, 114, 71, 67, 87,
+    81, 88, 80, 56, 45, 65, 68, 109, 85, 71, 67, 116, 104, 121, 74, 97, 83, 52, 73, 85, 70, 78, 67,
+    84, 69, 102, 112, 104, 98, 72, 90, 56, 97, 89, 115, 56, 118, 87, 120, 74, 54, 82, 113, 74, 73,
+    114, 79, 68, 122, 108, 85, 85, 72, 101, 103, 0, 50, 156, 67, 45, 126, 128, 102, 44, 140, 226,
+    55, 13, 38, 186, 111, 92, 166, 63, 40, 116, 232, 243, 159, 211, 164, 44, 227, 182, 239, 27, 16,
+    137, 166, 201, 44, 1, 134, 120, 182, 166, 77, 23, 17, 42, 159, 5, 163, 40, 37, 82, 149,
+];
+
 #[test]
 #[cfg_attr(miri, ignore)]
 fn pinned_deterministic_golden_vectors_are_stable() -> TestOutcome {
@@ -370,18 +422,16 @@ fn pinned_deterministic_golden_vectors_are_stable() -> TestOutcome {
     let secret_key = RecoverySecretKey::generate(&mut rng)?;
     let passphrase = make_passphrase("selo-golden-passphrase-v1")?;
 
-    let card_bech32m = card.to_bech32m();
-    let card_grouped = card.to_printable_groups();
-    let sk_bech32m = secret_key.to_bech32m();
-    let sk_grouped = secret_key.to_printable_groups();
-
+    assert_eq!(card.to_bech32m().as_str(), EXPECTED_GOLDEN_CARD_BECH32M);
     assert_eq!(
-        (card_bech32m.len(), card_grouped.split('-').count()),
-        (69, 17)
+        card.to_printable_groups().as_str(),
+        EXPECTED_GOLDEN_CARD_GROUPED
     );
-    assert_eq!((sk_bech32m.len(), sk_grouped.split('-').count()), (67, 16));
-    assert!(card_bech32m.starts_with("selorec1") && card_grouped.starts_with("SELOREC1-"));
-    assert!(sk_bech32m.starts_with("selokey1") && sk_grouped.starts_with("SELOKEY1-"));
+    assert_eq!(secret_key.to_bech32m().as_str(), EXPECTED_GOLDEN_SK_BECH32M);
+    assert_eq!(
+        secret_key.to_printable_groups().as_str(),
+        EXPECTED_GOLDEN_SK_GROUPED
+    );
 
     let kit = seal_recovery_kit(
         aid.clone(),
@@ -391,28 +441,21 @@ fn pinned_deterministic_golden_vectors_are_stable() -> TestOutcome {
         Argon2Params::constrained(),
         &mut rng,
     )?;
-    let wire_a = kit.to_wire_bytes();
-    assert_eq!(wire_a.len(), 282);
-    assert_eq!(&wire_a[..4], b"SRK1");
+    assert_eq!(kit.key_commitment(), &EXPECTED_GOLDEN_KEY_COMMITMENT);
+    assert_eq!(kit.to_wire_bytes().as_slice(), &EXPECTED_GOLDEN_KIT_WIRE);
 
-    let mut rng_b = DeterministicRng::from_tag(b"selo-recovery-golden-v1");
-    let card_b = RecoveryCard::generate(KeyAlgorithm::Ed25519, &mut rng_b)?;
-    let sk_b = RecoverySecretKey::generate(&mut rng_b)?;
-    let kit_b = seal_recovery_kit(
-        aid,
-        &card_b,
-        &passphrase,
-        &sk_b,
-        Argon2Params::constrained(),
-        &mut rng_b,
-    )?;
+    // Decode & open directly from the pinned literal bytes to catch any breaking wire/KDF drift.
+    let parsed_kit = RecoveryKit::from_wire_bytes(&EXPECTED_GOLDEN_KIT_WIRE)?;
+    let parsed_sk = RecoverySecretKey::from_bech32m(EXPECTED_GOLDEN_SK_GROUPED)?;
+    let parsed_card = RecoveryCard::from_bech32m(EXPECTED_GOLDEN_CARD_GROUPED)?;
+    let opened = open_recovery_kit(&parsed_kit, &aid, &passphrase, &parsed_sk)?;
     assert_eq!(
-        (&*card_b.to_bech32m(), &*sk_b.to_bech32m()),
-        (&*card_bech32m, &*sk_bech32m)
+        opened.pre_rotation_commitment(),
+        parsed_card.pre_rotation_commitment()
     );
     assert_eq!(
-        (kit_b.to_wire_bytes(), kit_b.key_commitment()),
-        (wire_a, kit.key_commitment())
+        opened.export_seed().expose_secret(),
+        parsed_card.export_seed().expose_secret()
     );
     Ok(())
 }
@@ -505,8 +548,9 @@ fn passphrase_length_and_utf8_boundaries_fail_closed() {
 #[test]
 fn passphrase_invalid_utf8_zeroizes_and_secret_bytes_match_rules() {
     let mut invalid_utf8 = vec![0xFF, 0xFE, 0xFD, 0xFC, 0xFB, 0xFA, 0xF9, 0xF8];
+    let invalid_res = RecoveryPassphrase::from_utf8_bytes(&mut invalid_utf8);
     assert!(matches!(
-        RecoveryPassphrase::from_utf8_bytes(&mut invalid_utf8),
+        invalid_res,
         Err(RecoveryError::InvalidPassphraseUtf8)
     ));
     assert!(invalid_utf8.iter().all(|&b| b == 0));
@@ -548,10 +592,8 @@ fn secret_key_entropy_boundaries_and_constant_time_equality() -> TestOutcome {
         ascending,
         descending,
     ] {
-        assert!(matches!(
-            RecoverySecretKey::from_bytes(&mut weak),
-            Err(RecoveryError::WeakSecretKey)
-        ));
+        let res = RecoverySecretKey::from_bytes(&mut weak);
+        assert!(matches!(res, Err(RecoveryError::WeakSecretKey)));
         assert_eq!(weak, [0u8; RECOVERY_SECRET_KEY_BYTES]);
     }
 
@@ -631,17 +673,15 @@ fn non_transferable_keypair_and_aid_are_rejected() -> TestOutcome {
     let card = RecoveryCard::generate(KeyAlgorithm::Ed25519, &mut rng)?;
     let sk = RecoverySecretKey::generate(&mut rng)?;
     let pass = make_passphrase("non-transferable-aid-check")?;
-    assert!(matches!(
-        seal_recovery_kit(
-            non_xfr_aid,
-            &card,
-            &pass,
-            &sk,
-            Argon2Params::constrained(),
-            &mut rng
-        ),
-        Err(RecoveryError::NonTransferableAid)
-    ));
+    let seal_res = seal_recovery_kit(
+        non_xfr_aid,
+        &card,
+        &pass,
+        &sk,
+        Argon2Params::constrained(),
+        &mut rng,
+    );
+    assert!(matches!(seal_res, Err(RecoveryError::NonTransferableAid)));
     Ok(())
 }
 
@@ -768,7 +808,11 @@ fn bech32m_exhaustive_single_char_typo_location() -> TestOutcome {
     let card_canon = card.to_bech32m();
     for pos in 8..card_canon.len() {
         let orig = card_canon.as_bytes()[pos] as char;
-        let mutated = mutate_char_at(&card_canon, pos, alternate_bech32_char(orig, false));
+        let mutated = mutate_char_at(
+            &card_canon,
+            pos,
+            alternate_bech32_char(orig, CardLetterCase::Lower),
+        );
         assert!(matches!(
             RecoveryCard::from_bech32m(&mutated),
             Err(RecoveryError::InvalidCardChecksum { suspected_position: Some(found) }) if found == pos
@@ -780,7 +824,11 @@ fn bech32m_exhaustive_single_char_typo_location() -> TestOutcome {
         if pos <= 8 || ch == '-' {
             continue;
         }
-        let mutated = mutate_char_at(&card_grouped, pos, alternate_bech32_char(ch, true));
+        let mutated = mutate_char_at(
+            &card_grouped,
+            pos,
+            alternate_bech32_char(ch, CardLetterCase::Upper),
+        );
         assert!(matches!(
             RecoveryCard::from_bech32m(&mutated),
             Err(RecoveryError::InvalidCardChecksum { suspected_position: Some(found) }) if found == pos
@@ -790,7 +838,33 @@ fn bech32m_exhaustive_single_char_typo_location() -> TestOutcome {
     let sk_canon = sk.to_bech32m();
     for pos in 8..sk_canon.len() {
         let orig = sk_canon.as_bytes()[pos] as char;
-        let mutated = mutate_char_at(&sk_canon, pos, alternate_bech32_char(orig, false));
+        let mutated = mutate_char_at(
+            &sk_canon,
+            pos,
+            alternate_bech32_char(orig, CardLetterCase::Lower),
+        );
+        assert!(matches!(
+            RecoverySecretKey::from_bech32m(&mutated),
+            Err(RecoveryError::InvalidCardChecksum { suspected_position: Some(found) }) if found == pos
+        ));
+    }
+    Ok(())
+}
+
+#[test]
+#[cfg_attr(miri, ignore)]
+fn bech32m_exhaustive_grouped_secret_key_single_char_typo_location() -> TestOutcome {
+    let mut rng = DeterministicRng::from_tag(b"bech32m-sk-grouped-single");
+    let sk_grouped = RecoverySecretKey::generate(&mut rng)?.to_printable_groups();
+    for (pos, ch) in sk_grouped.chars().enumerate() {
+        if pos <= 8 || ch == '-' {
+            continue;
+        }
+        let mutated = mutate_char_at(
+            &sk_grouped,
+            pos,
+            alternate_bech32_char(ch, CardLetterCase::Upper),
+        );
         assert!(matches!(
             RecoverySecretKey::from_bech32m(&mutated),
             Err(RecoveryError::InvalidCardChecksum { suspected_position: Some(found) }) if found == pos
@@ -814,7 +888,11 @@ fn bech32m_multi_char_2_to_4_typos_always_reject() -> TestOutcome {
         let mut mutated = card_canon.to_string();
         for &pos in &positions {
             let orig = mutated.as_bytes()[pos] as char;
-            mutated = mutate_char_at(&mutated, pos, alternate_bech32_char(orig, false));
+            mutated = mutate_char_at(
+                &mutated,
+                pos,
+                alternate_bech32_char(orig, CardLetterCase::Lower),
+            );
         }
         let err = RecoveryCard::from_bech32m(&mutated);
         if positions.len() <= 3 {
@@ -897,6 +975,41 @@ fn bech32m_invalid_char_exact_position_guards() -> TestOutcome {
 }
 
 #[test]
+fn bech32m_grouped_and_spaced_invalid_char_exact_position_guards() -> TestOutcome {
+    let mut rng = DeterministicRng::from_tag(b"bech32m-grouped-bad-char");
+    let card_grouped =
+        RecoveryCard::generate(KeyAlgorithm::Ed25519, &mut rng)?.to_printable_groups();
+    // Positions after multiple hyphens in `SELOREC1-XXXX-XXXX-XXXX-...`
+    for (bad_char, pos) in [
+        ('1', 15),
+        ('O', 21),
+        ('I', 31),
+        ('B', 41),
+        ('é', 16),
+        ('\x07', 26),
+    ] {
+        let mutated = mutate_char_at(&card_grouped, pos, bad_char);
+        let err = RecoveryCard::from_bech32m(&mutated);
+        assert!(matches!(
+            err,
+            Err(RecoveryError::InvalidCardCharacter { position }) if position == pos
+        ));
+    }
+
+    let sk_grouped = RecoverySecretKey::generate(&mut rng)?.to_printable_groups();
+    let sk_spaced = format!("  {}  ", sk_grouped.as_str());
+    for (bad_char, pos) in [('1', 17), ('O', 23), ('é', 28)] {
+        let mutated = mutate_char_at(&sk_spaced, pos, bad_char);
+        let err = RecoverySecretKey::from_bech32m(&mutated);
+        assert!(matches!(
+            err,
+            Err(RecoveryError::InvalidCardCharacter { position }) if position == pos
+        ));
+    }
+    Ok(())
+}
+
+#[test]
 fn bech32m_case_separator_bounds_and_normalization_guards() -> TestOutcome {
     let mut rng = DeterministicRng::from_tag(b"bech32m-case-guards");
     let card = RecoveryCard::generate(KeyAlgorithm::Ed25519, &mut rng)?;
@@ -952,15 +1065,35 @@ fn bech32m_padding_malleability_v0_and_payload_guards() -> TestOutcome {
         })
     ));
 
-    let mut card_fes: Vec<Fe32> = card_payload.iter().copied().bytes_to_fes().collect();
-    card_fes[54] =
-        Fe32::try_from(card_fes[54].to_u8() | 0b0000_0001).map_err(|e| format!("fe32: {e}"))?;
+    for pad_bit in [0b0000_0001u8, 0b0000_0010, 0b0000_0100] {
+        let mut card_fes: Vec<Fe32> = card_payload.iter().copied().bytes_to_fes().collect();
+        card_fes[54] =
+            Fe32::try_from(card_fes[54].to_u8() | pad_bit).map_err(|e| format!("fe32: {e}"))?;
+        assert!(matches!(
+            RecoveryCard::from_bech32m(&encode_custom_bech32::<Bech32m>(
+                RECOVERY_CARD_HRP,
+                &card_fes
+            )),
+            Err(RecoveryError::InvalidCardPadding)
+        ));
+    }
+
+    let base_card_fes: Vec<Fe32> = card_payload.iter().copied().bytes_to_fes().collect();
     assert!(matches!(
         RecoveryCard::from_bech32m(&encode_custom_bech32::<Bech32m>(
             RECOVERY_CARD_HRP,
-            &card_fes
+            &base_card_fes[..54]
         )),
-        Err(RecoveryError::InvalidCardPadding)
+        Err(RecoveryError::InvalidCardPayload)
+    ));
+    let mut card_fes_56 = base_card_fes;
+    card_fes_56.push(Fe32::Q);
+    assert!(matches!(
+        RecoveryCard::from_bech32m(&encode_custom_bech32::<Bech32m>(
+            RECOVERY_CARD_HRP,
+            &card_fes_56
+        )),
+        Err(RecoveryError::InvalidCardPayload)
     ));
 
     let mut sk_payload = [0u8; 33];
@@ -1075,7 +1208,11 @@ proptest! {
         prop_assert_eq!(decoded_a.key_algorithm(), alg);
 
         let orig = canon.as_bytes()[typo_pos] as char;
-        let mutated = mutate_char_at(&canon, typo_pos, alternate_bech32_char(orig, false));
+        let mutated = mutate_char_at(
+            &canon,
+            typo_pos,
+            alternate_bech32_char(orig, CardLetterCase::Lower),
+        );
         let err = RecoveryCard::from_bech32m(&mutated);
         let located = matches!(
             err,
@@ -1100,7 +1237,11 @@ proptest! {
         let mut mutated = card.to_bech32m().to_string();
         for pos in positions {
             let orig = mutated.as_bytes()[pos] as char;
-            mutated = mutate_char_at(&mutated, pos, alternate_bech32_char(orig, false));
+            mutated = mutate_char_at(
+                &mutated,
+                pos,
+                alternate_bech32_char(orig, CardLetterCase::Lower),
+            );
         }
         let err = RecoveryCard::from_bech32m(&mutated);
         let rejected = matches!(err, Err(RecoveryError::InvalidCardChecksum { .. }));
@@ -1109,8 +1250,10 @@ proptest! {
 
     #[test]
     #[cfg_attr(miri, ignore)]
-    fn prop_recovery_secret_key_roundtrip(
+    fn prop_recovery_secret_key_roundtrip_and_typo_guards(
         raw in any::<[u8; 32]>(),
+        single_pos in 8usize..67usize,
+        multi_positions in proptest::collection::btree_set(8usize..67usize, 2..=4),
     ) {
         let mut copy = raw;
         let Ok(sk) = RecoverySecretKey::from_bytes(&mut copy) else {
@@ -1122,6 +1265,32 @@ proptest! {
         let decoded_b = RecoverySecretKey::from_bech32m(&grouped).map_err(|e| TestCaseError::fail(e.to_string()))?;
         prop_assert_eq!(&decoded_a, &sk);
         prop_assert_eq!(&decoded_b, &sk);
+
+        let orig = canon.as_bytes()[single_pos] as char;
+        let single_mut = mutate_char_at(
+            &canon,
+            single_pos,
+            alternate_bech32_char(orig, CardLetterCase::Lower),
+        );
+        let single_err = RecoverySecretKey::from_bech32m(&single_mut);
+        let located = matches!(
+            single_err,
+            Err(RecoveryError::InvalidCardChecksum { suspected_position: Some(found) }) if found == single_pos
+        );
+        prop_assert!(located);
+
+        let mut multi_mut = canon.to_string();
+        for pos in multi_positions {
+            let ch = multi_mut.as_bytes()[pos] as char;
+            multi_mut = mutate_char_at(
+                &multi_mut,
+                pos,
+                alternate_bech32_char(ch, CardLetterCase::Lower),
+            );
+        }
+        let multi_err = RecoverySecretKey::from_bech32m(&multi_mut);
+        let rejected = matches!(multi_err, Err(RecoveryError::InvalidCardChecksum { .. }));
+        prop_assert!(rejected);
     }
 }
 

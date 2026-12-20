@@ -4,8 +4,11 @@
 //! location) (`docs/high-level-design.md` §4.3).
 //!
 //! Protects the 256-bit pre-rotated next-key seed committed in a Root AID's `BLAKE3-512` (`0D`)
-//! `n` digest without ever encrypting with a bare user password or leaking secret material onto
-//! unzeroized stack/heap buffers or logs.
+//! `n` digest without ever encrypting with a bare user password. Every `selo-core`-owned secret
+//! buffer is heap-allocated inside [`SecretBox`] or [`Zeroizing`] with [`ZeroizeOnDrop`] hygiene
+//! and redacted `Debug` output (note: upstream `argon2 0.5.3`, `hmac 0.13.0`, and `hkdf 0.13.0`
+//! retain transient stack working blocks internally while `argon2/zeroize`, `hmac/zeroize`, and
+//! `sha2/zeroize` zeroize inner hash cores, block buffers, and the Argon2 memory matrix).
 
 use alloc::boxed::Box;
 use alloc::string::String;
@@ -1102,6 +1105,7 @@ pub fn seal_recovery_kit<R: CryptoRng + ?Sized>(
     let mut nonce = [0u8; RECOVERY_NONCE_BYTES];
     rng.fill_bytes(&mut salt);
     rng.fill_bytes(&mut nonce);
+    validate_salt_and_nonce(&salt, &nonce)?;
 
     let header = RecoveryKitHeader {
         version: RECOVERY_KIT_VERSION_V1,
@@ -1113,7 +1117,13 @@ pub fn seal_recovery_kit<R: CryptoRng + ?Sized>(
         pre_rotation_commitment: card.pre_rotation_commitment(),
     };
     let derived = derive_recovery_keys(&header, passphrase, secret_key)?;
-    validate_kit_random_fields(&salt, &nonce, &derived.key_commitment)?;
+    if bool::from(
+        derived
+            .key_commitment
+            .ct_eq(&[0u8; RECOVERY_KEY_COMMITMENT_BYTES]),
+    ) {
+        return Err(RecoveryError::InvalidSaltOrNonce);
+    }
 
     let aad = build_aead_aad(&header, &derived.key_commitment);
     let ciphertext = encrypt_recovery_payload(
@@ -1384,15 +1394,26 @@ fn identifier_to_qb64(id: &Identifier<'_>) -> String {
     }
 }
 
+fn validate_salt_and_nonce(
+    salt: &[u8; RECOVERY_SALT_BYTES],
+    nonce: &[u8; RECOVERY_NONCE_BYTES],
+) -> Result<(), RecoveryError> {
+    let zero_salt = bool::from(salt.ct_eq(&[0u8; RECOVERY_SALT_BYTES]));
+    let zero_nonce = bool::from(nonce.ct_eq(&[0u8; RECOVERY_NONCE_BYTES]));
+    if zero_salt || zero_nonce {
+        return Err(RecoveryError::InvalidSaltOrNonce);
+    }
+    Ok(())
+}
+
 fn validate_kit_random_fields(
     salt: &[u8; RECOVERY_SALT_BYTES],
     nonce: &[u8; RECOVERY_NONCE_BYTES],
     key_commitment: &[u8; RECOVERY_KEY_COMMITMENT_BYTES],
 ) -> Result<(), RecoveryError> {
-    let zero_salt = bool::from(salt.ct_eq(&[0u8; RECOVERY_SALT_BYTES]));
-    let zero_nonce = bool::from(nonce.ct_eq(&[0u8; RECOVERY_NONCE_BYTES]));
+    validate_salt_and_nonce(salt, nonce)?;
     let zero_commit = bool::from(key_commitment.ct_eq(&[0u8; RECOVERY_KEY_COMMITMENT_BYTES]));
-    if zero_salt || zero_nonce || zero_commit {
+    if zero_commit {
         return Err(RecoveryError::InvalidSaltOrNonce);
     }
     Ok(())
@@ -2075,13 +2096,196 @@ mod tests {
         Ok(())
     }
 
-    /// Fast header-field tamper sweep across salt, nonce, `key_commitment`, algorithm, and params.
+    struct SecondCallZeroRng {
+        calls: u8,
+    }
+
+    impl TryRng for SecondCallZeroRng {
+        type Error = Infallible;
+
+        fn try_next_u32(&mut self) -> Result<u32, Self::Error> {
+            Ok(0)
+        }
+
+        fn try_next_u64(&mut self) -> Result<u64, Self::Error> {
+            Ok(0)
+        }
+
+        fn try_fill_bytes(&mut self, dst: &mut [u8]) -> Result<(), Self::Error> {
+            if self.calls == 0 {
+                dst.fill(0x5A);
+            } else {
+                dst.fill(0x00);
+            }
+            self.calls = self.calls.saturating_add(1);
+            Ok(())
+        }
+    }
+
+    impl TryCryptoRng for SecondCallZeroRng {}
+
+    /// Independent primitive KAT verifying `derive_recovery_keys` + `seal_recovery_kit`
+    /// directly against raw `Argon2id` + `HKDF-SHA512` + `AES-256-GCM` over the normative
+    /// Design Revision 2 §2.2 transcripts for both `Ed25519` and `Secp256r1`.
+    #[test]
+    fn whitebox_independent_primitive_kat_matches_normative_spec()
+    -> Result<(), Box<dyn core::error::Error>> {
+        for alg in [KeyAlgorithm::Ed25519, KeyAlgorithm::Secp256r1] {
+            let mut rng = DeterministicRng::new(b"independent-primitive-kat");
+            let aid = sample_transferable_aid(b"kat-aid")?;
+            let card = RecoveryCard::generate(alg, &mut rng)?;
+            let secret_key = RecoverySecretKey::generate(&mut rng)?;
+            let passphrase = make_passphrase("independent-kat-passphrase")?;
+            let params = Argon2Params::fast_test();
+            let kit = seal_recovery_kit(aid, &card, &passphrase, &secret_key, params, &mut rng)?;
+
+            let a2 = Argon2::new(
+                Algorithm::Argon2id,
+                Version::V0x13,
+                Params::new(8, 1, 1, Some(32)).map_err(|e| format!("a2: {e}"))?,
+            );
+            let mut blocks = vec![Block::default(); 8];
+            let mut a2_out = [0u8; 32];
+            a2.hash_password_into_with_memory(
+                passphrase.expose(),
+                kit.salt(),
+                &mut a2_out,
+                &mut blocks,
+            )
+            .map_err(|e| format!("a2 hash: {e}"))?;
+
+            let mut ikm = Vec::with_capacity(64);
+            ikm.extend_from_slice(&a2_out);
+            ikm.extend_from_slice(secret_key.expose());
+            let (_, hkdf) = hkdf::Hkdf::<Sha512>::extract(Some(kit.salt()), &ikm);
+
+            let aid_qb64 = identifier_to_qb64(kit.aid());
+            let commit_qb64 = kit.pre_rotation_commitment().to_qb64();
+            let mut info = Vec::new();
+            info.extend_from_slice(b"selo.recovery-kit.kek.v1\0");
+            info.push(0x01);
+            info.push(alg.domain_tag());
+            info.extend_from_slice(&8u32.to_be_bytes());
+            info.extend_from_slice(&1u32.to_be_bytes());
+            info.extend_from_slice(&1u32.to_be_bytes());
+            info.extend_from_slice(&u16::try_from(aid_qb64.len())?.to_be_bytes());
+            info.extend_from_slice(aid_qb64.as_bytes());
+            info.extend_from_slice(&u16::try_from(commit_qb64.len())?.to_be_bytes());
+            info.extend_from_slice(commit_qb64.as_bytes());
+
+            let mut okm = [0u8; 64];
+            hkdf.expand(&info, &mut okm)
+                .map_err(|InvalidLength| "hkdf expand failed")?;
+            assert_eq!(kit.key_commitment(), &okm[32..64]);
+
+            let mut aad = Vec::new();
+            aad.extend_from_slice(b"selo.recovery-kit.aad.v1\0");
+            aad.push(0x01);
+            aad.push(alg.domain_tag());
+            aad.extend_from_slice(&8u32.to_be_bytes());
+            aad.extend_from_slice(&1u32.to_be_bytes());
+            aad.extend_from_slice(&1u32.to_be_bytes());
+            aad.extend_from_slice(kit.salt());
+            aad.extend_from_slice(kit.nonce());
+            aad.extend_from_slice(&okm[32..64]);
+            aad.extend_from_slice(&u16::try_from(aid_qb64.len())?.to_be_bytes());
+            aad.extend_from_slice(aid_qb64.as_bytes());
+            aad.extend_from_slice(&u16::try_from(commit_qb64.len())?.to_be_bytes());
+            aad.extend_from_slice(commit_qb64.as_bytes());
+
+            let mut pt = [0u8; 34];
+            pt[0] = 0x01;
+            pt[1] = alg.domain_tag();
+            pt[2..].copy_from_slice(card.seed().expose());
+            let mut key = [0u8; 32];
+            key.copy_from_slice(&okm[..32]);
+            let cipher = Aes256Gcm::new((&key).into());
+            let Ok(tag) = cipher.encrypt_inout_detached(
+                kit.nonce().into(),
+                &aad,
+                InOutBuf::from(&mut pt[..]),
+            ) else {
+                return Err("aead failed".into());
+            };
+            let mut expected_ct = [0u8; 50];
+            expected_ct[..34].copy_from_slice(&pt);
+            expected_ct[34..].copy_from_slice(tag.as_slice());
+            assert_eq!(kit.ciphertext(), &expected_ct);
+        }
+        Ok(())
+    }
+
+    /// White-box test proving `build_aead_aad` binds every single one of the 10 header fields
+    /// independently into the AEAD authentication tag.
+    #[test]
+    fn whitebox_aead_aad_binds_every_header_field_independently()
+    -> Result<(), Box<dyn core::error::Error>> {
+        let mut rng = DeterministicRng::new(b"whitebox-aad-10fields");
+        let aid = sample_transferable_aid(b"whitebox-aad-10-aid")?;
+        let other_aid = sample_transferable_aid(b"whitebox-aad-10-other-aid")?;
+        let card = RecoveryCard::generate(KeyAlgorithm::Ed25519, &mut rng)?;
+        let other_card = RecoveryCard::generate(KeyAlgorithm::Ed25519, &mut rng)?;
+        let secret_key = RecoverySecretKey::generate(&mut rng)?;
+        let passphrase = make_passphrase("whitebox-aad-10-passphrase")?;
+        let kit = seal_recovery_kit(
+            aid,
+            &card,
+            &passphrase,
+            &secret_key,
+            Argon2Params {
+                memory_kib: 16,
+                iterations: 1,
+                parallelism: 1,
+            },
+            &mut rng,
+        )?;
+        let derived = derive_recovery_keys(&kit.header(), &passphrase, &secret_key)?;
+        let base_aad = build_aead_aad(&kit.header(), kit.key_commitment());
+
+        let mut variants: Vec<RecoveryKit> = vec![kit.clone(); 10];
+        variants[0].version = 0x02;
+        variants[1].key_algorithm = KeyAlgorithm::Secp256r1;
+        variants[2].argon2_params.memory_kib = 32;
+        variants[3].argon2_params.iterations = 2;
+        variants[4].argon2_params.parallelism = 2;
+        variants[5].salt[0] ^= 0x01;
+        variants[6].nonce[0] ^= 0x01;
+        variants[7].key_commitment[0] ^= 0x01;
+        variants[8].aid = other_aid;
+        variants[9].pre_rotation_commitment = other_card.pre_rotation_commitment().clone();
+
+        for (field_idx, mutated) in variants.iter().enumerate() {
+            let perturbed_aad = build_aead_aad(&mutated.header(), mutated.key_commitment());
+            assert_ne!(
+                perturbed_aad, base_aad,
+                "field {field_idx} must change build_aead_aad"
+            );
+            let forged_ct = encrypt_recovery_payload(
+                &derived.kek,
+                &kit.nonce,
+                &perturbed_aad,
+                card.key_algorithm(),
+                card.seed(),
+            )?;
+            let dec = decrypt_recovery_payload(&derived.kek, &kit.nonce, &base_aad, &forged_ct);
+            assert!(
+                matches!(dec, Err(RecoveryError::DecryptionFailed)),
+                "field {field_idx} AAD mismatch must reject AEAD decryption"
+            );
+        }
+        Ok(())
+    }
+
+    /// Fast header-field tamper sweep across salt, nonce, `key_commitment`, algorithm,
+    /// `aid` swap, `pre_rotation_commitment` swap, and isolated `Argon2Params` flips.
     #[test]
     #[cfg_attr(miri, ignore)]
     fn header_field_flips_in_recovery_kit_fail_closed() -> Result<(), Box<dyn core::error::Error>> {
         let mut rng = DeterministicRng::new(b"header-tamper");
         let aid = sample_transferable_aid(b"header-tamper-aid")?;
+        let other_aid = sample_transferable_aid(b"header-tamper-other-aid")?;
         let card = RecoveryCard::generate(KeyAlgorithm::Ed25519, &mut rng)?;
+        let other_card = RecoveryCard::generate(KeyAlgorithm::Ed25519, &mut rng)?;
         let secret_key = RecoverySecretKey::generate(&mut rng)?;
         let passphrase = make_passphrase("header-tamper-passphrase")?;
         let kit = seal_recovery_kit(
@@ -2089,7 +2293,11 @@ mod tests {
             &card,
             &passphrase,
             &secret_key,
-            Argon2Params::fast_test(),
+            Argon2Params {
+                memory_kib: 16,
+                iterations: 1,
+                parallelism: 1,
+            },
             &mut rng,
         )?;
 
@@ -2101,38 +2309,70 @@ mod tests {
         commit_flipped.key_commitment[31] ^= 0x40;
         let mut alg_flipped = kit.clone();
         alg_flipped.key_algorithm = KeyAlgorithm::Secp256r1;
-        let mut params_flipped = kit.clone();
-        params_flipped.argon2_params = Argon2Params {
-            memory_kib: 64,
-            iterations: 2,
-            parallelism: 1,
-        };
+        let mut mem_flipped = kit.clone();
+        mem_flipped.argon2_params.memory_kib = 32;
+        let mut iter_flipped = kit.clone();
+        iter_flipped.argon2_params.iterations = 2;
+        let mut par_flipped = kit.clone();
+        par_flipped.argon2_params.parallelism = 2;
+        let mut pre_rot_flipped = kit.clone();
+        pre_rot_flipped.pre_rotation_commitment = other_card.pre_rotation_commitment().clone();
 
         for tampered in [
             salt_flipped,
             nonce_flipped,
             commit_flipped,
             alg_flipped,
-            params_flipped,
+            mem_flipped,
+            iter_flipped,
+            par_flipped,
+            pre_rot_flipped,
         ] {
-            assert!(matches!(
-                open_recovery_kit(&tampered, &aid, &passphrase, &secret_key),
-                Err(RecoveryError::DecryptionFailed)
-            ));
+            let res = open_recovery_kit(&tampered, &aid, &passphrase, &secret_key);
+            assert!(matches!(res, Err(RecoveryError::DecryptionFailed)));
         }
 
-        let mut broken_rng = ConstantRng(0);
-        assert!(matches!(
-            seal_recovery_kit(
-                aid,
-                &card,
-                &passphrase,
-                &secret_key,
-                Argon2Params::fast_test(),
-                &mut broken_rng,
-            ),
-            Err(RecoveryError::InvalidSaltOrNonce)
-        ));
+        // Swapping kit.aid AND passing the swapped aid as expected_aid bypasses the pre-KDF
+        // AidMismatch check and must still fail authentication cryptographically.
+        let mut aid_swapped = kit;
+        aid_swapped.aid = other_aid.clone();
+        let swapped_res = open_recovery_kit(&aid_swapped, &other_aid, &passphrase, &secret_key);
+        assert!(matches!(swapped_res, Err(RecoveryError::DecryptionFailed)));
+        Ok(())
+    }
+
+    /// Proves all-zero `salt` and all-zero `nonce` fail immediately pre-KDF even under
+    /// 64 MiB `Argon2Params::standard()` without executing Argon2id.
+    #[test]
+    fn seal_rejects_zero_salt_and_zero_nonce_before_kdf() -> Result<(), Box<dyn core::error::Error>>
+    {
+        let mut rng = DeterministicRng::new(b"pre-kdf-zero-rng");
+        let aid = sample_transferable_aid(b"pre-kdf-zero-aid")?;
+        let card = RecoveryCard::generate(KeyAlgorithm::Ed25519, &mut rng)?;
+        let secret_key = RecoverySecretKey::generate(&mut rng)?;
+        let passphrase = make_passphrase("pre-kdf-zero-passphrase")?;
+
+        let mut zero_salt_rng = ConstantRng(0);
+        let res_salt = seal_recovery_kit(
+            aid.clone(),
+            &card,
+            &passphrase,
+            &secret_key,
+            Argon2Params::standard(),
+            &mut zero_salt_rng,
+        );
+        assert!(matches!(res_salt, Err(RecoveryError::InvalidSaltOrNonce)));
+
+        let mut zero_nonce_rng = SecondCallZeroRng { calls: 0 };
+        let res_nonce = seal_recovery_kit(
+            aid,
+            &card,
+            &passphrase,
+            &secret_key,
+            Argon2Params::standard(),
+            &mut zero_nonce_rng,
+        );
+        assert!(matches!(res_nonce, Err(RecoveryError::InvalidSaltOrNonce)));
         Ok(())
     }
 
@@ -2158,11 +2398,9 @@ mod tests {
         for byte_idx in 0..RECOVERY_CIPHERTEXT_BYTES {
             let mut ct_flipped = kit.clone();
             ct_flipped.ciphertext[byte_idx] ^= 0x01;
+            let res = open_recovery_kit(&ct_flipped, &aid, &passphrase, &secret_key);
             assert!(
-                matches!(
-                    open_recovery_kit(&ct_flipped, &aid, &passphrase, &secret_key),
-                    Err(RecoveryError::DecryptionFailed)
-                ),
+                matches!(res, Err(RecoveryError::DecryptionFailed)),
                 "ciphertext flip at byte {byte_idx} must fail decryption"
             );
         }
@@ -2172,17 +2410,14 @@ mod tests {
     #[test]
     fn broken_rng_fails_closed_for_key_and_card_generation() {
         let mut zero_rng = ConstantRng(0);
-        assert!(matches!(
-            RecoverySecretKey::generate(&mut zero_rng),
-            Err(RecoveryError::RandomGenerationFailed)
-        ));
-        assert!(matches!(
-            RecoveryCard::generate(KeyAlgorithm::Ed25519, &mut zero_rng),
-            Err(RecoveryError::RandomGenerationFailed)
-        ));
+        let sk_res = RecoverySecretKey::generate(&mut zero_rng);
+        assert!(matches!(sk_res, Err(RecoveryError::RandomGenerationFailed)));
+        let ed_res = RecoveryCard::generate(KeyAlgorithm::Ed25519, &mut zero_rng);
+        assert!(matches!(ed_res, Err(RecoveryError::RandomGenerationFailed)));
         let mut ff_rng = ConstantRng(0xFF);
+        let p256_res = RecoveryCard::generate(KeyAlgorithm::Secp256r1, &mut ff_rng);
         assert!(matches!(
-            RecoveryCard::generate(KeyAlgorithm::Secp256r1, &mut ff_rng),
+            p256_res,
             Err(RecoveryError::RandomGenerationFailed)
         ));
     }

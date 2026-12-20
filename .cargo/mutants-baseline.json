@@ -1,6 +1,6 @@
 {
   "equivalent_mutants": [
-    "crates/core/src/recovery.rs:822:9: replace RecoveryKit::version -> u8 with 1"
+    "crates/core/src/recovery.rs:825:9: replace RecoveryKit::version -> u8 with 1"
   ],
   "floors": {
     "crates/core/src/controller.rs::ControllerLedger::active_generation": 2,
@@ -118,8 +118,9 @@
     "crates/core/src/recovery.rs::seal_recovery_kit": 1,
     "crates/core/src/recovery.rs::substitution_matches_target": 3,
     "crates/core/src/recovery.rs::unpack_fe32_bytes": 5,
-    "crates/core/src/recovery.rs::validate_kit_random_fields": 3,
+    "crates/core/src/recovery.rs::validate_kit_random_fields": 1,
     "crates/core/src/recovery.rs::validate_passphrase_slice": 8,
+    "crates/core/src/recovery.rs::validate_salt_and_nonce": 2,
     "crates/core/src/recovery.rs::verify_bech32m_checksum": 3,
     "crates/core/src/recovery.rs::verify_decrypted_recovery_card": 4,
     "crates/core/src/relay_crypto.rs::<impl Hash for CommandId>::hash": 1,

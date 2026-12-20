@@ -570,11 +570,4 @@ pub enum RecoveryError {
         #[source]
         source: CustodyError,
     },
-    /// Underlying cryptographic digest computation failed.
-    #[error("recovery digest computation failed: {source}")]
-    Digest {
-        /// Authoritative digest error.
-        #[source]
-        source: DigestError,
-    },
 }

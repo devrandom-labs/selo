@@ -262,11 +262,28 @@ fn recovery_kit_and_card_never_panic() {
             }
         }
 
-        // Structured SRK1 header prefix to exercise deep wire parsing.
+        // Structured SRK1 header prefixes: both minimal (5-byte) and valid fixed 94-byte
+        // header so libFuzzer reaches AID, BLAKE3-512 commitment, and ciphertext parsing.
         let mut srk_wire = Vec::with_capacity(5 + input.len());
         srk_wire.extend_from_slice(b"SRK1\x01");
         srk_wire.extend_from_slice(input);
-        let _ = RecoveryKit::from_wire_bytes(&srk_wire);
+        if let Ok(kit) = RecoveryKit::from_wire_bytes(&srk_wire) {
+            assert_eq!(kit.to_wire_bytes(), srk_wire);
+        }
+
+        let constrained = Argon2Params::constrained();
+        let mut srk_deep = Vec::with_capacity(94 + input.len());
+        srk_deep.extend_from_slice(b"SRK1\x01\x01");
+        srk_deep.extend_from_slice(&constrained.memory_kib().to_be_bytes());
+        srk_deep.extend_from_slice(&constrained.iterations().to_be_bytes());
+        srk_deep.extend_from_slice(&constrained.parallelism().to_be_bytes());
+        srk_deep.extend_from_slice(&[0x11u8; 32]);
+        srk_deep.extend_from_slice(&[0x22u8; 12]);
+        srk_deep.extend_from_slice(&[0x33u8; 32]);
+        srk_deep.extend_from_slice(input);
+        if let Ok(kit) = RecoveryKit::from_wire_bytes(&srk_deep) {
+            assert_eq!(kit.to_wire_bytes(), srk_deep);
+        }
 
         // Structured Bech32m card & secret-key bodies to hammer checksum + typo locator.
         if input.len() >= 61 {
