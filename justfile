@@ -2,6 +2,7 @@
 
 # Fast local verification gate before pushing a PR.
 local-gate:
+    bash architecture/step.sh
     cargo fmt --all -- --check
     cargo check --locked -p selo-verify -p selo-core --no-default-features
     cargo test --locked --workspace --all-targets
