@@ -3470,12 +3470,14 @@ version = "0.1.0"
 dependencies = [
  "bombay-rs",
  "cesr-rs",
+ "keri-codec",
  "keri-events",
  "keri-rs",
  "p256",
  "selo-core",
  "selo-verify",
  "serde",
+ "serde_json",
  "thiserror",
  "tokio",
 ]

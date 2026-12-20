@@ -1,15 +1,13 @@
 //! Bombay `MeshIdentity` / `IdentityPort` integration and typed mTLS mesh RPC contracts.
 //!
 //! All KERI/CESR payloads inside Bombay RPC messages travel as opaque validated
-//! [`CesrFrame`] bytes (HLD §3.2) so outer JSON framing never breaks SAIDs or
-//! cryptographic signatures.
+//! [`selo_core::CesrFrame`], [`ReceiptFrame`], and [`ReplyFrame`] bytes (HLD §3.2) so outer
+//! JSON framing never breaks SAIDs or cryptographic signatures.
 
 mod identity;
 mod proof_wire;
-
-use bombay::ports::identity::NodeAid;
-use selo_core::{CesrFrame, WakeClass};
-use serde::{Deserialize, Serialize};
+mod rpc_actors;
+mod rpc_wire;
 
 pub use identity::{
     DelegationSource, InfraNodeAid, InfraTrustStatus, KeyDirectory, KeyLookupError, MeshAuthority,
@@ -24,73 +22,29 @@ pub use proof_wire::{
     ProofSignature, SignedDelegationGrant, decode_proof_envelope,
     delegation_grant_signing_transcript, encode_proof_envelope, proof_signing_transcript,
 };
-
-mod serde_node_aid {
-    use bombay::ports::identity::NodeAid;
-    use serde::{Deserialize, Deserializer, Serializer, de};
-
-    pub(crate) fn serialize<S: Serializer>(aid: &NodeAid, s: S) -> Result<S::Ok, S::Error> {
-        s.serialize_str(&aid.to_string())
-    }
-
-    pub(crate) fn deserialize<'de, D: Deserializer<'de>>(d: D) -> Result<NodeAid, D::Error> {
-        let raw = String::deserialize(d)?;
-        raw.parse().map_err(de::Error::custom)
-    }
-}
-
-/// Request submitting one canonical KERI event frame to a `WitnessRpc` actor.
-#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
-pub struct WitnessSubmitRequest {
-    /// Exact canonical signed KERI event bytes.
-    pub event_frame: CesrFrame,
-}
-
-/// Receipt response returned by a Witness only after durable commit (`SyncAll` / `synchronous_commit = on`).
-#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
-pub struct WitnessReceiptResponse {
-    /// Non-transferable Witness `NodeAid` that issued the receipt.
-    #[serde(with = "serde_node_aid")]
-    pub witness_aid: NodeAid,
-    /// Exact canonical CESR `rct` receipt bytes.
-    pub receipt_frame: Vec<u8>,
-}
-
-/// Request claiming a normalized human-readable handle (e.g. `alice@selo.id`) on `RegistrarRpc`.
-#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
-pub struct HandleClaimRequest {
-    /// Normalized handle string.
-    pub handle: String,
-    /// Controller-signed BADA `rpy` frame binding the handle bidirectionally to the AID.
-    pub signed_reply: Vec<u8>,
-}
-
-/// Request enqueuing an end-to-end-encrypted message onto `RelayRpc` (HLD §5.2).
-#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
-pub struct RelayEnqueueRequest {
-    /// Target recipient `NodeAid`.
-    #[serde(with = "serde_node_aid")]
-    pub recipient_aid: NodeAid,
-    /// Deterministic idempotency key (canonical SAID of the inner command envelope).
-    pub command_id: String,
-    /// Arbitrary-size `X-Wing` + `AES-256-GCM` ciphertext stored in Relay until acked.
-    pub encrypted_envelope: Vec<u8>,
-    /// Optional `<= 2 KiB` ciphertext encrypted to the recipient's `X-Wing` Push-Decrypt Subkey.
-    pub push_teaser: Option<Vec<u8>>,
-    /// Closed notification wake policy for stateless `selo-push`.
-    pub wake_class: WakeClass,
-}
-
-/// Typed wake event emitted over the internal mesh from Relay to stateless `selo-push` (HLD §5.3).
-#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
-pub struct RelayWakeSignal {
-    /// Recipient AID whose mailbox received a new envelope.
-    #[serde(with = "serde_node_aid")]
-    pub recipient_aid: NodeAid,
-    /// Monotonic relay sequence identifier for ordered drain.
-    pub seq_id: u64,
-    /// Closed wake urgency class.
-    pub wake_class: WakeClass,
-    /// Optional `<= 2 KiB` encrypted teaser forwarded inline to APNs/FCM.
-    pub push_teaser: Option<Vec<u8>>,
-}
+pub use rpc_actors::{
+    RegistrarClient, RegistrarFanOutClient, RegistrarPort, RegistrarRemoteClient, RegistrarRpc,
+    RelayClient, RelayClientError, RelayFanOutClient, RelayPort, RelayRemoteClient, RelayRpc,
+    RpcCallerContext, RpcFuture, SeloMeshExt, WitnessClient, WitnessFanOutClient, WitnessPort,
+    WitnessRemoteClient, WitnessRpc,
+};
+pub use rpc_wire::{
+    BoundRelayEnvelope, DEFAULT_KEL_PAGE_MAX_EVENTS, DEFAULT_KEL_PAGE_MAX_RAW_BYTES,
+    DEFAULT_RELAY_FETCH_MAX_ITEMS, DEFAULT_RELAY_FETCH_MAX_RAW_BYTES, EventSaid,
+    HANDLE_CLAIM_ROUTE, HandleClaimOutcome, HandleClaimRequest, HandleKind, HandleRecord,
+    HandleResolveOutcome, HandleResolveRequest, KelCoordinate, KelPageCursor,
+    MAX_DOMAIN_LABEL_BYTES, MAX_HANDLE_BYTES, MAX_HANDLE_CLAIM_REPLY_RPC_BYTES,
+    MAX_HANDLE_LOCAL_BYTES, MAX_KEL_PAGE_EVENTS, MAX_KEL_PAGE_RAW_BYTES, MAX_KSN_REPLY_RPC_BYTES,
+    MAX_RECEIPT_RPC_BYTES, MAX_RECEIPTS_PER_KEL_RECORD, MAX_RELAY_ENVELOPE_RPC_BYTES,
+    MAX_RELAY_FETCH_ITEMS, MAX_RELAY_FETCH_RAW_BYTES, MAX_RPC_RAW_PAYLOAD_BYTES,
+    MAX_WITNESS_EVENT_RPC_BYTES, MAX_WITNESS_KEL_RECORD_RPC_BYTES, MIN_KEL_PAGE_MAX_RAW_BYTES,
+    MIN_RELAY_FETCH_MAX_RAW_BYTES, NormalizedHandle, QueuedRelayMessage, REGISTRAR_RPC_PROTOCOL,
+    RELAY_RPC_PROTOCOL, ReceiptFrame, RegistrarRejection, RelayAckOutcome, RelayAckReceipt,
+    RelayAckRequest, RelayEnqueueDisposition, RelayEnqueueOutcome, RelayEnqueueReceipt,
+    RelayEnqueueRequest, RelayFetchCursor, RelayFetchOutcome, RelayFetchPage, RelayFetchRequest,
+    RelayRejection, RelayWakeSignal, ReplyFrame, RpcWireError, SELO_RPC_INPUT_BYTES,
+    SELO_RPC_PROOF_BYTES, SELO_RPC_WIRE_LIMITS, WITNESS_RPC_PROTOCOL, WitnessEscrowReason,
+    WitnessKelPage, WitnessKelPageOutcome, WitnessKelPageRequest, WitnessKelRecord,
+    WitnessKeyState, WitnessKeyStateOutcome, WitnessKeyStateRequest, WitnessReceiptResponse,
+    WitnessRejection, WitnessSubmitOutcome, WitnessSubmitRequest,
+};
