@@ -152,7 +152,12 @@ pub enum CustodyError {
 }
 
 /// Pure, heap-free, `Copy` transition failure for [`crate::RotationLedger`].
+///
+/// Uses `#[repr(u8)]` so `SequenceMismatch`'s 16-byte `u128` alignment never widens
+/// the discriminant to 16 bytes (keeping `Result<_, RotationTransitionError>` niches
+/// within `u8` for bounded model checkers such as Kani 0.68).
 #[derive(Clone, Copy, Debug, Eq, PartialEq, thiserror::Error)]
+#[repr(u8)]
 pub enum RotationTransitionError {
     /// Rotation command identifier was all-zero.
     #[error("rotation command identifier must not be all-zero")]
