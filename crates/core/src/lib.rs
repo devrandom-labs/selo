@@ -1,7 +1,8 @@
-//! Pure sans-IO KERI controller primitives, canonical wire framing, and custody ports.
+//! Pure sans-IO KERI controller primitives, canonical wire framing, crash-safe 2-phase
+//! rotation state machine, delegated sub-AID lifecycle, and algorithm-agile custody ports.
 //!
 //! `selo-core` is `#![no_std]` (`alloc`-capable and `wasm32`-ready) with zero
-//! `tokio`, `bombay`, `zenoh`, `fjall`, or `postgres` dependencies.
+//! `mnesis`, `tokio`, `bombay`, `zenoh`, `axum`, `fjall`, `sqlx`, or `jsonschema` dependencies.
 #![no_std]
 
 extern crate alloc;
@@ -9,37 +10,72 @@ extern crate alloc;
 #[cfg(feature = "std")]
 extern crate std;
 
+mod controller;
+mod custody;
+mod error;
+mod rotation;
+
 use alloc::vec::Vec;
 use cesr::core::matter::code::DigestCode;
-use cesr::core::primitives::Siger;
 use cesr::crypto::{DigestError, digest};
-use keri_codec::{EventMessage, EventMessageError, MessageLimits};
+use keri_codec::{EventMessage, MessageLimits};
 use keri_events::{Digest, VerifyingKey};
 use selo_verify::{DEFAULT_MESSAGE_LIMITS, MAX_WIRE_FRAME_BYTES};
-use serde::{Deserialize, Serialize};
+use serde::{Deserialize, Deserializer, Serialize, de};
+use subtle::ConstantTimeEq;
+
+pub use controller::{
+    AnchoredInteraction, ControllerLedger, DelegatedInception, InceptedIdentity, InceptionConfig,
+    NextKeyStrategy, RotationPlan, abandon_rotation, delegate_incept, finalize_rotation, incept,
+    interact, prepare_rotation,
+};
+pub use custody::{
+    AbandonOrder, AbandonReceipt, CustodyPhase, KeyAlgorithm, KeyTransferability, PromotionOrder,
+    PromotionReceipt, PromotionTicket, RotationCustody, SecretSeed, SignStagedOrder, Signer,
+    SoftwareCustody, SoftwareCustodyCheckpoint, SoftwareKeyPair, StageRotationOrder,
+    StagedKeyMaterial,
+};
+pub use error::{ControllerError, CustodyError, FrameValidationError, RotationTransitionError};
+pub use rotation::{
+    FinalizedRotation, KelCommitProof, LastPromotedRotation, PendingRotation, PrepareOutcome,
+    RotationCommandId, RotationKind, RotationLedger, RotationPhase,
+};
+
+/// Maximum length in bytes of an opaque device-scoped [`PromotionTicket`].
+pub const MAX_PROMOTION_TICKET_BYTES: usize = 4_096;
+
+/// Result of constant-time pre-rotation commitment verification.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum CommitmentMatch {
+    /// Verifying key digest equals the committed digest.
+    Matched,
+    /// Verifying key digest does not match the committed digest.
+    Mismatched,
+}
 
 /// Opaque validated canonical CESR wire frame (HLD §3.2 Wire Framing Law).
 ///
 /// KERI/CESR payloads travel as exact raw bytes across RPC and transport
 /// boundaries so outer JSON envelopes never re-serialize canonical KERI JSON
-/// or invalidate SAIDs and signatures.
-#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+/// or invalidate SAIDs and signatures. Deserialization re-validates via
+/// [`CesrFrame::from_single_event_default`] so malformed or trailing-byte frames
+/// fail closed at every trust boundary.
+#[derive(Clone, Debug, Eq, PartialEq, Serialize)]
 pub struct CesrFrame {
     bytes: Vec<u8>,
 }
 
-/// Failure constructing or validating a [`CesrFrame`].
-#[derive(Debug, thiserror::Error)]
-pub enum FrameValidationError {
-    /// Frame was empty or exceeded the 1 MiB bound.
-    #[error("CESR frame is empty or exceeds {MAX_WIRE_FRAME_BYTES} bytes")]
-    SizeBound,
-    /// Trailing bytes remained after parsing one KERI event message.
-    #[error("CESR frame must contain exactly one event message with no trailing bytes")]
-    TrailingBytes,
-    /// Canonical JSON or CESR attachment decoding failed.
-    #[error(transparent)]
-    Wire(#[from] EventMessageError),
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct CesrFrameWire {
+    bytes: Vec<u8>,
+}
+
+impl<'de> Deserialize<'de> for CesrFrame {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let wire = CesrFrameWire::deserialize(deserializer)?;
+        Self::from_single_event_default(wire.bytes).map_err(de::Error::custom)
+    }
 }
 
 impl CesrFrame {
@@ -55,7 +91,8 @@ impl CesrFrame {
         if bytes.is_empty() || bytes.len() > MAX_WIRE_FRAME_BYTES {
             return Err(FrameValidationError::SizeBound);
         }
-        let (_, rest) = EventMessage::parse(&bytes, limits)?;
+        let (_, rest) = EventMessage::parse(&bytes, limits)
+            .map_err(|source| FrameValidationError::Wire { source })?;
         if !rest.is_empty() {
             return Err(FrameValidationError::TrailingBytes);
         }
@@ -94,45 +131,6 @@ pub enum WakeClass {
     BackgroundSync,
 }
 
-/// Crash-safe 2-phase rotation ticket persisted before device key promotion (HLD §3.1).
-///
-/// A controller prepares and commits the signed rotation to the KEL before
-/// promoting the hardware/enclave key generation, so crashes never strand a
-/// device at a key generation that disagrees with its accepted KEL.
-#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
-pub struct PendingRotation {
-    /// Exact canonical signed `rot` frame submitted to the KEL.
-    pub rotation_frame: CesrFrame,
-    /// Opaque device-scoped promotion ticket (never raw key material).
-    pub promotion_ticket: Vec<u8>,
-}
-
-/// Algorithm-agile hardware, enclave, KMS, or software signing boundary (HLD §4.2).
-///
-/// Implementations never export raw private key material across this trait.
-pub trait Signer {
-    /// Backend-specific custody or hardware error.
-    type Error: core::error::Error;
-
-    /// Current public verifying key for this controller key slot.
-    ///
-    /// # Errors
-    /// Returns `Self::Error` if the custody backend cannot read the public key.
-    fn current_verifying_key(&self) -> Result<VerifyingKey<'static>, Self::Error>;
-
-    /// Sign `payload` with the active key at indexed signature position `index`
-    /// (and optional prior-next commitment `ondex` during rotation).
-    ///
-    /// # Errors
-    /// Returns `Self::Error` if signing is denied or the hardware backend fails.
-    fn sign_indexed(
-        &self,
-        payload: &[u8],
-        index: u32,
-        ondex: Option<u32>,
-    ) -> Result<Siger<'static>, Self::Error>;
-}
-
 /// Compute a Day-1 post-quantum-upgradeable `BLAKE3-512` pre-rotation commitment
 /// digest over a verifying key (HLD §4.2).
 ///
@@ -143,6 +141,23 @@ pub fn pq_pre_rotation_commitment(
 ) -> Result<Digest<'static>, DigestError> {
     let matter = digest(DigestCode::Blake3_512, &verifying_key.to_qb64b())?;
     Ok(Digest::from_matter(matter))
+}
+
+/// Verify in constant time (`subtle::ConstantTimeEq`) whether `verifying_key` opens
+/// `committed` using `committed`'s own CESR digest algorithm.
+///
+/// # Errors
+/// Returns a [`DigestError`] if digest computation fails.
+pub fn verify_pre_rotation_commitment(
+    verifying_key: &VerifyingKey<'_>,
+    committed: &Digest<'_>,
+) -> Result<CommitmentMatch, DigestError> {
+    let computed = digest(*committed.as_matter().code(), &verifying_key.to_qb64b())?;
+    if bool::from(computed.raw().ct_eq(committed.as_matter().raw())) {
+        Ok(CommitmentMatch::Matched)
+    } else {
+        Ok(CommitmentMatch::Mismatched)
+    }
 }
 
 #[cfg(test)]
@@ -210,7 +225,7 @@ mod tests {
         let at_exact_limit = vec![b'x'; MAX_WIRE_FRAME_BYTES];
         assert!(matches!(
             CesrFrame::from_single_event_default(at_exact_limit),
-            Err(FrameValidationError::Wire(_))
+            Err(FrameValidationError::Wire { .. })
         ));
 
         let over_limit = vec![b'x'; MAX_WIRE_FRAME_BYTES + 1];
@@ -228,6 +243,18 @@ mod tests {
         let expected = Digest::from_matter(digest(DigestCode::Blake3_512, &vk.to_qb64b())?);
         assert_eq!(committed, expected);
         assert_eq!(committed.as_matter().code().as_str(), "0D");
+        assert_eq!(
+            verify_pre_rotation_commitment(&vk, &committed)?,
+            CommitmentMatch::Matched
+        );
         Ok(())
+    }
+
+    #[test]
+    fn rotation_ledger_and_errors_have_no_drop_glue() {
+        assert!(!core::mem::needs_drop::<RotationLedger>());
+        assert!(!core::mem::needs_drop::<RotationTransitionError>());
+        assert!(!core::mem::needs_drop::<PromotionReceipt>());
+        assert!(!core::mem::needs_drop::<RotationCommandId>());
     }
 }
