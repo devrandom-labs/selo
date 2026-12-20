@@ -152,7 +152,12 @@ pub enum CustodyError {
 }
 
 /// Pure, heap-free, `Copy` transition failure for [`crate::RotationLedger`].
+///
+/// Uses `#[repr(u8)]` so `SequenceMismatch`'s 16-byte `u128` alignment never widens
+/// the discriminant to 16 bytes (keeping `Result<_, RotationTransitionError>` niches
+/// within `u8` for bounded model checkers such as Kani 0.68).
 #[derive(Clone, Copy, Debug, Eq, PartialEq, thiserror::Error)]
+#[repr(u8)]
 pub enum RotationTransitionError {
     /// Rotation command identifier was all-zero.
     #[error("rotation command identifier must not be all-zero")]
@@ -457,5 +462,117 @@ pub enum RelayCryptoError<E: core::error::Error> {
         /// Authoritative KERI signature rejection.
         #[source]
         source: Rejection,
+    },
+}
+
+/// Authoritative failure for Tier 1 offline recovery cards and Tier 2 2-Secret Recovery Kits.
+///
+/// Never includes secret passphrases, secret keys, seeds, Bech32m input strings, or BCH
+/// error-correction character deltas in `Debug` or `Display` output.
+#[derive(Debug, thiserror::Error)]
+pub enum RecoveryError {
+    /// Passphrase length was outside `8..=1_024` UTF-8 bytes.
+    #[error("recovery passphrase must be between 8 and 1024 UTF-8 bytes")]
+    InvalidPassphraseLength,
+    /// Passphrase was not valid UTF-8 or contained only whitespace.
+    #[error("recovery passphrase must be valid non-whitespace UTF-8")]
+    InvalidPassphraseUtf8,
+    /// 256-bit recovery secret key failed constant-time entropy/strength checks.
+    #[error("recovery secret key failed minimum entropy checks")]
+    WeakSecretKey,
+    /// Argon2id parameters violated RFC 9106 / OWASP safe memory, iteration, lane, or work-factor bounds.
+    #[error("Argon2id parameters violate safe memory, iteration, lane, or work-factor bounds")]
+    InvalidArgon2Params,
+    /// Salt, nonce, or CMT-4 key commitment was all-zero.
+    #[error("recovery kit salt, nonce, or key commitment must not be all-zero")]
+    InvalidSaltOrNonce,
+    /// Identifier is non-transferable and cannot own a pre-rotated recovery kit.
+    #[error("recovery kit identifier must be transferable")]
+    NonTransferableAid,
+    /// Keypair is non-transferable and cannot back a transferable pre-rotated recovery card.
+    #[error("recovery card keypair must be transferable")]
+    NonTransferableKey,
+    /// Pre-rotation commitment did not use `BLAKE3-512` (`0D`).
+    #[error("recovery pre-rotation commitment must use BLAKE3-512 (0D)")]
+    WeakPreRotationDigest,
+    /// Recovery kit header AID did not match the expected Root AID.
+    #[error("recovery kit identifier does not match expected identifier")]
+    AidMismatch,
+    /// Recovery kit wire bytes were empty or exceeded `MAX_RECOVERY_KIT_WIRE_BYTES`.
+    #[error("recovery kit wire encoding is empty or exceeds maximum size")]
+    KitWireBound,
+    /// Recovery kit wire bytes failed structural, magic, qb64, or trailing-byte validation.
+    #[error("malformed recovery kit wire encoding")]
+    MalformedKitWire,
+    /// Recovery kit or card wire format version is unsupported.
+    #[error("unsupported recovery format version {version}")]
+    UnsupportedVersion {
+        /// Encountered format version byte.
+        version: u8,
+    },
+    /// Recovery kit or card signing key algorithm tag is unsupported.
+    #[error("unsupported recovery key algorithm tag {tag}")]
+    UnsupportedKeyAlgorithm {
+        /// Encountered key algorithm wire tag.
+        tag: u8,
+    },
+    /// Uniform post-KDF decryption failure (wrong passphrase, wrong secret key, tampered kit,
+    /// key-commitment mismatch, or decrypted key/commitment disagreement).
+    #[error("recovery kit decryption or authentication failed")]
+    DecryptionFailed,
+    /// Recovery card or secret key text exceeded `MAX_CARD_INPUT_BYTES`.
+    #[error("recovery card input exceeds maximum allowed length")]
+    CardInputTooLong,
+    /// Recovery card or secret key text lacked a separator or valid Bech32m structure.
+    #[error("invalid recovery card format")]
+    InvalidCardFormat,
+    /// Recovery card or secret key text mixed uppercase and lowercase ASCII characters.
+    #[error("recovery card must not mix uppercase and lowercase characters")]
+    MixedCaseCard,
+    /// Recovery card or secret key contained an invalid character at 0-based Unicode scalar index `position`.
+    #[error("invalid recovery card character at index {position}")]
+    InvalidCardCharacter {
+        /// 0-based Unicode scalar index in the caller's input string.
+        position: usize,
+    },
+    /// Recovery card or secret key HRP did not match the expected domain prefix.
+    #[error("recovery card prefix did not match expected '{expected}'")]
+    WrongCardHrp {
+        /// Expected canonical HRP domain prefix (`"selorec"` or `"selokey"`).
+        expected: &'static str,
+    },
+    /// Recovery card or secret key failed BIP-350 Bech32m checksum verification.
+    ///
+    /// `suspected_position`, when `Some`, is the exact 0-based Unicode scalar index in the
+    /// caller's input string for a uniquely locatable single-character substitution typo.
+    #[error("recovery card checksum verification failed")]
+    InvalidCardChecksum {
+        /// Exact 0-based Unicode scalar index of a single-character typo when uniquely located.
+        suspected_position: Option<usize>,
+    },
+    /// Recovery card or secret key carried non-zero trailing 5-to-8 padding bits.
+    #[error("recovery card has non-zero trailing padding bits")]
+    InvalidCardPadding,
+    /// Recovery card or secret key had an unexpected data payload length.
+    #[error("recovery card payload length is invalid")]
+    InvalidCardPayload,
+    /// Argon2id computation failed.
+    #[error("Argon2id key derivation failed: {reason}")]
+    Argon2 {
+        /// Authoritative upstream Argon2 error.
+        reason: argon2::Error,
+    },
+    /// HKDF-SHA512 expansion length failed.
+    #[error("HKDF-SHA512 key expansion failed")]
+    HkdfLength,
+    /// CSPRNG failed to produce valid key material within bounded rejection sampling attempts.
+    #[error("random generator failed to produce valid recovery key material")]
+    RandomGenerationFailed,
+    /// Underlying key custody validation or derivation failed.
+    #[error("recovery key custody failed: {source}")]
+    Custody {
+        /// Authoritative custody error.
+        #[source]
+        source: CustodyError,
     },
 }

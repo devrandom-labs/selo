@@ -75,7 +75,10 @@ pub enum KelCommitProof {
 }
 
 /// Compact, heap-free, `Copy` phase of the 2-phase rotation state machine.
+///
+/// Uses `#[repr(u8)]` to keep the discriminant 1 byte despite `u128` sequence fields.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[repr(u8)]
 pub enum RotationPhase {
     /// No rotation is currently in flight.
     Idle {
@@ -240,12 +243,23 @@ pub enum PrepareOutcome {
     IdempotentReplay,
 }
 
+/// Internal 1-byte-discriminant optional promotion record inside [`RotationLedger`].
+///
+/// Avoids `Option<LedgerPromotionRecord>`'s 16-byte discriminant (due to `u128` alignment)
+/// so outer `Result<RotationLedger, _>` enums niche into a 1-byte tag instead of `u128`.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[repr(u8)]
+enum RecordedPromotion {
+    Absent,
+    Present(LedgerPromotionRecord),
+}
+
 /// Pure, heap-free, `Copy` 2-phase rotation state machine shared by runtime guards
 /// and Kani bounded proofs.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct RotationLedger {
     phase: RotationPhase,
-    last_promoted: Option<LedgerPromotionRecord>,
+    last_promoted: RecordedPromotion,
     last_abandoned: Option<RotationCommandId>,
 }
 
@@ -254,6 +268,14 @@ const _: () = assert!(!core::mem::needs_drop::<RotationTransitionError>());
 const _: () = assert!(!core::mem::needs_drop::<LedgerPromotionRecord>());
 const _: () = assert!(!core::mem::needs_drop::<RotationCommandId>());
 const _: () = assert!(!core::mem::needs_drop::<PromotionReceipt>());
+const _: () = assert!(
+    core::mem::size_of::<Result<(), RotationTransitionError>>()
+        == core::mem::size_of::<RotationTransitionError>()
+);
+const _: () = assert!(
+    core::mem::size_of::<Result<RotationLedger, RotationTransitionError>>()
+        == core::mem::size_of::<RotationLedger>()
+);
 
 impl RotationLedger {
     /// Initial idle ledger immediately after inception (`active_generation = 0`, `committed_sn = 0`).
@@ -264,7 +286,7 @@ impl RotationLedger {
                 active_generation: 0,
                 committed_sn: 0,
             },
-            last_promoted: None,
+            last_promoted: RecordedPromotion::Absent,
             last_abandoned: None,
         }
     }
@@ -323,9 +345,14 @@ impl RotationLedger {
             }
         }
 
+        let recorded_promoted = match last_promoted {
+            Some(promoted) => RecordedPromotion::Present(promoted),
+            None => RecordedPromotion::Absent,
+        };
+
         Ok(Self {
             phase,
-            last_promoted,
+            last_promoted: recorded_promoted,
             last_abandoned,
         })
     }
@@ -361,7 +388,10 @@ impl RotationLedger {
     /// Compact durable idempotency record of the last finalized rotation, if any.
     #[must_use]
     pub const fn last_promoted(&self) -> Option<LedgerPromotionRecord> {
-        self.last_promoted
+        match self.last_promoted {
+            RecordedPromotion::Present(record) => Some(record),
+            RecordedPromotion::Absent => None,
+        }
     }
 
     /// Command identifier of the most recently abandoned rotation, if any.
@@ -389,7 +419,7 @@ impl RotationLedger {
                 active_generation,
                 committed_sn,
             } => {
-                if let Some(promoted) = self.last_promoted
+                if let RecordedPromotion::Present(promoted) = self.last_promoted
                     && promoted.command_id == command_id
                 {
                     return Err(RotationTransitionError::CommandAlreadyFinalized);
@@ -468,7 +498,7 @@ impl RotationLedger {
                     active_generation: next_generation,
                     committed_sn: next_sn,
                 };
-                self.last_promoted = Some(LedgerPromotionRecord {
+                self.last_promoted = RecordedPromotion::Present(LedgerPromotionRecord {
                     command_id,
                     promoted_generation: next_generation,
                     committed_sn: next_sn,
@@ -476,7 +506,7 @@ impl RotationLedger {
                 Ok(PromotionReceipt::Promoted)
             }
             RotationPhase::Idle { .. } => {
-                if let Some(promoted) = self.last_promoted
+                if let RecordedPromotion::Present(promoted) = self.last_promoted
                     && promoted.command_id == command_id
                 {
                     if proof != KelCommitProof::Committed

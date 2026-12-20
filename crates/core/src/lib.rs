@@ -13,6 +13,7 @@ extern crate std;
 mod controller;
 mod custody;
 mod error;
+mod recovery;
 mod relay_crypto;
 mod rotation;
 
@@ -26,6 +27,7 @@ use selo_verify::{DEFAULT_MESSAGE_LIMITS, MAX_WIRE_FRAME_BYTES};
 use serde::{Deserialize, Deserializer, Serialize, de};
 use subtle::ConstantTimeEq;
 
+pub use argon2::Error as Argon2Error;
 pub use controller::{
     AnchoredInteraction, ControllerLedger, DelegatedInception, InceptedIdentity, InceptionConfig,
     NextKeyStrategy, RotationPlan, abandon_orphaned_rotation, abandon_rotation, delegate_incept,
@@ -38,10 +40,23 @@ pub use custody::{
     StagedAbandonTarget, StagedKeyMaterial,
 };
 pub use error::{
-    ControllerError, CustodyError, FrameValidationError, RelayCryptoError, RotationTransitionError,
+    ControllerError, CustodyError, FrameValidationError, RecoveryError, RelayCryptoError,
+    RotationTransitionError,
 };
 pub use hpke::HpkeError;
 pub use hpke::rand_core::{CryptoRng, Rng, TryCryptoRng, TryRng, UnwrapErr};
+pub use recovery::{
+    Argon2Params, DEFAULT_ARGON2_ITERATIONS, DEFAULT_ARGON2_MEMORY_KIB, DEFAULT_ARGON2_PARALLELISM,
+    MAX_ARGON2_ITERATIONS, MAX_ARGON2_MEMORY_KIB, MAX_ARGON2_PARALLELISM,
+    MAX_ARGON2_WORK_FACTOR_KIB_ITERS, MAX_CARD_INPUT_BYTES, MAX_RECOVERY_KIT_WIRE_BYTES,
+    MAX_RECOVERY_PASSPHRASE_BYTES, MIN_ARGON2_ITERATIONS, MIN_ARGON2_MEMORY_KIB,
+    MIN_ARGON2_PARALLELISM, MIN_RECOVERY_PASSPHRASE_BYTES, OpenedRecoveryKit, RECOVERY_CARD_HRP,
+    RECOVERY_CARD_VERSION_V1, RECOVERY_CIPHERTEXT_BYTES, RECOVERY_KEY_COMMITMENT_BYTES,
+    RECOVERY_KIT_VERSION_V1, RECOVERY_NONCE_BYTES, RECOVERY_SALT_BYTES, RECOVERY_SECRET_KEY_BYTES,
+    RECOVERY_SECRET_KEY_HRP, RECOVERY_SECRET_KEY_VERSION_V1, RECOVERY_SEED_BYTES,
+    RECOVERY_TAG_BYTES, RecoveryCard, RecoveryKit, RecoveryPassphrase, RecoverySecretKey,
+    open_recovery_kit, seal_recovery_kit,
+};
 pub use relay_crypto::{
     CommandId, DecryptionKeySlot, EnvelopeContext, HPKE_AEAD_TAG_BYTES, MAX_INNER_SIGNATURES,
     MAX_PUSH_TEASER_WIRE_BYTES, MAX_RELAY_ENVELOPE_WIRE_BYTES, MIN_SEALED_WIRE_BYTES,
@@ -198,6 +213,20 @@ pub(crate) fn parse_said_qb64(qb64: &str) -> Option<Said<'static>> {
         return None;
     }
     Some(Said::from_matter(narrowed.into_static()))
+}
+
+pub(crate) fn parse_blake3_512_digest_qb64(qb64: &str) -> Option<Digest<'static>> {
+    if !is_cesr_qb64_ascii(qb64.as_bytes()) {
+        return None;
+    }
+    let matter = MatterBuilder::new()
+        .from_qualified_base64(qb64.as_bytes())
+        .ok()?;
+    let narrowed = matter.narrow::<DigestCode>().ok()?;
+    if *narrowed.code() != DigestCode::Blake3_512 || narrowed.to_qb64() != qb64 {
+        return None;
+    }
+    Some(Digest::from_matter(narrowed.into_static()))
 }
 
 pub(crate) fn parse_identifier_qb64(qb64: &str) -> Option<Identifier<'static>> {

@@ -55,6 +55,7 @@ dependencies = [
  "blake2",
  "cpufeatures 0.2.17",
  "password-hash",
+ "zeroize",
 ]
 
 [[package]]
@@ -89,6 +90,12 @@ name = "base64ct"
 version = "1.8.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "2af50177e190e07a26ab74f8b1efbfe2ef87da2116221318cb1c2e82baf7de06"
+
+[[package]]
+name = "bech32"
+version = "0.12.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "efbd3e1070bbdf4cd88a75264e18e8a26f7cb5c6949eadf0ceb85fb159cf08f8"
 
 [[package]]
 name = "blake2"
@@ -1165,10 +1172,14 @@ name = "selo-core"
 version = "0.1.0"
 dependencies = [
  "aes-gcm",
+ "argon2",
+ "bech32",
  "blake3",
  "cesr-rs",
  "cesr-stream",
  "ed25519-dalek",
+ "hkdf",
+ "hmac 0.13.0",
  "hpke",
  "keri-codec",
  "keri-events",
@@ -1177,6 +1188,7 @@ dependencies = [
  "secrecy",
  "selo-verify",
  "serde",
+ "sha2 0.11.3",
  "subtle",
  "thiserror",
  "x25519-dalek",
