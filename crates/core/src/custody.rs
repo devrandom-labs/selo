@@ -2,7 +2,6 @@
 //! software implementation with `zeroize`/`secrecy`/`subtle` hygiene and P-256
 //! low-$S$ signature normalization (HLD §4.2).
 
-use alloc::boxed::Box;
 use alloc::string::String;
 use alloc::vec::Vec;
 use cesr::core::indexer::IndexerBuilder;
@@ -14,7 +13,7 @@ use core::fmt;
 use ed25519_dalek::Signer as _;
 use keri_codec::Deserialize as _;
 use keri_events::{BasicPrefix, Digest, Identifier, KeriEvent, RotationEvent, Said, VerifyingKey};
-use secrecy::{ExposeSecret, Secret};
+use secrecy::{ExposeSecret, SecretBox};
 use selo_verify::DEFAULT_MESSAGE_LIMITS;
 use serde::{Deserialize, Deserializer, Serialize, de};
 use subtle::ConstantTimeEq;
@@ -107,19 +106,11 @@ pub enum CustodyPhase {
     },
 }
 
-struct HeapSeed(Box<[u8; 32]>);
-
-impl Zeroize for HeapSeed {
-    fn zeroize(&mut self) {
-        self.0.zeroize();
-    }
-}
-
-/// Non-zero 32-byte secret key seed protected by [`Secret`] (heap-allocated) and [`ZeroizeOnDrop`].
+/// Non-zero 32-byte secret key seed protected by [`SecretBox`] (heap-allocated) and [`ZeroizeOnDrop`].
 ///
 /// Never exposes raw secret material via `Debug` or `Serialize`.
 pub struct SecretSeed {
-    inner: Secret<HeapSeed>,
+    inner: SecretBox<[u8; 32]>,
 }
 
 impl ZeroizeOnDrop for SecretSeed {}
@@ -132,7 +123,7 @@ impl fmt::Debug for SecretSeed {
 
 impl SecretSeed {
     /// Construct a [`SecretSeed`] by allocating directly on the heap inside a
-    /// [`Secret`] wrapper and immediately zeroizing the caller's input buffer.
+    /// [`SecretBox`] wrapper and immediately zeroizing the caller's input buffer.
     ///
     /// Rejects all-zero `[0u8; 32]` seeds using constant-time comparison.
     ///
@@ -144,16 +135,27 @@ impl SecretSeed {
             bytes.zeroize();
             return Err(CustodyError::InvalidSeed);
         }
-        let mut boxed = Box::new([0u8; 32]);
-        boxed.copy_from_slice(bytes);
+        let boxed = SecretBox::init_with_mut(|dst: &mut [u8; 32]| dst.copy_from_slice(bytes));
         bytes.zeroize();
-        Ok(Self {
-            inner: Secret::new(HeapSeed(boxed)),
-        })
+        Ok(Self { inner: boxed })
     }
 
-    fn expose(&self) -> &[u8; 32] {
-        &self.inner.expose_secret().0
+    /// Construct a [`SecretSeed`] directly from an already heap-allocated [`SecretBox<[u8; 32]>`]
+    /// without copying secret bytes onto the stack, rejecting all-zero seeds in constant time.
+    ///
+    /// # Errors
+    /// Returns [`CustodyError::InvalidSeed`] if `boxed` is all-zero.
+    pub fn from_secret_box(boxed: SecretBox<[u8; 32]>) -> Result<Self, CustodyError> {
+        let is_zero = bool::from(boxed.expose_secret().ct_eq(&[0u8; 32]));
+        if is_zero {
+            drop(boxed);
+            return Err(CustodyError::InvalidSeed);
+        }
+        Ok(Self { inner: boxed })
+    }
+
+    pub(crate) fn expose(&self) -> &[u8; 32] {
+        self.inner.expose_secret()
     }
 }
 
@@ -1598,14 +1600,26 @@ fn update_len_prefixed(hasher: &mut blake3::Hasher, field: &[u8]) {
 
 #[cfg(test)]
 mod tests {
-    use super::HeapSeed;
+    use super::SecretSeed;
+    use crate::error::CustodyError;
     use alloc::boxed::Box;
+    use secrecy::{ExposeSecret, SecretBox};
     use zeroize::Zeroize;
 
     #[test]
-    fn heap_seed_zeroize_clears_buffer() {
-        let mut seed = HeapSeed(Box::new([0xA5u8; 32]));
-        seed.zeroize();
-        assert_eq!(*seed.0, [0u8; 32]);
+    fn secret_seed_from_secret_box_and_zeroize_clears_buffer()
+    -> Result<(), Box<dyn core::error::Error>> {
+        let mut boxed = SecretBox::init_with_mut(|dst: &mut [u8; 32]| dst.fill(0xA5));
+        boxed.zeroize();
+        assert_eq!(*boxed.expose_secret(), [0u8; 32]);
+        assert!(matches!(
+            SecretSeed::from_secret_box(boxed),
+            Err(CustodyError::InvalidSeed)
+        ));
+
+        let valid = SecretBox::init_with_mut(|dst: &mut [u8; 32]| dst.fill(0x5A));
+        let seed = SecretSeed::from_secret_box(valid)?;
+        assert_eq!(seed.expose(), &[0x5A; 32]);
+        Ok(())
     }
 }

@@ -13,6 +13,7 @@ extern crate std;
 mod controller;
 mod custody;
 mod error;
+mod relay_crypto;
 mod rotation;
 
 use alloc::vec::Vec;
@@ -36,12 +37,28 @@ pub use custody::{
     SoftwareCustody, SoftwareCustodyCheckpoint, SoftwareKeyPair, StageRotationOrder,
     StagedAbandonTarget, StagedKeyMaterial,
 };
-pub use error::{ControllerError, CustodyError, FrameValidationError, RotationTransitionError};
+pub use error::{
+    ControllerError, CustodyError, FrameValidationError, RelayCryptoError, RotationTransitionError,
+};
+pub use hpke::HpkeError;
+pub use hpke::rand_core::{CryptoRng, Rng, TryCryptoRng, TryRng, UnwrapErr};
+pub use relay_crypto::{
+    CommandId, DecryptionKeySlot, EnvelopeContext, HPKE_AEAD_TAG_BYTES, MAX_INNER_SIGNATURES,
+    MAX_PUSH_TEASER_WIRE_BYTES, MAX_RELAY_ENVELOPE_WIRE_BYTES, MIN_SEALED_WIRE_BYTES,
+    OpenedPushTeaser, OpenedRelayEnvelope, RetirePreviousOutcome, SealedPushTeaser,
+    SealedRelayEnvelope, SenderAuthority, SenderSigningSlot, XWING_ENCAPPED_KEY_BYTES,
+    XWING_KEY_ID_BYTES, XWING_PUBLIC_KEY_BYTES, XWingEncryptionKeyring, XWingKeyId, XWingKeyPair,
+    XWingKeyPurpose, XWingKeySlot, XWingPublicKey, envelope_signing_transcript, open_push_teaser,
+    open_relay, parse_non_transferable_basic_prefix, seal_push_teaser,
+    seal_push_teaser_with_signatures, seal_relay, seal_relay_with_signatures,
+};
 pub use rotation::{
     FinalizedRotation, KelCommitProof, LastPromotedRotation, LedgerPromotionRecord,
     PendingRotation, PrepareOutcome, RotationCommandId, RotationKind, RotationLedger,
     RotationPhase,
 };
+pub use secrecy::{ExposeSecret, SecretBox};
+pub use zeroize::Zeroizing;
 
 /// Maximum length in bytes of an opaque device-scoped [`PromotionTicket`].
 pub const MAX_PROMOTION_TICKET_BYTES: usize = 4_096;
@@ -162,30 +179,46 @@ pub fn verify_pre_rotation_commitment(
     }
 }
 
+pub(crate) fn is_cesr_qb64_ascii(bytes: &[u8]) -> bool {
+    !bytes.is_empty()
+        && bytes
+            .iter()
+            .all(|&b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+}
+
 pub(crate) fn parse_said_qb64(qb64: &str) -> Option<Said<'static>> {
+    if !is_cesr_qb64_ascii(qb64.as_bytes()) {
+        return None;
+    }
     let matter = MatterBuilder::new()
         .from_qualified_base64(qb64.as_bytes())
         .ok()?;
-    if matter.to_qb64() != qb64 {
+    let narrowed = matter.narrow::<DigestCode>().ok()?;
+    if narrowed.to_qb64() != qb64 {
         return None;
     }
-    let narrowed = matter.narrow::<DigestCode>().ok()?;
     Some(Said::from_matter(narrowed.into_static()))
 }
 
 pub(crate) fn parse_identifier_qb64(qb64: &str) -> Option<Identifier<'static>> {
+    if !is_cesr_qb64_ascii(qb64.as_bytes()) {
+        return None;
+    }
     let matter = MatterBuilder::new()
         .from_qualified_base64(qb64.as_bytes())
         .ok()?;
-    if matter.to_qb64() != qb64 {
-        return None;
-    }
     if let Ok(digest_matter) = matter.clone().narrow::<DigestCode>() {
+        if digest_matter.to_qb64() != qb64 {
+            return None;
+        }
         return Some(Identifier::SelfAddressing(Said::from_matter(
             digest_matter.into_static(),
         )));
     }
     let verkey_matter = matter.narrow::<VerKeyCode>().ok()?;
+    if verkey_matter.to_qb64() != qb64 {
+        return None;
+    }
     Some(Identifier::Basic(BasicPrefix::from_matter(
         verkey_matter.into_static(),
     )))
@@ -287,5 +320,25 @@ mod tests {
         assert!(!core::mem::needs_drop::<RotationTransitionError>());
         assert!(!core::mem::needs_drop::<PromotionReceipt>());
         assert!(!core::mem::needs_drop::<RotationCommandId>());
+    }
+
+    #[test]
+    fn qb64_ascii_and_identifier_parsers_validate_strictly()
+    -> Result<(), Box<dyn core::error::Error>> {
+        assert!(!is_cesr_qb64_ascii(b""));
+        assert!(!is_cesr_qb64_ascii(b"RA----0="));
+        assert!(is_cesr_qb64_ascii(b"EAbc-_09"));
+
+        let pair = KeyPair::<Ed25519>::generate()?;
+        let vk = VerifyingKey::from_matter(pair.verfer(VerKeyCode::Ed25519)?.into_static());
+        let vk_qb64 = vk.as_matter().to_qb64();
+        let parsed_basic = parse_identifier_qb64(&vk_qb64);
+        assert!(matches!(parsed_basic, Some(Identifier::Basic(_))));
+
+        let mut with_trailing = vk_qb64;
+        with_trailing.push_str("AAAA");
+        assert!(parse_identifier_qb64(&with_trailing).is_none());
+        assert!(parse_said_qb64("RA----0=").is_none());
+        Ok(())
     }
 }
