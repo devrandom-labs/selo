@@ -306,8 +306,9 @@ impl Verifier {
 mod tests {
     use super::*;
     use crate::delegation::{CoordinateSlice, SealMatchVerdict, seal_matches_coordinate};
-    use crate::kel::check_sequential_sn;
+    use crate::kel::{FrameLimitExceeded, SignatureBudgetExceeded, check_sequential_sn};
     use crate::receipt::{WitnessThresholdVerdict, check_witness_thresholds};
+    use core::mem::needs_drop;
     use keri::{Rejection, StructuralError};
 
     #[test]
@@ -370,6 +371,15 @@ mod tests {
             check_witness_thresholds(0, 0, 0),
             WitnessThresholdVerdict::Satisfied
         );
+        // Raising governing_toad from 2 to 3 satisfies policy_min=3 when 5 witnesses verified.
+        assert_eq!(
+            check_witness_thresholds(5, 2, 3),
+            WitnessThresholdVerdict::BelowPolicyMinimum
+        );
+        assert_eq!(
+            check_witness_thresholds(5, 3, 3),
+            WitnessThresholdVerdict::Satisfied
+        );
     }
 
     #[test]
@@ -419,5 +429,67 @@ mod tests {
             verifier.verify_signed_message(&[], &[]),
             Err(VerifyError::FrameSize)
         ));
+    }
+
+    #[test]
+    fn kani_proof_return_types_have_no_drop_glue_and_preserve_limits() {
+        assert!(!needs_drop::<Rejection>());
+        assert!(!needs_drop::<FrameLimitExceeded>());
+        assert!(!needs_drop::<SignatureBudgetExceeded>());
+        assert!(!needs_drop::<WitnessThresholdVerdict>());
+        assert!(!needs_drop::<SealMatchVerdict>());
+        assert!(!needs_drop::<VerificationPolicy>());
+
+        assert!(matches!(
+            VerifyError::from(FrameLimitExceeded { limit: 7 }),
+            VerifyError::FrameLimitExceeded { limit: 7 }
+        ));
+        assert!(matches!(
+            VerifyError::from(SignatureBudgetExceeded { limit: 9 }),
+            VerifyError::SignatureVerificationLimitExceeded { limit: 9 }
+        ));
+    }
+}
+
+#[cfg(kani)]
+mod kani_proofs {
+    use super::VerificationPolicy;
+
+    #[kani::proof]
+    fn proof_verification_policy_bounds_nonzero() {
+        let min_wit: u32 = kani::any();
+        let events: usize = kani::any();
+        let frames: usize = kani::any();
+        let depth: usize = kani::any();
+        let sigs: usize = kani::any();
+
+        let policy = VerificationPolicy::standard()
+            .min_witnesses(min_wit)
+            .max_stream_events(events)
+            .max_stream_frames(frames)
+            .max_delegation_depth(depth)
+            .max_signature_verifications(sigs);
+
+        assert_eq!(policy.min_witness_count(), min_wit);
+        assert!(policy.max_stream_event_count() >= 1);
+        assert!(policy.max_stream_frame_count() >= 1);
+        assert!(policy.max_delegation_depth_limit() >= 1);
+        assert!(policy.max_signature_verification_count() >= 1);
+        assert_eq!(
+            policy.max_stream_event_count(),
+            if events == 0 { 1 } else { events }
+        );
+        assert_eq!(
+            policy.max_stream_frame_count(),
+            if frames == 0 { 1 } else { frames }
+        );
+        assert_eq!(
+            policy.max_delegation_depth_limit(),
+            if depth == 0 { 1 } else { depth }
+        );
+        assert_eq!(
+            policy.max_signature_verification_count(),
+            if sigs == 0 { 1 } else { sigs }
+        );
     }
 }
