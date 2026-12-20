@@ -153,6 +153,7 @@ struct TestControllerFixture {
     ixn_frame: CesrFrame,
     ixn_sn: u64,
     ixn_said: EventSaid,
+    ixn2_frame: CesrFrame,
     kel_stream: Vec<u8>,
 }
 
@@ -173,13 +174,17 @@ fn build_controller_fixture(
 
     let kel0 = Verifier::new(VerificationPolicy::standard())
         .verify_kel_stream(inception_frame.as_bytes())?;
-    let ixn = interact(&incepted.controller, &custody, &kel0, vec![])?;
+    let mut controller = incepted.controller;
+    let ixn = interact(&controller, &custody, &kel0, vec![])?;
     let ixn_frame = ixn.interaction_frame;
     let (ixn_msg, _) = EventMessage::parse(ixn_frame.as_bytes(), DEFAULT_MESSAGE_LIMITS)?;
     let ixn_said = EventSaid::from_said(ixn_msg.event().said().clone().into_static());
 
     let mut kel_stream = inception_frame.as_bytes().to_vec();
     kel_stream.extend_from_slice(ixn_frame.as_bytes());
+    let kel1 = Verifier::new(VerificationPolicy::standard()).verify_kel_stream(&kel_stream)?;
+    controller.observe_kel(&kel1)?;
+    let ixn2 = interact(&controller, &custody, &kel1, vec![])?;
 
     Ok(TestControllerFixture {
         aid,
@@ -190,6 +195,7 @@ fn build_controller_fixture(
         ixn_frame,
         ixn_sn: 1,
         ixn_said,
+        ixn2_frame: ixn2.interaction_frame,
         kel_stream,
     })
 }
@@ -545,16 +551,21 @@ fn build_ksn_reply(
     build_signed_nontrans_reply_frame(witness_key, witness_aid.as_basic_prefix(), &route, &payload)
 }
 
+#[derive(Clone, Copy)]
+enum KsnTargetEvent {
+    Inception,
+    Interaction,
+}
+
 fn build_ksn_for_fixture(
     witness_key: &SoftwareKeyPair,
     witness_aid: &InfraNodeAid,
     fx: &TestControllerFixture,
-    use_ixn: bool,
+    target: KsnTargetEvent,
 ) -> Result<ReplyFrame, Box<dyn std::error::Error>> {
-    let frame = if use_ixn {
-        &fx.ixn_frame
-    } else {
-        &fx.inception_frame
+    let frame = match target {
+        KsnTargetEvent::Inception => &fx.inception_frame,
+        KsnTargetEvent::Interaction => &fx.ixn_frame,
     };
     let (icp_msg, _) = EventMessage::parse(fx.inception_frame.as_bytes(), DEFAULT_MESSAGE_LIMITS)?;
     let KeriEvent::Inception(icp) = icp_msg.event() else {
@@ -636,7 +647,80 @@ fn seal_test_relay_pair(
     })
 }
 
-fn wrap_bombay_envelope<T: serde::Serialize>(
+fn cesr_count_code(tag: [u8; 2], count: usize) -> String {
+    const B64: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_";
+    let hi = (count >> 6) & 0x3F;
+    let lo = count & 0x3F;
+    let mut out = String::with_capacity(4);
+    out.push(char::from(tag[0]));
+    out.push(char::from(tag[1]));
+    out.push(char::from(B64[hi]));
+    out.push(char::from(B64[lo]));
+    out
+}
+
+fn build_padded_nontrans_reply_frame(
+    signer_key: &SoftwareKeyPair,
+    signer_prefix: &BasicPrefix<'_>,
+    route: &str,
+    payload_json: &str,
+    couple_count: usize,
+) -> Result<ReplyFrame, Box<dyn std::error::Error>> {
+    let body = RoutedBody::write_reply(
+        "2026-12-20T15:00:00.000000+00:00",
+        route,
+        payload_json,
+        DEFAULT_MESSAGE_LIMITS.json,
+    )?;
+    let cigar = signer_key.sign_unindexed(&body)?;
+    let mut framed = body;
+    framed.extend_from_slice(cesr_count_code(*b"-C", couple_count).as_bytes());
+    for _ in 0..couple_count {
+        framed.extend_from_slice(signer_prefix.to_qb64().as_bytes());
+        framed.extend_from_slice(cigar.to_qb64().as_bytes());
+    }
+    Ok(ReplyFrame::from_single_reply_default(framed)?)
+}
+
+fn build_padded_event_frame(
+    fx: &TestControllerFixture,
+    sig_count: usize,
+) -> Result<CesrFrame, Box<dyn std::error::Error>> {
+    let (parsed, _) = EventMessage::parse(fx.inception_frame.as_bytes(), DEFAULT_MESSAGE_LIMITS)?;
+    let sig = fx.custody.sign_indexed(parsed.body(), 0, None)?;
+    let mut framed = parsed.body().to_vec();
+    framed.extend_from_slice(cesr_count_code(*b"-A", sig_count).as_bytes());
+    for _ in 0..sig_count {
+        framed.extend_from_slice(sig.to_qb64().as_bytes());
+    }
+    Ok(CesrFrame::from_single_event_default(framed)?)
+}
+
+fn build_padded_receipt_frame(
+    w_key: &SoftwareKeyPair,
+    w_aid: &InfraNodeAid,
+    event_frame: &CesrFrame,
+    couple_count: usize,
+) -> Result<ReceiptFrame, Box<dyn std::error::Error>> {
+    let (parsed, _) = EventMessage::parse(event_frame.as_bytes(), DEFAULT_MESSAGE_LIMITS)?;
+    let mut rct = Receipt::new(
+        parsed.event().prefix().clone(),
+        parsed.event().sn(),
+        parsed.event().said().clone(),
+    )
+    .serialize()?
+    .as_bytes()
+    .to_vec();
+    let cigar = w_key.sign_unindexed(parsed.body())?;
+    rct.extend_from_slice(cesr_count_code(*b"-C", couple_count).as_bytes());
+    for _ in 0..couple_count {
+        rct.extend_from_slice(w_aid.to_qb64().as_bytes());
+        rct.extend_from_slice(cigar.to_qb64().as_bytes());
+    }
+    Ok(ReceiptFrame::from_single_receipt_default(rct)?)
+}
+
+fn wrap_bombay_forwarded_request<T: serde::Serialize>(
     protocol: &str,
     operation: &str,
     aid: &PrincipalAid,
@@ -660,9 +744,67 @@ fn wrap_bombay_envelope<T: serde::Serialize>(
             "actor_generation": 0,
             "sequence": 42,
             "grant_issuer": aid_str,
-            "authority_revision": 1
+            "authority_revision": 1,
+            "forwarding": [
+                {
+                    "gateway": aid_str,
+                    "runtime": "runtime-gw-0000000000000000000000001"
+                },
+                {
+                    "gateway": aid_str,
+                    "runtime": "runtime-gw-0000000000000000000000002"
+                }
+            ]
         },
         "arguments": [args]
+    });
+    Ok(serde_json::to_vec(&envelope)?)
+}
+
+fn wrap_bombay_committed_reply<T: serde::Serialize>(
+    protocol: &str,
+    operation: &str,
+    aid: &PrincipalAid,
+    output: &T,
+) -> Result<Vec<u8>, Box<dyn std::error::Error>> {
+    let aid_str = aid.to_qb64();
+    let envelope = serde_json::json!({
+        "bombay": {
+            "version": 1,
+            "deployment": "selo-prod-deployment-0001",
+            "caller": aid_str,
+            "caller_runtime": "runtime-caller-000000000000000000001",
+            "tenant": "selo-tenant-default-0001",
+            "controller": aid_str,
+            "actor": protocol,
+            "protocol": protocol,
+            "operation": operation,
+            "permission": "send",
+            "host": aid_str,
+            "host_runtime": "runtime-host-00000000000000000000001",
+            "actor_generation": 0,
+            "sequence": 42,
+            "grant_issuer": aid_str,
+            "authority_revision": 1,
+            "forwarding": [
+                {
+                    "gateway": aid_str,
+                    "runtime": "runtime-gw-0000000000000000000000001"
+                },
+                {
+                    "gateway": aid_str,
+                    "runtime": "runtime-gw-0000000000000000000000002"
+                }
+            ]
+        },
+        "milestone": "committed",
+        "responder": {
+            "node": aid_str,
+            "runtime": "runtime-responder-000000000000000001",
+            "generation": 7,
+            "epoch": 3
+        },
+        "output": output
     });
     Ok(serde_json::to_vec(&envelope)?)
 }
@@ -1306,7 +1448,7 @@ fn witness_key_state_validates_establishment_ksn_and_wire_metadata() -> TestOutc
     };
 
     // Valid inception KeyState with matching witness-signed /ksn/
-    let icp_ksn = build_ksn_for_fixture(&w_key, &w_aid, &fx, false)?;
+    let icp_ksn = build_ksn_for_fixture(&w_key, &w_aid, &fx, KsnTargetEvent::Inception)?;
     let icp_state = WitnessKeyState::new(
         w_aid.clone(),
         est.clone(),
@@ -1321,7 +1463,7 @@ fn witness_key_state_validates_establishment_ksn_and_wire_metadata() -> TestOutc
     );
 
     // Valid interaction KeyState with earlier establishment coordinate
-    let ixn_ksn = build_ksn_for_fixture(&w_key, &w_aid, &fx, true)?;
+    let ixn_ksn = build_ksn_for_fixture(&w_key, &w_aid, &fx, KsnTargetEvent::Interaction)?;
     let ixn_state = WitnessKeyState::new(
         w_aid.clone(),
         est.clone(),
@@ -1331,10 +1473,18 @@ fn witness_key_state_validates_establishment_ksn_and_wire_metadata() -> TestOutc
     assert_eq!(ixn_state.latest_sn(), 1);
     assert_eq!(ixn_state.last_establishment().sn, 0);
 
-    // Wire-vs-derived latest_sn mismatch must fail closed on Deserialize
+    // Wire-vs-derived latest_sn, aid, and latest_said mismatches must fail closed on Deserialize
     let mut tampered = serde_json::to_value(&icp_state)?;
     tampered["latest_sn"] = serde_json::json!(99);
     assert!(serde_json::from_value::<WitnessKeyState>(tampered).is_err());
+
+    let mut tampered_aid = serde_json::to_value(&icp_state)?;
+    tampered_aid["aid"] = serde_json::json!(w_aid.to_qb64());
+    assert!(serde_json::from_value::<WitnessKeyState>(tampered_aid).is_err());
+
+    let mut tampered_event_said = serde_json::to_value(&icp_state)?;
+    tampered_event_said["latest_said"] = serde_json::json!(fx.ixn_said.to_qb64());
+    assert!(serde_json::from_value::<WitnessKeyState>(tampered_event_said).is_err());
 
     Ok(())
 }
@@ -1395,7 +1545,8 @@ fn witness_key_state_rejects_mismatched_establishment_and_ksn_signers() -> TestO
     ));
 
     // Foreign -C witness KSN must fail closed
-    let foreign_ksn = build_ksn_for_fixture(&other_key, &other_aid, &fx, false)?;
+    let foreign_ksn =
+        build_ksn_for_fixture(&other_key, &other_aid, &fx, KsnTargetEvent::Inception)?;
     assert!(matches!(
         WitnessKeyState::new(
             w_aid.clone(),
@@ -1406,11 +1557,17 @@ fn witness_key_state_rejects_mismatched_establishment_and_ksn_signers() -> TestO
         Err(RpcWireError::MetadataFrameMismatch)
     ));
 
-    // Foreign -F transferable KSN must fail closed
+    // Foreign -F transferable KSN must fail closed (using matching k/n to isolate signer check)
+    let (icp_msg, _) = EventMessage::parse(fx.inception_frame.as_bytes(), DEFAULT_MESSAGE_LIMITS)?;
+    let KeriEvent::Inception(icp) = icp_msg.event() else {
+        return Err("expected inception event".into());
+    };
     let ksn_payload = format!(
-        "{{\"vn\":[1,0],\"i\":\"{}\",\"s\":\"0\",\"p\":\"\",\"d\":\"{}\",\"f\":\"0\",\"dt\":\"2026-12-20T15:00:00.000000+00:00\",\"et\":\"icp\",\"kt\":\"1\",\"k\":[\"DAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA\"],\"nt\":\"1\",\"n\":[\"EAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA\"],\"bt\":\"0\",\"b\":[],\"c\":[],\"ee\":{{\"s\":\"0\",\"d\":\"{}\",\"br\":[],\"ba\":[]}},\"di\":\"\"}}",
+        "{{\"vn\":[1,0],\"i\":\"{}\",\"s\":\"0\",\"p\":\"\",\"d\":\"{}\",\"f\":\"0\",\"dt\":\"2026-12-20T15:00:00.000000+00:00\",\"et\":\"icp\",\"kt\":\"1\",\"k\":[\"{}\"],\"nt\":\"1\",\"n\":[\"{}\"],\"bt\":\"0\",\"b\":[],\"c\":[],\"ee\":{{\"s\":\"0\",\"d\":\"{}\",\"br\":[],\"ba\":[]}},\"di\":\"\"}}",
         fx.aid.to_qb64(),
         fx.inception_said.to_qb64(),
+        icp.keys()[0].to_qb64(),
+        icp.next_keys()[0].to_qb64(),
         fx.inception_said.to_qb64()
     );
     let foreign_f_bytes = build_signed_transferable_reply_bytes(
@@ -1956,25 +2113,32 @@ fn worst_case_pages_fit_inside_selo_rpc_wire_limits() -> TestOutcome {
 
     let mut relay_msgs = Vec::new();
     for idx in 1..=u64::from(MAX_RELAY_FETCH_ITEMS) {
-        let payload = format!("cmd-{idx}");
+        let mut payload = vec![0x5Au8; 42];
+        payload[0] = u8::try_from(idx)?;
         let pair = seal_test_relay_pair(
             &sender,
             &recipient_aid,
             0x83,
             0x84,
-            payload.as_bytes(),
+            &payload,
             b"t",
             WakeClass::BackgroundSync,
         )?;
         relay_msgs.push(QueuedRelayMessage::new(idx, &pair.context, pair.envelope)?);
     }
+    let relay_raw: usize = relay_msgs
+        .iter()
+        .map(|m| m.encrypted_envelope().as_bytes().len())
+        .sum();
+    assert!(relay_raw > 8_800 && relay_raw <= MAX_RELAY_FETCH_RAW_BYTES as usize);
     let relay_page = RelayFetchPage::new(
         recipient_aid.clone(),
         relay_msgs,
         RelayFetchCursor::More { after_seq_id: 7 },
     )?;
+    let relay_outcome = RelayFetchOutcome::Messages(relay_page);
     let relay_bytes =
-        wrap_bombay_envelope(RELAY_RPC_PROTOCOL, "fetch", &recipient_aid, &relay_page)?;
+        wrap_bombay_committed_reply(RELAY_RPC_PROTOCOL, "fetch", &recipient_aid, &relay_outcome)?;
     json::check(
         &relay_bytes,
         &[0u8; SELO_RPC_PROOF_BYTES],
@@ -1982,48 +2146,134 @@ fn worst_case_pages_fit_inside_selo_rpc_wire_limits() -> TestOutcome {
     )?;
     assert!(relay_bytes.len() <= SELO_RPC_INPUT_BYTES);
 
-    let rct0 = build_nontrans_receipt_frame(&w_key, &w_aid, &sender.inception_frame)?;
-    let rec0 = WitnessKelRecord::new(0, sender.inception_frame.clone(), vec![rct0])?;
+    let big_event = build_padded_event_frame(&sender, 60)?;
+    let big_rct = build_padded_receipt_frame(&w_key, &w_aid, &sender.inception_frame, 14)?;
+    let big_rec = WitnessKelRecord::new(0, big_event, vec![big_rct])?;
+    let rct1 = build_padded_receipt_frame(&w_key, &w_aid, &sender.ixn_frame, 1)?;
+    let rec1 = WitnessKelRecord::new(1, sender.ixn_frame.clone(), vec![rct1])?;
+    assert!(big_rec.raw_byte_len() + rec1.raw_byte_len() > 8_200);
+    assert!(big_rec.raw_byte_len() + rec1.raw_byte_len() <= MAX_KEL_PAGE_RAW_BYTES as usize);
     let kel_page = WitnessKelPage::new(
-        w_aid,
+        w_aid.clone(),
         sender.aid.clone(),
-        vec![rec0],
-        KelPageCursor::Complete,
+        vec![big_rec, rec1],
+        KelPageCursor::More { next_sn: 2 },
     )?;
-    let kel_bytes =
-        wrap_bombay_envelope(WITNESS_RPC_PROTOCOL, "get_kel_page", &sender.aid, &kel_page)?;
+    let kel_outcome = WitnessKelPageOutcome::Page(Box::new(kel_page));
+    let kel_bytes = wrap_bombay_committed_reply(
+        WITNESS_RPC_PROTOCOL,
+        "get_kel_page",
+        &sender.aid,
+        &kel_outcome,
+    )?;
     json::check(
         &kel_bytes,
         &[0u8; SELO_RPC_PROOF_BYTES],
         &SELO_RPC_WIRE_LIMITS,
     )?;
     assert!(kel_bytes.len() <= SELO_RPC_INPUT_BYTES);
+    Ok(())
+}
 
-    let big_env_pt = vec![0xFFu8; 5_800];
-    let big_ts_pt = vec![0xEEu8; 500];
-    let edge = seal_test_relay_pair(
-        &sender,
-        &recipient_aid,
-        0x85,
-        0x86,
-        &big_env_pt,
-        &big_ts_pt,
-        WakeClass::UserActionRequired,
-    )?;
-    assert!(edge.envelope.as_bytes().len() <= MAX_RELAY_ENVELOPE_RPC_BYTES);
-    assert!(
-        edge.envelope.as_bytes().len() + edge.teaser.as_bytes().len() <= MAX_RPC_RAW_PAYLOAD_BYTES
+#[test]
+fn worst_case_key_state_fits_inside_selo_rpc_wire_limits() -> TestOutcome {
+    let sender = build_controller_fixture(0x87)?;
+    let (w_key, w_aid) = build_witness_pair(0x86)?;
+    let (icp_msg, _) =
+        EventMessage::parse(sender.inception_frame.as_bytes(), DEFAULT_MESSAGE_LIMITS)?;
+    let KeriEvent::Inception(icp) = icp_msg.event() else {
+        return Err("expected inception event".into());
+    };
+    let ksn_payload = format!(
+        "{{\"vn\":[1,0],\"i\":\"{}\",\"s\":\"0\",\"p\":\"\",\"d\":\"{}\",\"f\":\"0\",\"dt\":\"2026-12-20T15:00:00.000000+00:00\",\"et\":\"icp\",\"kt\":\"1\",\"k\":[\"{}\"],\"nt\":\"1\",\"n\":[\"{}\"],\"bt\":\"0\",\"b\":[],\"c\":[],\"ee\":{{\"s\":\"0\",\"d\":\"{}\",\"br\":[],\"ba\":[]}},\"di\":\"\"}}",
+        sender.aid.to_qb64(),
+        sender.inception_said.to_qb64(),
+        icp.keys()[0].to_qb64(),
+        icp.next_keys()[0].to_qb64(),
+        sender.inception_said.to_qb64()
     );
-    let enqueue_req = RelayEnqueueRequest::new(&edge.context, edge.envelope, Some(edge.teaser))?;
-    let enqueue_bytes =
-        wrap_bombay_envelope(RELAY_RPC_PROTOCOL, "enqueue", &recipient_aid, &enqueue_req)?;
+    let big_ksn = build_padded_nontrans_reply_frame(
+        &w_key,
+        w_aid.as_basic_prefix(),
+        &format!("/ksn/{}", sender.aid.to_qb64()),
+        &ksn_payload,
+        18,
+    )?;
+    assert!(
+        big_ksn.as_bytes().len() > 2_800 && big_ksn.as_bytes().len() <= MAX_KSN_REPLY_RPC_BYTES
+    );
+    let ks_event = build_padded_event_frame(&sender, 62)?;
+    let ks = WitnessKeyState::new(
+        w_aid,
+        KelCoordinate {
+            sn: sender.inception_sn,
+            said: sender.inception_said.clone(),
+        },
+        ks_event,
+        Some(big_ksn),
+    )?;
+    let ks_outcome = WitnessKeyStateOutcome::Found(Box::new(ks));
+    let ks_bytes = wrap_bombay_committed_reply(
+        WITNESS_RPC_PROTOCOL,
+        "get_key_state",
+        &sender.aid,
+        &ks_outcome,
+    )?;
     json::check(
-        &enqueue_bytes,
+        &ks_bytes,
         &[0u8; SELO_RPC_PROOF_BYTES],
         &SELO_RPC_WIRE_LIMITS,
     )?;
-    assert!(enqueue_bytes.len() <= SELO_RPC_INPUT_BYTES);
+    assert!(ks_bytes.len() <= SELO_RPC_INPUT_BYTES);
+    Ok(())
+}
 
+#[test]
+fn worst_case_handle_claim_and_4x_expansion_fit_wire_limits() -> TestOutcome {
+    let sender = build_controller_fixture(0x88)?;
+    let (w_key, w_aid) = build_witness_pair(0x89)?;
+    let recipient_aid = PrincipalAid::from(w_aid.as_node_aid().clone());
+    let handle = NormalizedHandle::parse("alice@selo.id")?;
+    let claim_owner = make_basic_principal(&w_key)?;
+    let claim_reply = build_padded_nontrans_reply_frame(
+        &w_key,
+        w_aid.as_basic_prefix(),
+        HANDLE_CLAIM_ROUTE,
+        &format!(
+            "{{\"i\":\"{}\",\"handle\":\"{}\"}}",
+            claim_owner.to_qb64(),
+            handle.as_str()
+        ),
+        58,
+    )?;
+    assert!(claim_reply.as_bytes().len() > 7_500);
+    let claim_req = HandleClaimRequest::new(handle, claim_owner, claim_reply)?;
+    let claim_bytes = wrap_bombay_forwarded_request(
+        REGISTRAR_RPC_PROTOCOL,
+        "claim_handle",
+        &sender.aid,
+        &claim_req,
+    )?;
+    json::check(
+        &claim_bytes,
+        &[0u8; SELO_RPC_PROOF_BYTES],
+        &SELO_RPC_WIRE_LIMITS,
+    )?;
+    assert!(claim_bytes.len() <= SELO_RPC_INPUT_BYTES);
+
+    let worst_4x = vec![200u8; MAX_RPC_RAW_PAYLOAD_BYTES];
+    let worst_bytes = wrap_bombay_committed_reply(
+        RELAY_RPC_PROTOCOL,
+        "fetch",
+        &recipient_aid,
+        &serde_json::json!({ "Messages": { "bytes": worst_4x } }),
+    )?;
+    json::check(
+        &worst_bytes,
+        &[0u8; SELO_RPC_PROOF_BYTES],
+        &SELO_RPC_WIRE_LIMITS,
+    )?;
+    assert!(worst_bytes.len() <= SELO_RPC_INPUT_BYTES);
     Ok(())
 }
 
@@ -2234,6 +2484,36 @@ async fn live_bombay_mesh_round_trips_and_caller_context_auth() -> TestOutcome {
     ));
 
     // Valid enqueue_encrypted -> fetch -> decrypt -> ack
+    let wake_mismatch_bound = BoundRelayEnvelope::new(ctx.clone(), sealed.clone())?;
+    let wake_mismatch_err = relay_client
+        .enqueue_encrypted(
+            client_principal.clone(),
+            wake_mismatch_bound,
+            None,
+            WakeClass::BackgroundSync,
+        )
+        .await;
+    assert!(matches!(
+        wake_mismatch_err,
+        Err(RelayClientError::Wire {
+            source: RpcWireError::EnvelopeContextMismatch
+        })
+    ));
+
+    // Caller impersonation on live RelayRpc::enqueue must be rejected
+    let impersonate_ctx = EnvelopeContext::new(
+        fx.aid.as_ref().clone(),
+        client_principal.as_ref().clone(),
+        CommandId::derive(fx.aid.as_ref(), client_principal.as_ref(), b"spoof")?,
+        WakeClass::UserActionRequired,
+    );
+    let impersonate_req = RelayEnqueueRequest::new(&impersonate_ctx, sealed.clone(), None)?;
+    let impersonate_out = relay_client.enqueue(impersonate_req).await?;
+    assert!(matches!(
+        impersonate_out,
+        RelayEnqueueOutcome::Rejected(RelayRejection::UnauthorizedCaller)
+    ));
+
     let bound_ok = BoundRelayEnvelope::new(ctx, sealed)?;
     let enq_out = relay_client
         .enqueue_encrypted(
@@ -2365,5 +2645,480 @@ async fn workers_and_supervise_expose_compile_and_start() -> TestOutcome {
 
     assert_selo_mesh_ext(&app);
     app.shutdown().await?;
+    Ok(())
+}
+
+#[test]
+fn handle_claim_rejects_mismatched_signer_attachments_when_attrs_match() -> TestOutcome {
+    let fx = build_controller_fixture(0xB1)?;
+    let (basic_key, _basic_infra) = build_witness_pair(0xB2)?;
+    let basic_aid = make_basic_principal(&basic_key)?;
+    let (foreign_basic_key, foreign_basic_infra) = build_witness_pair(0xB3)?;
+    let hosted = NormalizedHandle::parse("alice.dev@selo.id")?;
+    let domain = NormalizedHandle::parse("alice.example.com")?;
+
+    let basic_payload = format!(
+        "{{\"i\":\"{}\",\"handle\":\"{}\"}}",
+        basic_aid.to_qb64(),
+        hosted.as_str()
+    );
+    // (a) Basic owner AID + matching attrs signed with -C by foreign basic key
+    let foreign_c_reply = build_signed_nontrans_reply_frame(
+        &foreign_basic_key,
+        foreign_basic_infra.as_basic_prefix(),
+        HANDLE_CLAIM_ROUTE,
+        &basic_payload,
+    )?;
+    assert!(matches!(
+        HandleClaimRequest::new(hosted.clone(), basic_aid.clone(), foreign_c_reply),
+        Err(RpcWireError::MetadataFrameMismatch)
+    ));
+    // (b) Basic owner AID + matching attrs signed with -F transferable group
+    let trans_for_basic_bytes = build_signed_transferable_reply_bytes(
+        &fx.custody,
+        &fx.aid,
+        "0AAAAAAAAAAAAAAAAAAAAAAA",
+        &fx.inception_said,
+        HANDLE_CLAIM_ROUTE,
+        &basic_payload,
+    )?;
+    let trans_for_basic = ReplyFrame::from_single_reply_default(trans_for_basic_bytes)?;
+    assert!(matches!(
+        HandleClaimRequest::new(hosted, basic_aid, trans_for_basic),
+        Err(RpcWireError::MetadataFrameMismatch)
+    ));
+
+    let trans_payload = format!(
+        "{{\"i\":\"{}\",\"handle\":\"{}\"}}",
+        fx.aid.to_qb64(),
+        domain.as_str()
+    );
+    let fx_foreign = build_controller_fixture(0xB4)?;
+    // (c) Transferable owner AID + matching attrs signed with -F by foreign transferable AID
+    let foreign_f_bytes = build_signed_transferable_reply_bytes(
+        &fx_foreign.custody,
+        &fx_foreign.aid,
+        "0AAAAAAAAAAAAAAAAAAAAAAA",
+        &fx_foreign.inception_said,
+        HANDLE_CLAIM_ROUTE,
+        &trans_payload,
+    )?;
+    let foreign_f = ReplyFrame::from_single_reply_default(foreign_f_bytes)?;
+    assert!(matches!(
+        HandleClaimRequest::new(domain.clone(), fx.aid.clone(), foreign_f),
+        Err(RpcWireError::MetadataFrameMismatch)
+    ));
+    // (d) Transferable owner AID + matching attrs signed with -C non-transferable couple
+    let basic_for_trans = build_signed_nontrans_reply_frame(
+        &foreign_basic_key,
+        foreign_basic_infra.as_basic_prefix(),
+        HANDLE_CLAIM_ROUTE,
+        &trans_payload,
+    )?;
+    assert!(matches!(
+        HandleClaimRequest::new(domain, fx.aid, basic_for_trans),
+        Err(RpcWireError::MetadataFrameMismatch)
+    ));
+    Ok(())
+}
+
+#[test]
+fn handle_claim_rejects_wrong_route_reversed_attrs_and_oversize() -> TestOutcome {
+    let (basic_key, basic_infra) = build_witness_pair(0xB5)?;
+    let basic_aid = make_basic_principal(&basic_key)?;
+    let hosted = NormalizedHandle::parse("alice.dev@selo.id")?;
+    let canonical = format!(
+        "{{\"i\":\"{}\",\"handle\":\"{}\"}}",
+        basic_aid.to_qb64(),
+        hosted.as_str()
+    );
+    let wrong_route = build_signed_nontrans_reply_frame(
+        &basic_key,
+        basic_infra.as_basic_prefix(),
+        "/selo/other/v1",
+        &canonical,
+    )?;
+    assert!(matches!(
+        HandleClaimRequest::new(hosted.clone(), basic_aid.clone(), wrong_route),
+        Err(RpcWireError::MetadataFrameMismatch)
+    ));
+
+    let reversed = format!(
+        "{{\"handle\":\"{}\",\"i\":\"{}\"}}",
+        hosted.as_str(),
+        basic_aid.to_qb64()
+    );
+    let reversed_reply = build_signed_nontrans_reply_frame(
+        &basic_key,
+        basic_infra.as_basic_prefix(),
+        HANDLE_CLAIM_ROUTE,
+        &reversed,
+    )?;
+    assert!(matches!(
+        HandleClaimRequest::new(hosted.clone(), basic_aid.clone(), reversed_reply),
+        Err(RpcWireError::MetadataFrameMismatch)
+    ));
+
+    let oversized = build_padded_nontrans_reply_frame(
+        &basic_key,
+        basic_infra.as_basic_prefix(),
+        HANDLE_CLAIM_ROUTE,
+        &canonical,
+        64,
+    )?;
+    assert!(oversized.as_bytes().len() > MAX_HANDLE_CLAIM_REPLY_RPC_BYTES);
+    assert!(matches!(
+        HandleClaimRequest::new(hosted, basic_aid, oversized),
+        Err(RpcWireError::SizeBound {
+            limit: MAX_HANDLE_CLAIM_REPLY_RPC_BYTES
+        })
+    ));
+    Ok(())
+}
+
+#[test]
+fn wire_enums_reject_unknown_fields_in_struct_variants() -> TestOutcome {
+    let (_w_key, w_aid) = build_witness_pair(0xB6)?;
+    let bad_rejection = r#"{"Duplicity":{"sn":1,"extra":true}}"#;
+    assert!(serde_json::from_str::<WitnessRejection>(bad_rejection).is_err());
+
+    let bad_escrow = format!(
+        r#"{{"Escrowed":{{"witness_aid":"{}","reason":"OutOfOrder","extra":1}}}}"#,
+        w_aid.to_qb64()
+    );
+    assert!(serde_json::from_str::<WitnessSubmitOutcome>(&bad_escrow).is_err());
+
+    let bad_kel_cursor = r#"{"More":{"next_sn":2,"extra":true}}"#;
+    assert!(serde_json::from_str::<KelPageCursor>(bad_kel_cursor).is_err());
+
+    let bad_reg_rejection = format!(
+        r#"{{"HandleTaken":{{"existing_owner_aid":"{}","extra":1}}}}"#,
+        w_aid.to_qb64()
+    );
+    assert!(serde_json::from_str::<RegistrarRejection>(&bad_reg_rejection).is_err());
+
+    let bad_relay_cursor = r#"{"More":{"after_seq_id":1,"extra":1}}"#;
+    assert!(serde_json::from_str::<RelayFetchCursor>(bad_relay_cursor).is_err());
+    Ok(())
+}
+
+#[test]
+fn reply_receipt_and_submit_frames_reject_unsigned_empty_and_oversized() -> TestOutcome {
+    let fx = build_controller_fixture(0xB7)?;
+    let body = RoutedBody::write_reply(
+        "2026-12-20T15:00:00.000000+00:00",
+        HANDLE_CLAIM_ROUTE,
+        &format!(
+            "{{\"i\":\"{}\",\"handle\":\"alice@selo.id\"}}",
+            fx.aid.to_qb64()
+        ),
+        DEFAULT_MESSAGE_LIMITS.json,
+    )?;
+    assert!(matches!(
+        ReplyFrame::from_single_reply_default(body.clone()),
+        Err(RpcWireError::MissingSignature)
+    ));
+
+    let mut empty_f_reply = body;
+    empty_f_reply.extend_from_slice(b"-FAB");
+    empty_f_reply.extend_from_slice(fx.aid.to_qb64().as_bytes());
+    empty_f_reply.extend_from_slice(b"0AAAAAAAAAAAAAAAAAAAAAAA");
+    empty_f_reply.extend_from_slice(fx.inception_said.to_qb64().as_bytes());
+    empty_f_reply.extend_from_slice(b"-AAA");
+    assert!(matches!(
+        ReplyFrame::from_single_reply_default(empty_f_reply),
+        Err(RpcWireError::EmptySignatureGroup)
+    ));
+
+    let (parsed, _) = EventMessage::parse(fx.inception_frame.as_bytes(), DEFAULT_MESSAGE_LIMITS)?;
+    let bare_rct = Receipt::new(
+        parsed.event().prefix().clone(),
+        parsed.event().sn(),
+        parsed.event().said().clone(),
+    )
+    .serialize()?
+    .as_bytes()
+    .to_vec();
+    assert!(matches!(
+        ReceiptFrame::from_single_receipt_default(bare_rct),
+        Err(RpcWireError::ReceiptParse { .. })
+    ));
+
+    let oversized_event = build_padded_event_frame(&fx, 70)?;
+    assert!(oversized_event.as_bytes().len() > MAX_WITNESS_EVENT_RPC_BYTES);
+    assert!(matches!(
+        WitnessSubmitRequest::new(oversized_event),
+        Err(RpcWireError::SizeBound {
+            limit: MAX_WITNESS_EVENT_RPC_BYTES
+        })
+    ));
+    Ok(())
+}
+
+#[test]
+fn witness_ksn_rejects_mismatched_coordinates_establishment_fields_and_oversize() -> TestOutcome {
+    let fx = build_controller_fixture(0xB8)?;
+    let (w_key, w_aid) = build_witness_pair(0xB9)?;
+    let (other_key, _) = build_witness_pair(0xBA)?;
+    let est = KelCoordinate {
+        sn: fx.inception_sn,
+        said: fx.inception_said.clone(),
+    };
+    let (icp_msg, _) = EventMessage::parse(fx.inception_frame.as_bytes(), DEFAULT_MESSAGE_LIMITS)?;
+    let KeriEvent::Inception(icp) = icp_msg.event() else {
+        return Err("expected inception event".into());
+    };
+    let vk = icp.keys()[0].to_qb64();
+    let nxt = icp.next_keys()[0].to_qb64();
+    let other_vk = other_key.current_verifying_key()?.to_qb64();
+    let route = format!("/ksn/{}", fx.aid.to_qb64());
+    let aid_str = fx.aid.to_qb64();
+    let said_str = fx.inception_said.to_qb64();
+    let ixn_said = fx.ixn_said.to_qb64();
+
+    let bad_payloads = [
+        // Mismatched sn
+        format!(
+            "{{\"vn\":[1,0],\"i\":\"{aid_str}\",\"s\":\"1\",\"p\":\"\",\"d\":\"{said_str}\",\"f\":\"0\",\"dt\":\"2026-12-20T15:00:00.000000+00:00\",\"et\":\"icp\",\"kt\":\"1\",\"k\":[\"{vk}\"],\"nt\":\"1\",\"n\":[\"{nxt}\"],\"bt\":\"0\",\"b\":[],\"c\":[],\"ee\":{{\"s\":\"0\",\"d\":\"{said_str}\",\"br\":[],\"ba\":[]}},\"di\":\"\"}}"
+        ),
+        // Mismatched said
+        format!(
+            "{{\"vn\":[1,0],\"i\":\"{aid_str}\",\"s\":\"0\",\"p\":\"\",\"d\":\"{ixn_said}\",\"f\":\"0\",\"dt\":\"2026-12-20T15:00:00.000000+00:00\",\"et\":\"icp\",\"kt\":\"1\",\"k\":[\"{vk}\"],\"nt\":\"1\",\"n\":[\"{nxt}\"],\"bt\":\"0\",\"b\":[],\"c\":[],\"ee\":{{\"s\":\"0\",\"d\":\"{said_str}\",\"br\":[],\"ba\":[]}},\"di\":\"\"}}"
+        ),
+        // Mismatched last_est_sn
+        format!(
+            "{{\"vn\":[1,0],\"i\":\"{aid_str}\",\"s\":\"0\",\"p\":\"\",\"d\":\"{said_str}\",\"f\":\"0\",\"dt\":\"2026-12-20T15:00:00.000000+00:00\",\"et\":\"icp\",\"kt\":\"1\",\"k\":[\"{vk}\"],\"nt\":\"1\",\"n\":[\"{nxt}\"],\"bt\":\"0\",\"b\":[],\"c\":[],\"ee\":{{\"s\":\"1\",\"d\":\"{said_str}\",\"br\":[],\"ba\":[]}},\"di\":\"\"}}"
+        ),
+        // Mismatched last_est_said
+        format!(
+            "{{\"vn\":[1,0],\"i\":\"{aid_str}\",\"s\":\"0\",\"p\":\"\",\"d\":\"{said_str}\",\"f\":\"0\",\"dt\":\"2026-12-20T15:00:00.000000+00:00\",\"et\":\"icp\",\"kt\":\"1\",\"k\":[\"{vk}\"],\"nt\":\"1\",\"n\":[\"{nxt}\"],\"bt\":\"0\",\"b\":[],\"c\":[],\"ee\":{{\"s\":\"0\",\"d\":\"{ixn_said}\",\"br\":[],\"ba\":[]}},\"di\":\"\"}}"
+        ),
+        // Mismatched event_type
+        format!(
+            "{{\"vn\":[1,0],\"i\":\"{aid_str}\",\"s\":\"0\",\"p\":\"\",\"d\":\"{said_str}\",\"f\":\"0\",\"dt\":\"2026-12-20T15:00:00.000000+00:00\",\"et\":\"ixn\",\"kt\":\"1\",\"k\":[\"{vk}\"],\"nt\":\"1\",\"n\":[\"{nxt}\"],\"bt\":\"0\",\"b\":[],\"c\":[],\"ee\":{{\"s\":\"0\",\"d\":\"{said_str}\",\"br\":[],\"ba\":[]}},\"di\":\"\"}}"
+        ),
+        // C2: mismatched current key k
+        format!(
+            "{{\"vn\":[1,0],\"i\":\"{aid_str}\",\"s\":\"0\",\"p\":\"\",\"d\":\"{said_str}\",\"f\":\"0\",\"dt\":\"2026-12-20T15:00:00.000000+00:00\",\"et\":\"icp\",\"kt\":\"1\",\"k\":[\"{other_vk}\"],\"nt\":\"1\",\"n\":[\"{nxt}\"],\"bt\":\"0\",\"b\":[],\"c\":[],\"ee\":{{\"s\":\"0\",\"d\":\"{said_str}\",\"br\":[],\"ba\":[]}},\"di\":\"\"}}"
+        ),
+        // C2: mismatched next-key commitment n
+        format!(
+            "{{\"vn\":[1,0],\"i\":\"{aid_str}\",\"s\":\"0\",\"p\":\"\",\"d\":\"{said_str}\",\"f\":\"0\",\"dt\":\"2026-12-20T15:00:00.000000+00:00\",\"et\":\"icp\",\"kt\":\"1\",\"k\":[\"{vk}\"],\"nt\":\"1\",\"n\":[\"EAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA\"],\"bt\":\"0\",\"b\":[],\"c\":[],\"ee\":{{\"s\":\"0\",\"d\":\"{said_str}\",\"br\":[],\"ba\":[]}},\"di\":\"\"}}"
+        ),
+        // C2: forged delegator di on non-delegated inception
+        format!(
+            "{{\"vn\":[1,0],\"i\":\"{aid_str}\",\"s\":\"0\",\"p\":\"\",\"d\":\"{said_str}\",\"f\":\"0\",\"dt\":\"2026-12-20T15:00:00.000000+00:00\",\"et\":\"icp\",\"kt\":\"1\",\"k\":[\"{vk}\"],\"nt\":\"1\",\"n\":[\"{nxt}\"],\"bt\":\"0\",\"b\":[],\"c\":[],\"ee\":{{\"s\":\"0\",\"d\":\"{said_str}\",\"br\":[],\"ba\":[]}},\"di\":\"{aid_str}\"}}"
+        ),
+    ];
+    for payload in bad_payloads {
+        let bad_ksn =
+            build_signed_nontrans_reply_frame(&w_key, w_aid.as_basic_prefix(), &route, &payload)?;
+        assert!(matches!(
+            WitnessKeyState::new(
+                w_aid.clone(),
+                est.clone(),
+                fx.inception_frame.clone(),
+                Some(bad_ksn)
+            ),
+            Err(RpcWireError::MetadataFrameMismatch)
+        ));
+    }
+
+    let valid_payload = format!(
+        "{{\"vn\":[1,0],\"i\":\"{aid_str}\",\"s\":\"0\",\"p\":\"\",\"d\":\"{said_str}\",\"f\":\"0\",\"dt\":\"2026-12-20T15:00:00.000000+00:00\",\"et\":\"icp\",\"kt\":\"1\",\"k\":[\"{vk}\"],\"nt\":\"1\",\"n\":[\"{nxt}\"],\"bt\":\"0\",\"b\":[],\"c\":[],\"ee\":{{\"s\":\"0\",\"d\":\"{said_str}\",\"br\":[],\"ba\":[]}},\"di\":\"\"}}"
+    );
+    let oversized_ksn = build_padded_nontrans_reply_frame(
+        &w_key,
+        w_aid.as_basic_prefix(),
+        &route,
+        &valid_payload,
+        24,
+    )?;
+    assert!(oversized_ksn.as_bytes().len() > MAX_KSN_REPLY_RPC_BYTES);
+    assert!(matches!(
+        WitnessKeyState::new(w_aid, est, fx.inception_frame, Some(oversized_ksn)),
+        Err(RpcWireError::SizeBound {
+            limit: MAX_KSN_REPLY_RPC_BYTES
+        })
+    ));
+    Ok(())
+}
+
+#[test]
+fn witness_kel_record_rejects_sn_count_and_size_violations() -> TestOutcome {
+    let fx = build_controller_fixture(0xBB)?;
+    let (w_key, w_aid) = build_witness_pair(0xBC)?;
+    let rct0 = build_nontrans_receipt_frame(&w_key, &w_aid, &fx.inception_frame)?;
+
+    assert!(matches!(
+        WitnessKelRecord::new(9, fx.inception_frame.clone(), vec![]),
+        Err(RpcWireError::MetadataFrameMismatch)
+    ));
+    let too_many_rcts = vec![rct0; MAX_RECEIPTS_PER_KEL_RECORD + 1];
+    assert!(matches!(
+        WitnessKelRecord::new(0, fx.inception_frame.clone(), too_many_rcts),
+        Err(RpcWireError::PageBudgetExceeded)
+    ));
+    let big_rct = build_padded_receipt_frame(&w_key, &w_aid, &fx.inception_frame, 12)?;
+    assert!(matches!(
+        WitnessKelRecord::new(0, fx.inception_frame, vec![big_rct; 6]),
+        Err(RpcWireError::SizeBound {
+            limit: MAX_WITNESS_KEL_RECORD_RPC_BYTES
+        })
+    ));
+    Ok(())
+}
+
+#[test]
+fn witness_kel_page_rejects_contiguity_count_and_size_violations() -> TestOutcome {
+    let fx = build_controller_fixture(0xBB)?;
+    let (w_key, w_aid) = build_witness_pair(0xBC)?;
+
+    let rec0 = WitnessKelRecord::new(0, fx.inception_frame.clone(), vec![])?;
+    assert!(matches!(
+        WitnessKelPage::new(
+            w_aid.clone(),
+            fx.aid.clone(),
+            vec![rec0.clone(), rec0.clone()],
+            KelPageCursor::Complete
+        ),
+        Err(RpcWireError::MetadataFrameMismatch)
+    ));
+    let rec2 = WitnessKelRecord::new(2, fx.ixn2_frame.clone(), vec![])?;
+    assert!(matches!(
+        WitnessKelPage::new(
+            w_aid.clone(),
+            fx.aid.clone(),
+            vec![rec0.clone(), rec2],
+            KelPageCursor::Complete
+        ),
+        Err(RpcWireError::MetadataFrameMismatch)
+    ));
+    assert!(matches!(
+        WitnessKelPage::new(
+            w_aid.clone(),
+            fx.aid.clone(),
+            vec![rec0; usize::from(MAX_KEL_PAGE_EVENTS) + 1],
+            KelPageCursor::Complete
+        ),
+        Err(RpcWireError::PageBudgetExceeded)
+    ));
+    let huge_event = build_padded_event_frame(&fx, 60)?;
+    let huge_rec0 = WitnessKelRecord::new(0, huge_event, vec![])?;
+    let big_rct1 = build_padded_receipt_frame(&w_key, &w_aid, &fx.ixn_frame, 14)?;
+    let big_rct1_b = build_padded_receipt_frame(&w_key, &w_aid, &fx.ixn_frame, 14)?;
+    let huge_rec1 = WitnessKelRecord::new(1, fx.ixn_frame, vec![big_rct1, big_rct1_b])?;
+    assert!(huge_rec0.raw_byte_len() + huge_rec1.raw_byte_len() > MAX_KEL_PAGE_RAW_BYTES as usize);
+    assert!(matches!(
+        WitnessKelPage::new(
+            w_aid,
+            fx.aid,
+            vec![huge_rec0, huge_rec1],
+            KelPageCursor::Complete
+        ),
+        Err(RpcWireError::PageBudgetExceeded)
+    ));
+    Ok(())
+}
+
+#[test]
+fn relay_fetch_page_rejects_ordering_zero_seq_max_cursor_count_and_size() -> TestOutcome {
+    let sender = build_controller_fixture(0xBD)?;
+    let (_r_key, r_infra) = build_witness_pair(0xBE)?;
+    let recipient_aid = PrincipalAid::from(r_infra.as_node_aid().clone());
+    let mut msgs = Vec::new();
+    for idx in 1..=8u64 {
+        let payload = format!("msg-{idx}");
+        let pair = seal_test_relay_pair(
+            &sender,
+            &recipient_aid,
+            0x71,
+            0x72,
+            payload.as_bytes(),
+            b"t",
+            WakeClass::BackgroundSync,
+        )?;
+        msgs.push((idx, pair));
+    }
+
+    // seq_id == 0 rejected
+    assert!(matches!(
+        QueuedRelayMessage::new(0, &msgs[0].1.context, msgs[0].1.envelope.clone()),
+        Err(RpcWireError::InvalidSequenceNumber)
+    ));
+
+    // Non-increasing seq_id with distinct command_ids rejected (equal and decreasing)
+    let m1_at_2 = QueuedRelayMessage::new(2, &msgs[0].1.context, msgs[0].1.envelope.clone())?;
+    let m2_at_2 = QueuedRelayMessage::new(2, &msgs[1].1.context, msgs[1].1.envelope.clone())?;
+    assert!(matches!(
+        RelayFetchPage::new(
+            recipient_aid.clone(),
+            vec![m1_at_2.clone(), m2_at_2],
+            RelayFetchCursor::Complete
+        ),
+        Err(RpcWireError::MetadataFrameMismatch)
+    ));
+    let m2_at_1 = QueuedRelayMessage::new(1, &msgs[1].1.context, msgs[1].1.envelope.clone())?;
+    assert!(matches!(
+        RelayFetchPage::new(
+            recipient_aid.clone(),
+            vec![m1_at_2, m2_at_1],
+            RelayFetchCursor::Complete
+        ),
+        Err(RpcWireError::MetadataFrameMismatch)
+    ));
+
+    // More { after_seq_id: u64::MAX } rejected
+    let m_max = QueuedRelayMessage::new(u64::MAX, &msgs[0].1.context, msgs[0].1.envelope.clone())?;
+    assert!(matches!(
+        RelayFetchPage::new(
+            recipient_aid.clone(),
+            vec![m_max],
+            RelayFetchCursor::More {
+                after_seq_id: u64::MAX
+            }
+        ),
+        Err(RpcWireError::MetadataFrameMismatch)
+    ));
+
+    // > 7 items rejected
+    let eight: Vec<QueuedRelayMessage> = msgs
+        .into_iter()
+        .map(|(idx, pair)| QueuedRelayMessage::new(idx, &pair.context, pair.envelope))
+        .collect::<Result<_, _>>()?;
+    assert!(matches!(
+        RelayFetchPage::new(recipient_aid.clone(), eight, RelayFetchCursor::Complete),
+        Err(RpcWireError::PageBudgetExceeded)
+    ));
+
+    // > 9_216 raw bytes rejected (2 large envelopes <= 7 KiB each)
+    let big_a = seal_test_relay_pair(
+        &sender,
+        &recipient_aid,
+        0x75,
+        0x76,
+        &vec![0xAAu8; 4_200],
+        b"t",
+        WakeClass::BackgroundSync,
+    )?;
+    let big_b = seal_test_relay_pair(
+        &sender,
+        &recipient_aid,
+        0x77,
+        0x78,
+        &vec![0xBBu8; 4_200],
+        b"t",
+        WakeClass::BackgroundSync,
+    )?;
+    let q_a = QueuedRelayMessage::new(1, &big_a.context, big_a.envelope)?;
+    let q_b = QueuedRelayMessage::new(2, &big_b.context, big_b.envelope)?;
+    assert!(
+        q_a.encrypted_envelope().as_bytes().len() + q_b.encrypted_envelope().as_bytes().len()
+            > MAX_RELAY_FETCH_RAW_BYTES as usize
+    );
+    assert!(matches!(
+        RelayFetchPage::new(recipient_aid, vec![q_a, q_b], RelayFetchCursor::Complete),
+        Err(RpcWireError::PageBudgetExceeded)
+    ));
     Ok(())
 }

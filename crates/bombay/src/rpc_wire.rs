@@ -17,10 +17,12 @@ use cesr::core::matter::builder::MatterBuilder;
 use cesr::core::matter::code::{CesrCode, DigestCode};
 use cesr::core::matter::error::{MatterBuildError, ValidationError};
 use keri_codec::{
-    CodecError, DiscoveryClaim, EventMessage, EventMessageError, MessageLimits, ReceiptMessage,
-    ReceiptMessageError, RoutedMessage,
+    CodecError, DiscoveryClaim, EventMessage, EventMessageError, KeyStateNotice, MessageLimits,
+    ReceiptMessage, ReceiptMessageError, RoutedMessage,
 };
-use keri_events::{BasicPrefix, Identifier, MessageType, Said};
+use keri_events::{
+    BasicPrefix, Identifier, InceptionEvent, KeriEvent, MessageType, RotationEvent, Said,
+};
 use selo_core::{
     CesrFrame, CommandId, EnvelopeContext, SealedPushTeaser, SealedRelayEnvelope, WakeClass,
 };
@@ -577,7 +579,11 @@ impl NormalizedHandle {
     /// # Errors
     /// Returns [`RpcWireError::InvalidHandle`] if the normalized string violates the grammar.
     pub fn normalize_and_parse(input: &str) -> Result<Self, RpcWireError> {
-        let normalized = input.trim().to_ascii_lowercase();
+        let trimmed = input.trim();
+        if trimmed.is_empty() || trimmed.len() > MAX_HANDLE_BYTES {
+            return Err(RpcWireError::InvalidHandle);
+        }
+        let normalized = trimmed.to_ascii_lowercase();
         Self::parse(&normalized)
     }
 
@@ -711,6 +717,7 @@ impl WitnessReceiptResponse {
 
 /// Reason a submitted event was parked in the witness's bounded-TTL `EscrowActor`.
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub enum WitnessEscrowReason {
     /// Prior sequence number has not yet been committed.
     OutOfOrder,
@@ -724,6 +731,7 @@ pub enum WitnessEscrowReason {
 ///
 /// Never encodes `CommitUncertain` or `Unavailable` (Law 3).
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub enum WitnessRejection {
     /// Event conflicted with an already-committed event at `sn`.
     Duplicity {
@@ -740,6 +748,7 @@ pub enum WitnessRejection {
 
 /// Authoritative outcome of `WitnessRpc::submit_event`.
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub enum WitnessSubmitOutcome {
     /// Event was durably committed and receipted.
     Receipted(Box<WitnessReceiptResponse>),
@@ -826,10 +835,16 @@ impl WitnessKeyState {
         latest_event: CesrFrame,
         key_state_notice: Option<ReplyFrame>,
     ) -> Result<Self, RpcWireError> {
-        let summary = parse_signed_rpc_event(&latest_event)?;
-        validate_establishment_consistency(&summary, &last_establishment)?;
+        let parsed = parse_signed_rpc_event_message(&latest_event)?;
+        validate_establishment_consistency(&parsed.summary, &last_establishment)?;
         if let Some(ref ksn) = key_state_notice {
-            validate_key_state_notice(&witness_aid, &summary, &last_establishment, ksn)?;
+            validate_key_state_notice(
+                &witness_aid,
+                &parsed.summary,
+                parsed.message.event(),
+                &last_establishment,
+                ksn,
+            )?;
             let combined = latest_event
                 .as_bytes()
                 .len()
@@ -842,9 +857,9 @@ impl WitnessKeyState {
         }
         Ok(Self {
             witness_aid,
-            aid: summary.aid,
-            latest_sn: summary.sn,
-            latest_said: summary.said,
+            aid: parsed.summary.aid,
+            latest_sn: parsed.summary.sn,
+            latest_said: parsed.summary.said,
             last_establishment,
             latest_event,
             key_state_notice,
@@ -896,6 +911,7 @@ impl WitnessKeyState {
 
 /// Authoritative outcome of `WitnessRpc::get_key_state`.
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub enum WitnessKeyStateOutcome {
     /// Key state found for the requested AID.
     Found(Box<WitnessKeyState>),
@@ -997,6 +1013,7 @@ impl WitnessKelPageRequest {
 
 /// Closed continuation cursor for [`WitnessKelPage`] (never a `bool`).
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub enum KelPageCursor {
     /// No further committed events follow this page.
     Complete,
@@ -1204,6 +1221,7 @@ impl WitnessKelPage {
 /// `NotFound` indicates an unknown AID; a known AID polled with `from_sn > latest_sn`
 /// returns `Page` with empty `events` and [`KelPageCursor::Complete`].
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub enum WitnessKelPageOutcome {
     /// Bounded KEL page returned.
     Page(Box<WitnessKelPage>),
@@ -1380,6 +1398,7 @@ impl HandleRecord {
 ///
 /// Never encodes `CommitUncertain` or `Unavailable` (Law 3).
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub enum RegistrarRejection {
     /// Handle is already owned by another AID.
     HandleTaken {
@@ -1399,6 +1418,7 @@ pub enum RegistrarRejection {
 
 /// Authoritative outcome of `RegistrarRpc::claim_handle`.
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub enum HandleClaimOutcome {
     /// Claim committed and recorded.
     Claimed(Box<HandleRecord>),
@@ -1412,6 +1432,7 @@ pub enum HandleClaimOutcome {
 
 /// Authoritative outcome of `RegistrarRpc::resolve_handle`.
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub enum HandleResolveOutcome {
     /// Active claim record found for the handle.
     Found(Box<HandleRecord>),
@@ -1430,15 +1451,21 @@ pub struct BoundRelayEnvelope {
 }
 
 impl BoundRelayEnvelope {
-    /// Validate that `sealed` fits within [`MAX_RELAY_ENVELOPE_RPC_BYTES`].
+    /// Validate that `context` identifies valid principals and `sealed` fits within
+    /// [`MAX_RELAY_ENVELOPE_RPC_BYTES`].
     ///
     /// # Errors
-    /// Returns [`RpcWireError::SizeBound`] when `sealed` exceeds [`MAX_RELAY_ENVELOPE_RPC_BYTES`].
+    /// Returns [`RpcWireError::SizeBound`] when `sealed` exceeds [`MAX_RELAY_ENVELOPE_RPC_BYTES`]
+    /// or [`RpcWireError::IdentifierValidation`] when either AID in `context` is invalid.
     pub fn new(
         context: EnvelopeContext,
         sealed: SealedRelayEnvelope,
     ) -> Result<Self, RpcWireError> {
         validate_frame_bounds(sealed.as_bytes(), MAX_RELAY_ENVELOPE_RPC_BYTES)?;
+        let _sender_aid = PrincipalAid::try_from(context.sender_aid().clone())
+            .map_err(|source| RpcWireError::IdentifierValidation { source })?;
+        let _recipient_aid = PrincipalAid::try_from(context.recipient_aid().clone())
+            .map_err(|source| RpcWireError::IdentifierValidation { source })?;
         Ok(Self { context, sealed })
     }
 
@@ -1586,6 +1613,7 @@ impl RelayEnqueueRequest {
 
 /// Closed disposition indicating whether `RelayRpc::enqueue` inserted or deduplicated.
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub enum RelayEnqueueDisposition {
     /// New envelope appended at `seq_id`.
     Enqueued,
@@ -1677,6 +1705,7 @@ impl RelayEnqueueReceipt {
 ///
 /// Never encodes `CommitUncertain` or `Unavailable` (Law 3).
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub enum RelayRejection {
     /// Recipient mailbox or sender quota was exhausted.
     MailboxQuotaExceeded,
@@ -1690,6 +1719,7 @@ pub enum RelayRejection {
 
 /// Authoritative outcome of `RelayRpc::enqueue`.
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub enum RelayEnqueueOutcome {
     /// Message accepted and assigned a monotonic `seq_id`.
     Accepted(RelayEnqueueReceipt),
@@ -1822,13 +1852,14 @@ struct QueuedRelayMessageWire {
 impl<'de> Deserialize<'de> for QueuedRelayMessage {
     fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
         let wire = QueuedRelayMessageWire::deserialize(deserializer)?;
-        let context = EnvelopeContext::new(
-            wire.sender_aid.as_ref().clone(),
-            wire.sender_aid.as_ref().clone(),
+        Self::from_wire_parts(
+            wire.seq_id,
+            wire.sender_aid,
             wire.command_id,
             wire.wake_class,
-        );
-        Self::new(wire.seq_id, &context, wire.encrypted_envelope).map_err(de::Error::custom)
+            wire.encrypted_envelope,
+        )
+        .map_err(de::Error::custom)
     }
 }
 
@@ -1836,24 +1867,42 @@ impl QueuedRelayMessage {
     /// Construct a validated queued Relay message (`seq_id >= 1`, envelope `<= 7 KiB`).
     ///
     /// # Errors
-    /// Returns [`RpcWireError`] on zero `seq_id`, oversized envelope, or invalid sender AID.
+    /// Returns [`RpcWireError`] on zero `seq_id`, oversized envelope, or invalid sender/recipient AID.
     pub fn new(
         seq_id: u64,
         context: &EnvelopeContext,
+        encrypted_envelope: SealedRelayEnvelope,
+    ) -> Result<Self, RpcWireError> {
+        let sender_aid = PrincipalAid::try_from(context.sender_aid().clone())
+            .map_err(|source| RpcWireError::IdentifierValidation { source })?;
+        let _recipient_aid = PrincipalAid::try_from(context.recipient_aid().clone())
+            .map_err(|source| RpcWireError::IdentifierValidation { source })?;
+        Self::from_wire_parts(
+            seq_id,
+            sender_aid,
+            context.command_id().clone(),
+            context.wake_class(),
+            encrypted_envelope,
+        )
+    }
+
+    fn from_wire_parts(
+        seq_id: u64,
+        sender_aid: PrincipalAid,
+        command_id: CommandId,
+        wake_class: WakeClass,
         encrypted_envelope: SealedRelayEnvelope,
     ) -> Result<Self, RpcWireError> {
         if seq_id == 0 {
             return Err(RpcWireError::InvalidSequenceNumber);
         }
         validate_frame_bounds(encrypted_envelope.as_bytes(), MAX_RELAY_ENVELOPE_RPC_BYTES)?;
-        let sender_aid = PrincipalAid::try_from(context.sender_aid().clone())
-            .map_err(|source| RpcWireError::IdentifierValidation { source })?;
         Ok(Self {
             seq_id,
             sender_aid,
-            command_id: context.command_id().clone(),
+            command_id,
             encrypted_envelope,
-            wake_class: context.wake_class(),
+            wake_class,
         })
     }
 
@@ -1901,6 +1950,7 @@ impl QueuedRelayMessage {
 
 /// Closed continuation cursor for [`RelayFetchPage`] (never a `bool`).
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub enum RelayFetchCursor {
     /// Mailbox has been drained through the current head.
     Complete,
@@ -2001,6 +2051,7 @@ impl RelayFetchPage {
 
 /// Authoritative outcome of `RelayRpc::fetch`.
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub enum RelayFetchOutcome {
     /// Ordered bounded page of queued messages.
     Messages(RelayFetchPage),
@@ -2132,6 +2183,7 @@ impl RelayAckReceipt {
 
 /// Authoritative outcome of `RelayRpc::ack`.
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub enum RelayAckOutcome {
     /// Acknowledgement committed.
     Acknowledged(RelayAckReceipt),
@@ -2270,6 +2322,11 @@ struct ParsedEventSummary {
     message_type: MessageType,
 }
 
+struct ParsedRpcEvent<'a> {
+    message: EventMessage<'a>,
+    summary: ParsedEventSummary,
+}
+
 fn validate_frame_bounds(bytes: &[u8], limit: usize) -> Result<(), RpcWireError> {
     if bytes.is_empty() || bytes.len() > limit {
         return Err(RpcWireError::SizeBound { limit });
@@ -2287,6 +2344,10 @@ fn validate_non_empty_transferable_groups(
 }
 
 fn parse_signed_rpc_event(frame: &CesrFrame) -> Result<ParsedEventSummary, RpcWireError> {
+    Ok(parse_signed_rpc_event_message(frame)?.summary)
+}
+
+fn parse_signed_rpc_event_message(frame: &CesrFrame) -> Result<ParsedRpcEvent<'_>, RpcWireError> {
     validate_frame_bounds(frame.as_bytes(), MAX_WITNESS_EVENT_RPC_BYTES)?;
     let (parsed, rest) = EventMessage::parse(frame.as_bytes(), DEFAULT_MESSAGE_LIMITS)
         .map_err(|source| RpcWireError::EventParse { source })?;
@@ -2302,11 +2363,15 @@ fn parse_signed_rpc_event(frame: &CesrFrame) -> Result<ParsedEventSummary, RpcWi
     let aid = PrincipalAid::try_from(event.prefix().clone().into_static())
         .map_err(|source| RpcWireError::IdentifierValidation { source })?;
     let said = EventSaid::from_said(event.said().clone().into_static());
-    Ok(ParsedEventSummary {
+    let summary = ParsedEventSummary {
         aid,
         sn,
         said,
         message_type: event.message_type(),
+    };
+    Ok(ParsedRpcEvent {
+        message: parsed,
+        summary,
     })
 }
 
@@ -2333,6 +2398,7 @@ fn validate_establishment_consistency(
 fn validate_key_state_notice(
     witness_aid: &InfraNodeAid,
     summary: &ParsedEventSummary,
+    event: &KeriEvent<'_>,
     last_establishment: &KelCoordinate,
     ksn: &ReplyFrame,
 ) -> Result<(), RpcWireError> {
@@ -2369,7 +2435,50 @@ fn validate_key_state_notice(
     {
         return Err(RpcWireError::MetadataFrameMismatch);
     }
+    validate_ksn_establishment_state(&notice, event)
+}
+
+fn validate_ksn_establishment_state(
+    notice: &KeyStateNotice<'_>,
+    event: &KeriEvent<'_>,
+) -> Result<(), RpcWireError> {
+    let matches = match event {
+        KeriEvent::Inception(icp) => {
+            validate_ksn_inception_fields(notice, icp) && notice.delegator.is_none()
+        }
+        KeriEvent::DelegatedInception(dip) => {
+            validate_ksn_inception_fields(notice, dip.inception())
+                && notice.delegator.as_ref() == Some(dip.delegator())
+        }
+        KeriEvent::Rotation(rot) => {
+            validate_ksn_rotation_fields(notice, rot) && notice.delegator.is_none()
+        }
+        KeriEvent::DelegatedRotation(drt) => {
+            validate_ksn_rotation_fields(notice, drt.rotation()) && notice.delegator.is_some()
+        }
+        KeriEvent::Interaction(_) => true,
+    };
+    if !matches {
+        return Err(RpcWireError::MetadataFrameMismatch);
+    }
     Ok(())
+}
+
+fn validate_ksn_inception_fields(notice: &KeyStateNotice<'_>, icp: &InceptionEvent<'_>) -> bool {
+    notice.threshold == *icp.threshold()
+        && notice.keys == icp.keys()
+        && notice.next_threshold == *icp.next_threshold()
+        && notice.next_keys == icp.next_keys()
+        && notice.witness_threshold == icp.witness_threshold()
+        && notice.witnesses == icp.witnesses()
+        && notice.config == icp.config()
+}
+
+fn validate_ksn_rotation_fields(notice: &KeyStateNotice<'_>, rot: &RotationEvent<'_>) -> bool {
+    notice.threshold == *rot.threshold()
+        && notice.keys == rot.keys()
+        && notice.next_threshold == *rot.next_threshold()
+        && notice.next_keys == rot.next_keys()
 }
 
 fn validate_kel_cursor(prev_sn: Option<u64>, cursor: KelPageCursor) -> Result<(), RpcWireError> {
@@ -2413,22 +2522,20 @@ fn validate_handle_claim_reply(
     if attrs.i != owner_aid.to_qb64() || attrs.handle != handle.as_str() {
         return Err(RpcWireError::MetadataFrameMismatch);
     }
+    let canonical_attrs = format!(
+        "{{\"i\":\"{}\",\"handle\":\"{}\"}}",
+        owner_aid.to_qb64(),
+        handle.as_str()
+    );
+    if routed.payload().payload() != canonical_attrs {
+        return Err(RpcWireError::MetadataFrameMismatch);
+    }
     match owner_aid.as_ref() {
-        Identifier::Basic(prefix) if is_non_transferable_prefix(prefix) => {
+        Identifier::Basic(prefix) if !prefix.code().is_transferable() => {
             validate_basic_owner_signers(prefix, &parsed)
         }
         _ => validate_transferable_owner_signers(owner_aid.as_ref(), &parsed),
     }
-}
-
-fn is_non_transferable_prefix(prefix: &BasicPrefix<'_>) -> bool {
-    matches!(
-        prefix.code(),
-        cesr::core::matter::code::VerKeyCode::Ed25519N
-            | cesr::core::matter::code::VerKeyCode::ECDSA256r1N
-            | cesr::core::matter::code::VerKeyCode::ECDSA256k1N
-            | cesr::core::matter::code::VerKeyCode::Ed448N
-    )
 }
 
 fn validate_basic_owner_signers(
