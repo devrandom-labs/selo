@@ -1923,6 +1923,7 @@ mod tests {
     /// `key_commitment` was modified AND re-authenticated with a valid AEAD tag over the
     /// modified AAD (R3 Design Council note A9).
     #[test]
+    #[cfg_attr(miri, ignore)]
     fn whitebox_cmt4_key_commitment_guard_rejects_resealed_commitment()
     -> Result<(), Box<dyn core::error::Error>> {
         let mut rng = DeterministicRng::new(b"whitebox-cmt4");
@@ -1963,6 +1964,7 @@ mod tests {
     /// White-box test proving `verify_decrypted_recovery_card` rejects a validly encrypted
     /// kit whose decrypted seed does not open the header's `pre_rotation_commitment` (R3 A9).
     #[test]
+    #[cfg_attr(miri, ignore)]
     fn whitebox_open_rejects_seed_not_matching_header_pre_rotation_commitment()
     -> Result<(), Box<dyn core::error::Error>> {
         let mut rng = DeterministicRng::new(b"whitebox-commit-mismatch");
@@ -2002,6 +2004,7 @@ mod tests {
     /// White-box test proving `build_aead_aad` binds the full header into the AEAD tag and
     /// `to_argon2_params` propagates cost parameters rather than falling back to defaults.
     #[test]
+    #[cfg_attr(miri, ignore)]
     fn whitebox_aead_aad_and_argon2_params_propagation() -> Result<(), Box<dyn core::error::Error>>
     {
         let mut rng = DeterministicRng::new(b"whitebox-aad-inner");
@@ -2053,6 +2056,7 @@ mod tests {
 
     /// White-box test proving inner version and algorithm tags are each independently enforced.
     #[test]
+    #[cfg_attr(miri, ignore)]
     fn whitebox_inner_version_and_algorithm_tags_validated_independently()
     -> Result<(), Box<dyn core::error::Error>> {
         let mut rng = DeterministicRng::new(b"whitebox-inner-tags");
@@ -2128,6 +2132,7 @@ mod tests {
     /// directly against raw `Argon2id` + `HKDF-SHA512` + `AES-256-GCM` over the normative
     /// Design Revision 2 §2.2 transcripts for both `Ed25519` and `Secp256r1`.
     #[test]
+    #[cfg_attr(miri, ignore)]
     fn whitebox_independent_primitive_kat_matches_normative_spec()
     -> Result<(), Box<dyn core::error::Error>> {
         for alg in [KeyAlgorithm::Ed25519, KeyAlgorithm::Secp256r1] {
@@ -2218,6 +2223,7 @@ mod tests {
     /// White-box test proving `build_aead_aad` binds every single one of the 10 header fields
     /// independently into the AEAD authentication tag.
     #[test]
+    #[cfg_attr(miri, ignore)]
     fn whitebox_aead_aad_binds_every_header_field_independently()
     -> Result<(), Box<dyn core::error::Error>> {
         let mut rng = DeterministicRng::new(b"whitebox-aad-10fields");

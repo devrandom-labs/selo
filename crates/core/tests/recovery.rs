@@ -874,6 +874,7 @@ fn bech32m_exhaustive_grouped_secret_key_single_char_typo_location() -> TestOutc
 }
 
 #[test]
+#[cfg_attr(miri, ignore)]
 fn bech32m_multi_char_2_to_4_typos_always_reject() -> TestOutcome {
     let mut rng = DeterministicRng::from_tag(b"bech32m-typo-multi");
     let card_canon = RecoveryCard::generate(KeyAlgorithm::Ed25519, &mut rng)?.to_bech32m();
