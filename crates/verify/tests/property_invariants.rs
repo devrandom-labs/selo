@@ -21,7 +21,7 @@ use cesr_stream::FrameLimits;
 use cesr_stream::group::{ControllerIdxSigs, WitnessIdxSigs};
 use keri_codec::{
     DelegatedInceptionBuilder, DelegatedRotationBuilder, Exn, InceptionBuilder, InteractionBuilder,
-    JsonLimits, MessageLimits, RotationBuilder, Serialize, SerializedEvent,
+    JsonLimits, Message, MessageLimits, RotationBuilder, Serialize, SerializedEvent,
 };
 use keri_events::acdc::SadBlock;
 use keri_events::{
@@ -226,6 +226,52 @@ fn build_synthetic_coordinate(
     Ok(EventCoordinate::from_receipt(&rct))
 }
 
+#[derive(Debug, Eq, PartialEq)]
+struct DecodedSignature {
+    index: u32,
+    raw: Vec<u8>,
+}
+
+#[derive(Debug, Eq, PartialEq)]
+struct DecodedFrameSignatures {
+    body: Vec<u8>,
+    sigs: Vec<DecodedSignature>,
+    wigs: Vec<DecodedSignature>,
+}
+
+fn decoded_event_signatures(
+    stream: &[u8],
+) -> Result<Vec<DecodedFrameSignatures>, Box<dyn std::error::Error>> {
+    let mut remaining = stream;
+    let mut frames = Vec::new();
+    while !remaining.is_empty() {
+        let (message, rest) = Message::parse(remaining, DEFAULT_MESSAGE_LIMITS)?;
+        remaining = rest;
+        if let Message::Event(ev) = message {
+            frames.push(DecodedFrameSignatures {
+                body: ev.body().to_vec(),
+                sigs: ev
+                    .sigs()
+                    .iter()
+                    .map(|sig| DecodedSignature {
+                        index: sig.index(),
+                        raw: sig.raw().to_vec(),
+                    })
+                    .collect(),
+                wigs: ev
+                    .wigs()
+                    .iter()
+                    .map(|wig| DecodedSignature {
+                        index: wig.index(),
+                        raw: wig.raw().to_vec(),
+                    })
+                    .collect(),
+            });
+        }
+    }
+    Ok(frames)
+}
+
 fn lifecycle_step_strategy() -> impl Strategy<Value = LifecycleStep> {
     prop_oneof![
         Just(LifecycleStep::Interact),
@@ -363,7 +409,7 @@ proptest! {
 
     #[test]
     #[cfg_attr(miri, ignore)]
-    fn single_bit_flip_or_truncation_of_golden_kel_is_always_rejected(
+    fn mutated_or_truncated_golden_kel_preserves_tamper_evidence(
         fixture_idx in 0usize..4usize,
         raw_offset in any::<usize>(),
         flip_mask in 1u8..=u8::MAX,
@@ -386,27 +432,35 @@ proptest! {
             .verify_kel_stream(&base)
             .map_err(|e| TestCaseError::fail(e.to_string()))?;
 
-        // 1. Strict canonical body tamper-evidence: flipping ANY byte in the signed JSON
-        // body MUST ALWAYS fail verification.
-        let body_len = base_kel.events()[0].body_bytes().len();
-        let body_pos = raw_offset % body_len;
+        // 1. Strict canonical body tamper-evidence: flipping ANY byte in a signed JSON
+        // body (covering both events in the 2-event stream) MUST ALWAYS fail verification.
+        let target_event_idx = raw_offset % base_kel.events().len();
+        let body_start = if target_event_idx == 1 {
+            ISSUER_ICP.len()
+        } else {
+            0
+        };
+        let body_len = base_kel.events()[target_event_idx].body_bytes().len();
+        let body_pos = body_start + (raw_offset % body_len);
         let mut flipped_body = base.clone();
         flipped_body[body_pos] ^= flip_mask;
         prop_assert!(verifier.verify_kel_stream(&flipped_body).is_err());
 
-        // 2. Whole-stream mutation safety: mutating any byte anywhere in the stream
-        // (including CESR attachments) either fails closed or — for benign CESR base64
-        // alignment bits in 2-char indexed signatures — preserves the exact verified KEL.
+        // 2. Whole-stream cryptographic tamper-evidence: mutating any byte anywhere in
+        // the stream MUST fail closed unless every decoded body, signer/witness index,
+        // and 64-byte raw cryptographic signature remains byte-for-byte identical
+        // (i.e. only non-payload CESR alignment bits or equivalent Ed25519 mode tags).
         let pos = raw_offset % base.len();
         let mut flipped = base.clone();
         flipped[pos] ^= flip_mask;
         if let Ok(mutated_kel) = verifier.verify_kel_stream(&flipped) {
+            let base_decoded = decoded_event_signatures(&base)
+                .map_err(|e| TestCaseError::fail(e.to_string()))?;
+            let flipped_decoded = decoded_event_signatures(&flipped)
+                .map_err(|e| TestCaseError::fail(e.to_string()))?;
+            prop_assert_eq!(flipped_decoded, base_decoded);
             prop_assert_eq!(mutated_kel.event_count(), base_kel.event_count());
             prop_assert_eq!(mutated_kel.min_verified_toad(), base_kel.min_verified_toad());
-            for (lhs, rhs) in mutated_kel.events().iter().zip(base_kel.events().iter()) {
-                prop_assert_eq!(lhs.coordinate(), rhs.coordinate());
-                prop_assert_eq!(lhs.body_bytes(), rhs.body_bytes());
-            }
         }
 
         // 3. Truncation: every proper prefix fails except exact frame boundaries of
