@@ -9,9 +9,7 @@ use alloc::vec::Vec;
 use cesr::core::matter::code::CesrCode;
 use cesr::core::primitives::Siger;
 use cesr::crypto::verify;
-use keri::{
-    ReceiptError, ReceiptedEvent, Rejection, TransferableEndorsement, WitnessIndex, Witnessing,
-};
+use keri::{ReceiptError, ReceiptedEvent, TransferableEndorsement, WitnessIndex, Witnessing};
 use keri_codec::{MessageLimits, ReceiptMessage, TransferableReceipt};
 use keri_events::{BasicPrefix, Identifier, Toad};
 
@@ -478,43 +476,17 @@ fn verify_receipt_transferables(
         let Some(establishment) = endorser_kel.establishment_at(endorsement.sn.value()) else {
             return Err(VerifyError::Receipt(ReceiptError::EstablishmentMismatch));
         };
-        check_transferable_endorsement_preconditions(&endorsement, &establishment)?;
+        budget.consume(endorsement.sigs.len())?;
+        receipted
+            .endorsed_by(&endorsement, Some(&establishment))
+            .map_err(VerifyError::Receipt)?;
         let authority = establishment_authority(recorded.event())
             .ok_or(VerifyError::Receipt(ReceiptError::EstablishmentMismatch))?;
         budget.consume(endorsement.sigs.len())?;
-        if let Err(err) = authority.verify(receipted.signed_bytes, endorsement.sigs) {
-            return match err {
-                Rejection::MissingSignatures { verified: 0 } => {
-                    Err(VerifyError::Receipt(ReceiptError::NoVerifiedSignatures))
-                }
-                other => Err(VerifyError::EndorsementThreshold(other)),
-            };
-        }
+        authority
+            .verify(receipted.signed_bytes, endorsement.sigs)
+            .map_err(VerifyError::EndorsementThreshold)?;
         transferable_set.insert(recorded.coordinate().clone());
-    }
-    Ok(())
-}
-
-fn check_transferable_endorsement_preconditions(
-    endorsement: &TransferableEndorsement<'_>,
-    establishment: &keri::ReceiptorEstablishment<'_>,
-) -> Result<(), VerifyError> {
-    if establishment.said != endorsement.said {
-        return Err(VerifyError::Receipt(ReceiptError::EstablishmentMismatch));
-    }
-    if establishment.keys.is_empty() {
-        return Err(VerifyError::Receipt(ReceiptError::NoAuthorityKeys));
-    }
-    for sig in endorsement.sigs {
-        let index = sig.index();
-        if !usize::try_from(index).is_ok_and(|pos| pos < establishment.keys.len()) {
-            return Err(VerifyError::Receipt(
-                ReceiptError::EndorsementIndexOutOfRange {
-                    index,
-                    count: establishment.keys.len(),
-                },
-            ));
-        }
     }
     Ok(())
 }

@@ -370,17 +370,48 @@ fn superseded_delegator_anchor_is_rejected_for_new_delegation() -> TestOutcome {
         .next_threshold(SigningThreshold::Simple(1))
         .build()?;
 
-    let del_kel = verifier.verify_kel_stream(&concat(&[
-        &del_icp_frame,
-        &sign_event(&del_ixn, &del_k0.pair, &[])?,
-        &sign_event(&del_rot, &del_k1.pair, &[])?,
-    ]))?;
+    let del_ixn_frame = sign_event(&del_ixn, &del_k0.pair, &[])?;
+    let del_rot_frame = sign_event(&del_rot, &del_k1.pair, &[])?;
+    let del_kel =
+        verifier.verify_kel_stream(&concat(&[&del_icp_frame, &del_ixn_frame, &del_rot_frame]))?;
     assert!(matches!(
         verifier.verify_delegated_kel_stream(&sub_dip_frame, &del_kel),
         Err(VerifyError::Rejected(Rejection::Delegation(
             DelegationError::SealNotFound
         )))
     ));
+
+    // Re-anchoring the same dip after recovery MUST succeed with the new active anchor coordinate
+    // (proving anchor_index pruned the superseded sn=1 entry on recovery rewind).
+    let del_reanchor = build_anchor_ixn(
+        &del_aid,
+        del_rot.said(),
+        2,
+        vec![event_seal(&sub_dip, &sub_aid, 0)],
+    )?;
+    let del_kel_reanchored = verifier.verify_kel_stream(&concat(&[
+        &del_icp_frame,
+        &del_ixn_frame,
+        &del_rot_frame,
+        &sign_event(&del_reanchor, &del_k1.pair, &[])?,
+    ]))?;
+    let sub_kel = verifier.verify_delegated_kel_stream(&sub_dip_frame, &del_kel_reanchored)?;
+    assert_eq!(
+        sub_kel
+            .events()
+            .first()
+            .and_then(|ev| ev.delegation_anchor())
+            .map(|c| c.sn().value()),
+        Some(2)
+    );
+    assert_eq!(
+        sub_kel
+            .events()
+            .first()
+            .and_then(|ev| ev.delegation_anchor())
+            .map(selo_verify::EventCoordinate::said),
+        Some(del_reanchor.said())
+    );
     Ok(())
 }
 
@@ -541,6 +572,7 @@ struct CascadeFixture {
     leaf_drt_old_frame: Vec<u8>,
     leaf_drt_new_frame: Vec<u8>,
     leaf_drt_c_frame: Vec<u8>,
+    leaf_drt_c_forged_frame: Vec<u8>,
 }
 
 fn build_root_anchor_kel(
@@ -656,6 +688,7 @@ fn build_b3_c_fixture(verifier: Verifier) -> Result<CascadeFixture, Box<dyn std:
         leaf_drt_old_frame: sign_event(&leaf_drt_old, &leaf_k1.pair, &[])?,
         leaf_drt_new_frame: sign_event(&leaf_drt_new, &leaf_k1.pair, &[])?,
         leaf_drt_c_frame: sign_event(&leaf_drt_c, &leaf_k1.pair, &[])?,
+        leaf_drt_c_forged_frame: sign_event(&leaf_drt_c, &root_k0.pair, &[])?,
     })
 }
 
@@ -690,6 +723,15 @@ fn delegated_recovery_rule_b3_and_rule_c_multi_level_cascade() -> TestOutcome {
         )?,
         RecoveryVerdict::Undecided
     );
+    // Anchored Undecided challenger with junk controller signature MUST fail with UnauthenticatedConflict.
+    assert!(matches!(
+        verifier.verify_same_sn_contest(
+            &leaf_incumbent_c,
+            &fx.leaf_drt_c_forged_frame,
+            &[&fx.mid_after_c],
+        ),
+        Err(VerifyError::UnauthenticatedConflict { sn: 1, .. })
+    ));
     assert_eq!(
         verifier.verify_same_sn_contest(
             &leaf_incumbent_c,
@@ -859,7 +901,6 @@ struct TwoDrtDelegatedFixture {
     del_k2: GeneratedKey,
     del_prefix_through_2: Vec<u8>,
     del_ixn_2_said: Said<'static>,
-    del_ixn_2_frame: Vec<u8>,
     del_ixn_3_frame: Vec<u8>,
     del_kel: VerifiedKel,
     sub_aid: Identifier<'static>,
@@ -926,7 +967,6 @@ fn build_two_drt_delegated_fixture(
         del_k2,
         del_prefix_through_2,
         del_ixn_2_said: del_ixn_2.said().clone(),
-        del_ixn_2_frame,
         del_ixn_3_frame,
         del_kel,
         sub_aid,
@@ -996,9 +1036,18 @@ fn historical_drt_duplicity_duplicate_drt_and_contest_policy_checks() -> TestOut
         RecoveryVerdict::Duplicate
     );
 
-    // Wrong prefix -> IncomingIdentifierMismatch; wrong delegator -> DelegatorMismatch; depth cap -> DelegationDepthExceeded.
+    // Wrong prefix drt -> IncomingIdentifierMismatch BEFORE build_verified_contest_chain.
+    let wrong_prefix_drt = build_simple_drt(
+        &fx.del_aid,
+        &fx.del_ixn_2_said,
+        2,
+        &fx.del_k1,
+        &fx.del_k2,
+        vec![],
+    )?;
+    let wrong_prefix_drt_frame = sign_event(&wrong_prefix_drt, &fx.del_k1.pair, &[])?;
     assert!(matches!(
-        verifier.verify_same_sn_contest(&fx.sub_kel, &fx.del_ixn_2_frame, &[&fx.del_kel]),
+        verifier.verify_same_sn_contest(&fx.sub_kel, &wrong_prefix_drt_frame, &[&fx.del_kel]),
         Err(VerifyError::ContestEvidence(
             EvidenceError::IncomingIdentifierMismatch
         ))
