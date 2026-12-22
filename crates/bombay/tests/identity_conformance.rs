@@ -1455,7 +1455,7 @@ fn verified_kel_directory_enforces_rotation_rollback_and_duplicity() -> TestOutc
     let cfg = InceptionConfig::from_custody(&custody)?;
     let incepted = incept(&custody, &cfg)?;
     let icp_bytes = incepted.inception_frame.as_bytes().to_vec();
-    let aid_str = controller_mesh_principal(&ControllerAid::new(incepted.aid.clone())?)?.to_qb64();
+    let aid_str = controller_mesh_principal(&incepted.aid)?.to_qb64();
     let registered = dir.register_kel(&icp_bytes)?;
     assert_eq!(registered.to_qb64(), aid_str);
     assert_eq!(dir.current_epoch()?, VerificationEpoch(1));

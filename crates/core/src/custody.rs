@@ -12,7 +12,7 @@ use cesr::core::primitives::{Cigar, Siger};
 use core::fmt;
 use ed25519_dalek::Signer as _;
 use keri_codec::Deserialize as _;
-use keri_events::{BasicPrefix, Digest, Identifier, KeriEvent, RotationEvent, Said, VerifyingKey};
+use keri_events::{BasicPrefix, Digest, KeriEvent, RotationEvent, VerifyingKey};
 use secrecy::{ExposeSecret, SecretBox};
 use selo_verify::DEFAULT_CESR_FRAME_LIMITS;
 use serde::{Deserialize, Deserializer, Serialize, de};
@@ -20,10 +20,11 @@ use subtle::ConstantTimeEq;
 use zeroize::{Zeroize, ZeroizeOnDrop, Zeroizing};
 
 use crate::error::CustodyError;
+use crate::identifiers::{ControllerAid, EventSaid, SequenceNo, identifier_qb64};
 use crate::rotation::{MAX_PREPARABLE_GENERATION, RotationCommandId};
 use crate::{
-    CommitmentMatch, MAX_PROMOTION_TICKET_BYTES, parse_identifier_qb64, parse_said_qb64,
-    pq_pre_rotation_commitment, verify_pre_rotation_commitment,
+    CommitmentMatch, MAX_PROMOTION_TICKET_BYTES, parse_said_qb64, pq_pre_rotation_commitment,
+    verify_pre_rotation_commitment,
 };
 
 const GEN_DERIVATION_DOMAIN: &[u8] = b"selo-core.software-custody.gen.v1\0";
@@ -110,7 +111,7 @@ pub enum CustodyPhase {
         /// Stable rotation command identifier.
         command_id: RotationCommandId,
         /// Target rotation sequence number.
-        next_sn: u128,
+        next_sn: SequenceNo,
     },
 }
 
@@ -277,12 +278,12 @@ pub trait Signer {
 pub struct StageRotationOrder<'a> {
     /// Stable 16-byte idempotency key for this rotation operation.
     pub command_id: RotationCommandId,
-    /// Controller identifier prefix (`i`).
-    pub aid: &'a Identifier<'static>,
+    /// Identifier (`i`) whose key event log the rotation extends.
+    pub aid: &'a ControllerAid,
     /// Latest committed KEL event SAID (`p`).
-    pub prior_said: &'a Said<'static>,
+    pub prior_said: &'a EventSaid,
     /// Required next KERI sequence number (`s`).
-    pub next_sn: u128,
+    pub next_sn: SequenceNo,
     /// Algorithm to use when generating/deriving the freshly pre-rotated `g + 2` key.
     pub next_key_algorithm: KeyAlgorithm,
 }
@@ -346,10 +347,10 @@ impl StagedKeyMaterial {
 pub struct SignStagedOrder<'a> {
     /// Stable 16-byte rotation command identifier.
     pub command_id: RotationCommandId,
-    /// Controller identifier prefix (`i`).
-    pub aid: &'a Identifier<'static>,
+    /// Identifier (`i`) whose key event log the rotation extends.
+    pub aid: &'a ControllerAid,
     /// Canonical SAID (`d`) of the rotation event body.
-    pub rotation_said: &'a Said<'static>,
+    pub rotation_said: &'a EventSaid,
     /// Unattached canonical JSON bytes of the `rot`/`drt` event body.
     pub payload: &'a [u8],
     /// Position of the exposed key in the rotation's `k` list.
@@ -365,10 +366,10 @@ pub struct SignStagedOrder<'a> {
 pub struct PromotionOrder<'a> {
     /// Stable 16-byte rotation command identifier.
     pub command_id: RotationCommandId,
-    /// Controller identifier prefix (`i`).
-    pub aid: &'a Identifier<'static>,
+    /// Identifier (`i`) whose key event log the rotation extended.
+    pub aid: &'a ControllerAid,
     /// Committed rotation event SAID (`d`).
-    pub rotation_said: &'a Said<'static>,
+    pub rotation_said: &'a EventSaid,
     /// Promotion ticket bound during Phase 1 staging.
     pub promotion_ticket: &'a PromotionTicket,
 }
@@ -378,8 +379,8 @@ pub struct PromotionOrder<'a> {
 pub struct AbandonOrder<'a> {
     /// Stable 16-byte rotation command identifier.
     pub command_id: RotationCommandId,
-    /// Controller identifier prefix (`i`).
-    pub aid: &'a Identifier<'static>,
+    /// Identifier (`i`) whose staged rotation is discarded.
+    pub aid: &'a ControllerAid,
     /// Promotion ticket bound during Phase 1 staging.
     pub promotion_ticket: &'a PromotionTicket,
 }
@@ -390,9 +391,9 @@ pub struct AbandonOrder<'a> {
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct StagedAbandonTarget {
     command_id: RotationCommandId,
-    aid: Identifier<'static>,
-    prior_said: Said<'static>,
-    next_sn: u128,
+    aid: ControllerAid,
+    prior_said: EventSaid,
+    next_sn: SequenceNo,
     promotion_ticket: PromotionTicket,
 }
 
@@ -403,21 +404,21 @@ impl StagedAbandonTarget {
         self.command_id
     }
 
-    /// Controller identifier prefix (`i`) bound to the staged slot.
+    /// Identifier (`i`) bound to the staged slot.
     #[must_use]
-    pub const fn aid(&self) -> &Identifier<'static> {
+    pub const fn aid(&self) -> &ControllerAid {
         &self.aid
     }
 
     /// Predecessor event SAID (`p`) bound when staging occurred.
     #[must_use]
-    pub const fn prior_said(&self) -> &Said<'static> {
+    pub const fn prior_said(&self) -> &EventSaid {
         &self.prior_said
     }
 
     /// Target rotation sequence number (`s`) bound when staging occurred.
     #[must_use]
-    pub const fn next_sn(&self) -> u128 {
+    pub const fn next_sn(&self) -> SequenceNo {
         self.next_sn
     }
 
@@ -1014,13 +1015,11 @@ impl SoftwareCustody {
     #[must_use]
     pub fn staged_abandon_target(&self) -> Option<StagedAbandonTarget> {
         let slot = self.staged.as_ref()?;
-        let aid = parse_identifier_qb64(&slot.aid_qb64)?;
-        let prior_said = parse_said_qb64(&slot.prior_said_qb64)?;
         Some(StagedAbandonTarget {
             command_id: slot.command_id,
-            aid,
-            prior_said,
-            next_sn: slot.next_sn,
+            aid: ControllerAid::parse(&slot.aid_qb64).ok()?,
+            prior_said: EventSaid::parse(&slot.prior_said_qb64).ok()?,
+            next_sn: SequenceNo::new(slot.next_sn),
             promotion_ticket: slot.ticket.clone(),
         })
     }
@@ -1038,7 +1037,7 @@ impl SoftwareCustody {
             None => CustodyPhase::Idle,
             Some(slot) => CustodyPhase::Staged {
                 command_id: slot.command_id,
-                next_sn: slot.next_sn,
+                next_sn: SequenceNo::new(slot.next_sn),
             },
         }
     }
@@ -1104,7 +1103,7 @@ impl RotationCustody for SoftwareCustody {
             order.next_key_algorithm,
         )?;
         let next_key_commitment = staged_next_next.pre_rotation_commitment()?;
-        let aid_qb64 = identifier_qb64(order.aid);
+        let aid_qb64 = order.aid.to_qb64();
         let prior_said_qb64 = order.prior_said.to_qb64();
         let ticket = compute_promotion_ticket(
             &self.derivation_seed,
@@ -1112,7 +1111,7 @@ impl RotationCustody for SoftwareCustody {
                 command_id: order.command_id,
                 aid_qb64: &aid_qb64,
                 prior_said_qb64: &prior_said_qb64,
-                next_sn: order.next_sn,
+                next_sn: order.next_sn.value(),
                 active_generation: self.active_generation,
                 next_key_algorithm: order.next_key_algorithm,
             },
@@ -1126,7 +1125,7 @@ impl RotationCustody for SoftwareCustody {
             command_id: order.command_id,
             aid_qb64,
             prior_said_qb64,
-            next_sn: order.next_sn,
+            next_sn: order.next_sn.value(),
             next_key_algorithm: order.next_key_algorithm,
             staged_next_next,
             next_key_commitment,
@@ -1202,7 +1201,7 @@ impl RotationCustody for SoftwareCustody {
         if let Some(promoted) = &self.last_promoted
             && promoted.command_id == order.command_id
         {
-            if promoted.aid_qb64 != identifier_qb64(order.aid) {
+            if promoted.aid_qb64 != order.aid.to_qb64() {
                 return Err(CustodyError::AidMismatch);
             }
             if promoted.rotation_said_qb64 != order.rotation_said.to_qb64() {
@@ -1224,7 +1223,7 @@ impl RotationCustody for SoftwareCustody {
             if slot.command_id != order.command_id {
                 return Err(CustodyError::CommandMismatch);
             }
-            if slot.aid_qb64 != identifier_qb64(order.aid) {
+            if slot.aid_qb64 != order.aid.to_qb64() {
                 return Err(CustodyError::AidMismatch);
             }
             if &slot.ticket != order.promotion_ticket {
@@ -1247,7 +1246,7 @@ impl RotationCustody for SoftwareCustody {
         if let Some(abandoned) = &self.last_abandoned
             && abandoned.command_id == order.command_id
         {
-            if abandoned.aid_qb64 != identifier_qb64(order.aid) {
+            if abandoned.aid_qb64 != order.aid.to_qb64() {
                 return Err(CustodyError::AidMismatch);
             }
             if &abandoned.ticket != order.promotion_ticket {
@@ -1265,9 +1264,9 @@ fn replay_or_reject_staged(
     order: &StageRotationOrder<'_>,
 ) -> Result<StagedKeyMaterial, CustodyError> {
     if slot.command_id == order.command_id
-        && slot.aid_qb64 == identifier_qb64(order.aid)
+        && slot.aid_qb64 == order.aid.to_qb64()
         && slot.prior_said_qb64 == order.prior_said.to_qb64()
-        && slot.next_sn == order.next_sn
+        && slot.next_sn == order.next_sn.value()
         && slot.next_key_algorithm == order.next_key_algorithm
     {
         return StagedKeyMaterial::new(
@@ -1286,20 +1285,13 @@ fn validate_sign_order_against_slot(
     if slot.command_id != order.command_id {
         return Err(CustodyError::CommandMismatch);
     }
-    if slot.aid_qb64 != identifier_qb64(order.aid) {
+    if slot.aid_qb64 != order.aid.to_qb64() {
         return Err(CustodyError::AidMismatch);
     }
     if &slot.ticket != order.promotion_ticket {
         return Err(CustodyError::TicketMismatch);
     }
     Ok(())
-}
-
-fn identifier_qb64(aid: &Identifier<'_>) -> String {
-    match aid {
-        Identifier::Basic(basic) => basic.to_qb64(),
-        Identifier::SelfAddressing(said) => said.to_qb64(),
-    }
 }
 
 fn extract_rotation_body<'a>(
@@ -1321,7 +1313,7 @@ fn validate_rotation_body(
     if identifier_qb64(rotation.prefix()) != slot.aid_qb64
         || rotation.prior_event_said().to_qb64() != slot.prior_said_qb64
         || rotation.sn().value() != slot.next_sn
-        || rotation.said() != order.rotation_said
+        || rotation.said() != order.rotation_said.as_said()
     {
         return Err(CustodyError::PayloadKeyMismatch);
     }
@@ -1365,7 +1357,7 @@ fn validate_promotion_order(
     if slot.command_id != order.command_id {
         return Err(CustodyError::CommandMismatch);
     }
-    if slot.aid_qb64 != identifier_qb64(order.aid) {
+    if slot.aid_qb64 != order.aid.to_qb64() {
         return Err(CustodyError::AidMismatch);
     }
     if &slot.ticket != order.promotion_ticket {

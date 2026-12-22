@@ -253,6 +253,16 @@ macro_rules! identifier_role {
                     .and_then(Self::new)
             }
 
+            /// The self-addressing identifier whose inception event has the
+            /// SAID `inception`.
+            ///
+            /// A self-addressing identifier is the SAID of its own inception
+            /// and is always transferable, so this role admits every one.
+            #[must_use]
+            pub fn incepted_by(inception: &EventSaid) -> Self {
+                Self(Identifier::SelfAddressing(inception.0.clone()))
+            }
+
             /// Borrow the underlying KERI identifier.
             #[must_use]
             pub const fn as_identifier(&self) -> &Identifier<'static> {

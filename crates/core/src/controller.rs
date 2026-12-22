@@ -11,8 +11,8 @@ use keri_codec::{
     RotationBuilder, SerializedEvent,
 };
 use keri_events::{
-    BasicPrefix, ConfigTrait, Digest, Identifier, KeriEvent, Said, Seal, SigningThreshold,
-    ThresholdVerdict, VerifyingKey,
+    BasicPrefix, ConfigTrait, Digest, KeriEvent, Seal, SigningThreshold, ThresholdVerdict,
+    VerifyingKey,
 };
 use selo_verify::VerifiedKel;
 
@@ -20,8 +20,11 @@ use crate::custody::{
     AbandonOrder, AbandonReceipt, KeyAlgorithm, PromotionOrder, RotationCustody, SignStagedOrder,
     Signer, StageRotationOrder, StagedAbandonTarget, StagedKeyMaterial,
 };
-use crate::error::ControllerError;
+use crate::error::{ControllerError, RotationTransitionError};
 use crate::event_framing::{frame_with_single_sig, sign_and_frame_event};
+use crate::identifiers::{
+    ControllerAid, DeviceNodeAid, EventSaid, SequenceNo, SequenceOverflowError,
+};
 use crate::rotation::{
     FinalizedRotation, KelCommitProof, LastPromotedRotation, PendingRotation, PrepareOutcome,
     RotationCommandId, RotationKind, RotationLedger, RotationPhase,
@@ -203,10 +206,10 @@ impl RotationPlan {
 /// `Option<PendingRotation>` via [`ControllerLedger::rehydrate`].
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct ControllerLedger {
-    aid: Identifier<'static>,
-    delegator: Option<Identifier<'static>>,
-    latest_said: Said<'static>,
-    last_est_said: Said<'static>,
+    aid: ControllerAid,
+    delegator: Option<ControllerAid>,
+    latest_said: EventSaid,
+    last_est_said: EventSaid,
     rotation_ledger: RotationLedger,
     pending_rotation: Option<PendingRotation>,
     last_promoted: Option<LastPromotedRotation>,
@@ -214,9 +217,9 @@ pub struct ControllerLedger {
 
 impl ControllerLedger {
     fn from_genesis(
-        aid: Identifier<'static>,
-        delegator: Option<Identifier<'static>>,
-        inception_said: Said<'static>,
+        aid: ControllerAid,
+        delegator: Option<ControllerAid>,
+        inception_said: EventSaid,
     ) -> Self {
         Self {
             aid,
@@ -238,8 +241,8 @@ impl ControllerLedger {
     /// [`finalize_rotation`] advances `active_generation` cleanly from `g -> g + 1`.
     ///
     /// # Errors
-    /// Returns [`ControllerError`] if the KEL is non-transferable or any rehydration record
-    /// disagrees with `verified_kel`.
+    /// Returns [`ControllerError`] if the KEL or the delegator it names is non-transferable,
+    /// or any rehydration record disagrees with `verified_kel`.
     pub fn rehydrate(
         verified_kel: &VerifiedKel,
         pending_rotation: Option<PendingRotation>,
@@ -249,8 +252,16 @@ impl ControllerLedger {
         if !state.is_transferable() {
             return Err(ControllerError::NonTransferableIdentifier);
         }
-        let aid = state.prefix().clone().into_static();
-        let delegator = state.delegator().cloned().map(Identifier::into_static);
+        let Ok(aid) = ControllerAid::new(state.prefix().clone().into_static()) else {
+            return Err(ControllerError::NonTransferableIdentifier);
+        };
+        let Ok(delegator) = state
+            .delegator()
+            .map(|delegator| ControllerAid::new(delegator.clone().into_static()))
+            .transpose()
+        else {
+            return Err(ControllerError::NonTransferableDelegator);
+        };
         validate_last_promoted_in_kel(verified_kel, last_promoted.as_ref())?;
 
         match pending_rotation {
@@ -276,34 +287,32 @@ impl ControllerLedger {
     ) -> Result<(), ControllerError<Infallible>> {
         if self.pending_rotation.is_some() {
             return Err(ControllerError::Transition {
-                source: crate::error::RotationTransitionError::PendingRotationConflict,
+                source: RotationTransitionError::PendingRotationConflict,
             });
         }
         validate_kel_identity(self, verified_kel)?;
         let state = verified_kel.state();
-        if state.last_establishment().said != &self.last_est_said {
+        if state.last_establishment().said != self.last_est_said.as_said() {
             return Err(ControllerError::KelHeadMismatch);
         }
         let current_sn = self.committed_sn();
-        let observed_sn = state.sn().value();
+        let observed_sn = SequenceNo::new(state.sn().value());
         if observed_sn < current_sn {
             return Err(ControllerError::StaleKelHead {
                 expected_sn: current_sn,
                 actual_sn: observed_sn,
             });
         }
-        let Some(anchor_event) = verified_kel.event_at(current_sn) else {
+        let Some(anchor_event) = verified_kel.event_at(current_sn.value()) else {
             return Err(ControllerError::KelHeadMismatch);
         };
-        if anchor_event.coordinate().said() != &self.latest_said {
+        if anchor_event.coordinate().said() != self.latest_said.as_said() {
             return Err(ControllerError::KelHeadMismatch);
         }
         let mut step_sn = current_sn;
         while step_sn < observed_sn {
-            step_sn = step_sn.checked_add(1).ok_or(ControllerError::Transition {
-                source: crate::error::RotationTransitionError::SequenceOverflow,
-            })?;
-            let Some(ev) = verified_kel.event_at(step_sn) else {
+            step_sn = next_sequence(step_sn)?;
+            let Some(ev) = verified_kel.event_at(step_sn.value()) else {
                 return Err(ControllerError::KelHeadMismatch);
             };
             if !matches!(ev.event(), KeriEvent::Interaction(_)) {
@@ -313,31 +322,42 @@ impl ControllerLedger {
                 .record_verified_interaction(step_sn)
                 .map_err(|source| ControllerError::Transition { source })?;
         }
-        self.latest_said = state.latest_said().clone().into_static();
+        self.latest_said = EventSaid::new(state.latest_said().clone().into_static());
         Ok(())
     }
 
-    /// Controller identifier prefix (`i`).
+    /// Identifier (`i`) whose key event log this ledger drives.
+    ///
+    /// The ledger of a delegated device names the device here, as the controller of its
+    /// own log; [`DelegatedInception::aid`] names the same identifier as a
+    /// [`DeviceNodeAid`].
     #[must_use]
-    pub const fn aid(&self) -> &Identifier<'static> {
+    pub const fn aid(&self) -> &ControllerAid {
         &self.aid
     }
 
-    /// Delegator identifier prefix (`di`) if this controller manages a delegated sub-AID.
+    /// Delegator (`di`) if this ledger drives a delegated identifier.
     #[must_use]
-    pub const fn delegator(&self) -> Option<&Identifier<'static>> {
+    pub const fn delegator(&self) -> Option<&ControllerAid> {
         self.delegator.as_ref()
     }
 
     /// Latest committed KEL event SAID known to this controller.
     #[must_use]
-    pub const fn latest_said(&self) -> &Said<'static> {
+    pub const fn latest_said(&self) -> &EventSaid {
         &self.latest_said
     }
 
     /// Latest committed KEL sequence number known to this controller.
+    ///
+    /// ```compile_fail,E0308
+    /// use selo_core::ControllerLedger;
+    /// fn misuse(ledger: &ControllerLedger) -> u128 {
+    ///     ledger.committed_sn()
+    /// }
+    /// ```
     #[must_use]
-    pub const fn committed_sn(&self) -> u128 {
+    pub const fn committed_sn(&self) -> SequenceNo {
         self.rotation_ledger.committed_sn()
     }
 
@@ -370,9 +390,9 @@ impl ControllerLedger {
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct InceptedIdentity {
     /// Self-addressing identifier prefix (`i`).
-    pub aid: Identifier<'static>,
+    pub aid: ControllerAid,
     /// Canonical inception event SAID (`d`).
-    pub inception_said: Said<'static>,
+    pub inception_said: EventSaid,
     /// Canonical signed `icp` CESR wire frame.
     pub inception_frame: CesrFrame,
     /// Initialized controller ledger at `sn = 0`, `active_generation = 0`.
@@ -380,14 +400,24 @@ pub struct InceptedIdentity {
 }
 
 /// Output of [`delegate_incept`] for a newly created Delegated Sub-AID (`dip`).
+///
+/// The device and the controller that delegates to it are different roles:
+///
+/// ```compile_fail,E0308
+/// use selo_core::{DelegatedInception, DeviceNodeAid};
+/// fn requires_device(_: &DeviceNodeAid) {}
+/// fn misuse(delegated: &DelegatedInception) {
+///     requires_device(&delegated.delegator);
+/// }
+/// ```
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct DelegatedInception {
     /// Self-addressing delegated identifier prefix (`i`).
-    pub aid: Identifier<'static>,
+    pub aid: DeviceNodeAid,
     /// Governing delegator identifier prefix (`di`).
-    pub delegator: Identifier<'static>,
+    pub delegator: ControllerAid,
     /// Canonical delegated inception event SAID (`d`).
-    pub inception_said: Said<'static>,
+    pub inception_said: EventSaid,
     /// Canonical signed `dip` CESR wire frame.
     pub inception_frame: CesrFrame,
     /// Event seal (`Seal::Event { i, s: 0, d }`) that the delegator anchors in its KEL.
@@ -399,12 +429,12 @@ pub struct DelegatedInception {
 /// Output of [`interact`] for an uncommitted signed interaction event (`ixn`).
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct AnchoredInteraction {
-    /// Controller identifier prefix (`i`).
-    pub aid: Identifier<'static>,
+    /// Identifier (`i`) whose key event log the interaction extends.
+    pub aid: ControllerAid,
     /// Canonical interaction event SAID (`d`).
-    pub interaction_said: Said<'static>,
+    pub interaction_said: EventSaid,
     /// Sequence number (`s`) of this interaction event.
-    pub sn: u128,
+    pub sn: SequenceNo,
     /// Canonical signed `ixn` CESR wire frame.
     pub interaction_frame: CesrFrame,
 }
@@ -442,8 +472,8 @@ pub fn incept<S: Signer>(
         .build()
         .map_err(|source| ControllerError::Codec { source })?;
     let frame = sign_and_frame_event(&serialized, signer, 0, Some(0))?;
-    let inception_said = serialized.said().clone();
-    let aid = Identifier::SelfAddressing(inception_said.clone());
+    let inception_said = EventSaid::new(serialized.said().clone());
+    let aid = ControllerAid::incepted_by(&inception_said);
     let controller = ControllerLedger::from_genesis(aid.clone(), None, inception_said.clone());
     Ok(InceptedIdentity {
         aid,
@@ -459,20 +489,17 @@ pub fn incept<S: Signer>(
 /// must commit in its KEL (via [`interact`] or [`prepare_rotation`] `anchors`).
 ///
 /// # Errors
-/// Returns [`ControllerError`] if `delegator` or the signing key is non-transferable,
-/// `next_key_digests` is empty or weaker than `BLAKE3-512`, or signing/framing fails.
+/// Returns [`ControllerError`] if the signing key is non-transferable, `next_key_digests`
+/// is empty or weaker than `BLAKE3-512`, or signing/framing fails.
 pub fn delegate_incept<S: Signer>(
-    delegator: Identifier<'static>,
+    delegator: ControllerAid,
     signer: &S,
     config: &InceptionConfig,
 ) -> Result<DelegatedInception, ControllerError<S::Error>> {
-    if !delegator.is_transferable() {
-        return Err(ControllerError::NonTransferableDelegator);
-    }
     let current_vk = read_transferable_verifying_key(signer)?;
     validate_blake3_512_digests(&config.next_key_digests)?;
 
-    let mut builder = DelegatedInceptionBuilder::new(delegator.clone())
+    let mut builder = DelegatedInceptionBuilder::new(delegator.as_identifier().clone())
         .keys(vec![current_vk])
         .threshold(SigningThreshold::Simple(1))
         .next_keys(config.next_key_digests.clone())
@@ -492,15 +519,15 @@ pub fn delegate_incept<S: Signer>(
         .build()
         .map_err(|source| ControllerError::Codec { source })?;
     let frame = sign_and_frame_event(&serialized, signer, 0, Some(0))?;
-    let inception_said = serialized.said().clone();
-    let aid = Identifier::SelfAddressing(inception_said.clone());
+    let inception_said = EventSaid::new(serialized.said().clone());
+    let aid = DeviceNodeAid::incepted_by(&inception_said);
     let anchor_seal = Seal::Event {
-        i: aid.clone(),
-        s: Number::new(0),
-        d: inception_said.clone(),
+        i: aid.as_identifier().clone(),
+        s: Number::from(SequenceNo::ZERO),
+        d: inception_said.as_said().clone(),
     };
     let controller = ControllerLedger::from_genesis(
-        aid.clone(),
+        ControllerAid::incepted_by(&inception_said),
         Some(delegator.clone()),
         inception_said.clone(),
     );
@@ -531,7 +558,7 @@ pub fn interact<S: Signer>(
 ) -> Result<AnchoredInteraction, ControllerError<S::Error>> {
     if controller.pending_rotation.is_some() {
         return Err(ControllerError::Transition {
-            source: crate::error::RotationTransitionError::PendingRotationConflict,
+            source: RotationTransitionError::PendingRotationConflict,
         });
     }
     validate_kel_matches_controller(controller, verified_kel)?;
@@ -546,24 +573,18 @@ pub fn interact<S: Signer>(
     if sole_signer_reach(state.threshold(), key_index)? == ThresholdVerdict::Unsatisfied {
         return Err(ControllerError::SigningThresholdUnsatisfied);
     }
-    let next_sn = state
-        .sn()
-        .value()
-        .checked_add(1)
-        .ok_or(ControllerError::Transition {
-            source: crate::error::RotationTransitionError::SequenceOverflow,
-        })?;
+    let next_sn = next_sequence(SequenceNo::new(state.sn().value()))?;
     let serialized = InteractionBuilder::new()
-        .prefix(controller.aid.clone())
+        .prefix(controller.aid.as_identifier().clone())
         .prior_event_said(state.latest_said().clone().into_static())
-        .sn(next_sn)
+        .sn(next_sn.value())
         .anchors(anchors)
         .build()
         .map_err(|source| ControllerError::Codec { source })?;
     let frame = sign_and_frame_event(&serialized, signer, key_index, Some(key_index))?;
     Ok(AnchoredInteraction {
         aid: controller.aid.clone(),
-        interaction_said: serialized.said().clone(),
+        interaction_said: EventSaid::new(serialized.said().clone()),
         sn: next_sn,
         interaction_frame: frame,
     })
@@ -590,12 +611,7 @@ pub fn prepare_rotation<C: RotationCustody>(
 ) -> Result<PendingRotation, ControllerError<C::Error>> {
     validate_kel_matches_controller(controller, verified_kel)?;
     let state = verified_kel.state();
-    let next_sn = controller
-        .committed_sn()
-        .checked_add(1)
-        .ok_or(ControllerError::Transition {
-            source: crate::error::RotationTransitionError::SequenceOverflow,
-        })?;
+    let next_sn = next_sequence(controller.committed_sn())?;
 
     let mut preview_ledger = controller.rotation_ledger;
     let outcome = preview_ledger
@@ -651,7 +667,7 @@ pub fn prepare_rotation<C: RotationCustody>(
 
     if outcome == PrepareOutcome::IdempotentReplay {
         if let Some(existing) = &controller.pending_rotation {
-            if serialized.said() != existing.rotation_said() {
+            if serialized.said() != existing.rotation_said().as_said() {
                 return Err(ControllerError::ConflictingRotationPlan);
             }
             return Ok(existing.clone());
@@ -659,10 +675,11 @@ pub fn prepare_rotation<C: RotationCustody>(
         return Err(ControllerError::InvalidRehydrationState);
     }
 
+    let rotation_said = EventSaid::new(serialized.said().clone());
     let sign_order = SignStagedOrder {
         command_id: plan.command_id,
         aid: &controller.aid,
-        rotation_said: serialized.said(),
+        rotation_said: &rotation_said,
         payload: serialized.as_bytes(),
         index: 0,
         ondex,
@@ -703,16 +720,16 @@ pub fn finalize_rotation<C: RotationCustody>(
     if let Some(promoted) = controller.last_promoted.clone()
         && promoted.command_id() == command_id
     {
-        let committed_ev = verified_kel.event_at(promoted.committed_sn());
+        let committed_ev = verified_kel.event_at(promoted.committed_sn().value());
         let proof = match committed_ev {
-            Some(ev) if ev.coordinate().said() == promoted.rotation_said() => {
+            Some(ev) if ev.coordinate().said() == promoted.rotation_said().as_said() => {
                 KelCommitProof::Committed
             }
             _ => KelCommitProof::NotCommitted,
         };
         let receipt = controller
             .rotation_ledger
-            .finalize(command_id, state.sn().value(), proof)
+            .finalize(command_id, SequenceNo::new(state.sn().value()), proof)
             .map_err(|source| ControllerError::Transition { source })?;
         return Ok(FinalizedRotation {
             command_id,
@@ -724,7 +741,7 @@ pub fn finalize_rotation<C: RotationCustody>(
         });
     }
     Err(ControllerError::Transition {
-        source: crate::error::RotationTransitionError::NoPendingRotation,
+        source: RotationTransitionError::NoPendingRotation,
     })
 }
 
@@ -751,34 +768,35 @@ pub fn abandon_rotation<C: RotationCustody>(
 ) -> Result<AbandonReceipt, ControllerError<C::Error>> {
     let Some(pending) = controller.pending_rotation.clone() else {
         return Err(ControllerError::Transition {
-            source: crate::error::RotationTransitionError::NoPendingRotation,
+            source: RotationTransitionError::NoPendingRotation,
         });
     };
     if pending.command_id() != command_id {
         return Err(ControllerError::Transition {
-            source: crate::error::RotationTransitionError::CommandMismatch,
+            source: RotationTransitionError::CommandMismatch,
         });
     }
     validate_kel_identity(controller, verified_kel)?;
     let state = verified_kel.state();
     let expected_prior_sn = controller.committed_sn();
-    if state.sn().value() < expected_prior_sn {
+    let head_sn = SequenceNo::new(state.sn().value());
+    if head_sn < expected_prior_sn {
         return Err(ControllerError::StaleKelHead {
             expected_sn: expected_prior_sn,
-            actual_sn: state.sn().value(),
+            actual_sn: head_sn,
         });
     }
-    let Some(prior_ev) = verified_kel.event_at(expected_prior_sn) else {
+    let Some(prior_ev) = verified_kel.event_at(expected_prior_sn.value()) else {
         return Err(ControllerError::KelHeadMismatch);
     };
-    if prior_ev.coordinate().said() != pending.prior_said() {
+    if prior_ev.coordinate().said() != pending.prior_said().as_said() {
         return Err(ControllerError::KelHeadMismatch);
     }
 
     let already_committed = matches!(
-        verified_kel.event_at(pending.next_sn()),
-        Some(ev) if ev.coordinate().aid() == pending.aid()
-            && ev.coordinate().said() == pending.rotation_said()
+        verified_kel.event_at(pending.next_sn().value()),
+        Some(ev) if ev.coordinate().aid() == pending.aid().as_identifier()
+            && ev.coordinate().said() == pending.rotation_said().as_said()
     );
     if already_committed {
         return Err(ControllerError::RotationAlreadyCommitted);
@@ -824,42 +842,36 @@ pub fn abandon_orphaned_rotation<C: RotationCustody>(
 ) -> Result<AbandonReceipt, ControllerError<C::Error>> {
     if controller.pending_rotation.is_some() {
         return Err(ControllerError::Transition {
-            source: crate::error::RotationTransitionError::PendingRotationConflict,
+            source: RotationTransitionError::PendingRotationConflict,
         });
     }
     if target.aid() != &controller.aid {
         return Err(ControllerError::AidMismatch);
     }
     validate_kel_identity(controller, verified_kel)?;
-    let expected_next_sn =
-        controller
-            .committed_sn()
-            .checked_add(1)
-            .ok_or(ControllerError::Transition {
-                source: crate::error::RotationTransitionError::SequenceOverflow,
-            })?;
+    let expected_next_sn = next_sequence(controller.committed_sn())?;
     if target.next_sn() != expected_next_sn {
         return Err(ControllerError::Transition {
-            source: crate::error::RotationTransitionError::SequenceMismatch {
+            source: RotationTransitionError::SequenceMismatch {
                 expected: expected_next_sn,
                 actual: target.next_sn(),
             },
         });
     }
-    let state = verified_kel.state();
-    if state.sn().value() < controller.committed_sn() {
+    let head_sn = SequenceNo::new(verified_kel.state().sn().value());
+    if head_sn < controller.committed_sn() {
         return Err(ControllerError::StaleKelHead {
             expected_sn: controller.committed_sn(),
-            actual_sn: state.sn().value(),
+            actual_sn: head_sn,
         });
     }
-    let Some(prior_ev) = verified_kel.event_at(controller.committed_sn()) else {
+    let Some(prior_ev) = verified_kel.event_at(controller.committed_sn().value()) else {
         return Err(ControllerError::KelHeadMismatch);
     };
-    if prior_ev.coordinate().said() != target.prior_said() {
+    if prior_ev.coordinate().said() != target.prior_said().as_said() {
         return Err(ControllerError::KelHeadMismatch);
     }
-    if verified_kel.event_at(target.next_sn()).is_some() {
+    if verified_kel.event_at(target.next_sn().value()).is_some() {
         return Err(ControllerError::RotationAlreadyCommitted);
     }
 
@@ -882,24 +894,20 @@ fn finalize_prepared_rotation<C: RotationCustody>(
 ) -> Result<FinalizedRotation, ControllerError<C::Error>> {
     if pending.command_id() != command_id {
         return Err(ControllerError::Transition {
-            source: crate::error::RotationTransitionError::CommandMismatch,
+            source: RotationTransitionError::CommandMismatch,
         });
     }
-    let state = verified_kel.state();
+    let established_sn = SequenceNo::new(verified_kel.state().last_establishment().sn.value());
     let committed_active = verified_kel
-        .event_at(pending.next_sn())
-        .is_some_and(|ev| ev.coordinate().said() == pending.rotation_said());
-    if !committed_active || state.last_establishment().sn.value() != pending.next_sn() {
+        .event_at(pending.next_sn().value())
+        .is_some_and(|ev| ev.coordinate().said() == pending.rotation_said().as_said());
+    if !committed_active || established_sn != pending.next_sn() {
         return Err(ControllerError::RotationNotCommitted);
     }
 
     let mut preview_ledger = controller.rotation_ledger;
     preview_ledger
-        .finalize(
-            command_id,
-            state.last_establishment().sn.value(),
-            KelCommitProof::Committed,
-        )
+        .finalize(command_id, established_sn, KelCommitProof::Committed)
         .map_err(|source| ControllerError::Transition { source })?;
 
     let order = PromotionOrder {
@@ -936,6 +944,13 @@ fn finalize_prepared_rotation<C: RotationCustody>(
         active_generation,
         receipt,
     })
+}
+
+fn next_sequence<E: core::error::Error>(sn: SequenceNo) -> Result<SequenceNo, ControllerError<E>> {
+    sn.next()
+        .map_err(|SequenceOverflowError| ControllerError::Transition {
+            source: RotationTransitionError::SequenceOverflow,
+        })
 }
 
 fn lift_infallible_error<E: core::error::Error>(
@@ -1063,7 +1078,7 @@ fn resolve_pre_rotation_ondex<E: core::error::Error>(
 fn pre_validate_commitment_and_plan<E: core::error::Error>(
     controller: &ControllerLedger,
     state: &keri::KeyState<'_>,
-    next_sn: u128,
+    next_sn: SequenceNo,
     pre_next_commitment: &Digest<'static>,
     reserve_digests: &[Digest<'static>],
     next_threshold: Option<&SigningThreshold>,
@@ -1116,7 +1131,7 @@ fn pre_validate_commitment_and_plan<E: core::error::Error>(
 fn build_rotation_event<E: core::error::Error>(
     controller: &ControllerLedger,
     prior_witnesses: &[BasicPrefix<'_>],
-    next_sn: u128,
+    next_sn: SequenceNo,
     exposed_verifying_key: &VerifyingKey<'static>,
     next_keys: Vec<Digest<'static>>,
     next_threshold: Option<&SigningThreshold>,
@@ -1132,11 +1147,11 @@ fn build_rotation_event<E: core::error::Error>(
         .unwrap_or(SigningThreshold::Simple(1));
     if controller.delegator.is_some() {
         let mut builder = DelegatedRotationBuilder::new()
-            .prefix(controller.aid.clone())
-            .prior_event_said(controller.latest_said.clone())
+            .prefix(controller.aid.as_identifier().clone())
+            .prior_event_said(controller.latest_said.as_said().clone())
             .keys(vec![exposed_verifying_key.clone()])
             .prior_witnesses(owned_prior_wits)
-            .sn(next_sn)
+            .sn(next_sn.value())
             .threshold(SigningThreshold::Simple(1))
             .next_keys(next_keys)
             .next_threshold(effective_nt)
@@ -1151,11 +1166,11 @@ fn build_rotation_event<E: core::error::Error>(
             .map_err(|source| ControllerError::Codec { source });
     }
     let mut builder = RotationBuilder::new()
-        .prefix(controller.aid.clone())
-        .prior_event_said(controller.latest_said.clone())
+        .prefix(controller.aid.as_identifier().clone())
+        .prior_event_said(controller.latest_said.as_said().clone())
         .keys(vec![exposed_verifying_key.clone()])
         .prior_witnesses(owned_prior_wits)
-        .sn(next_sn)
+        .sn(next_sn.value())
         .threshold(SigningThreshold::Simple(1))
         .next_keys(next_keys)
         .next_threshold(effective_nt)
@@ -1178,10 +1193,10 @@ fn validate_kel_identity<E: core::error::Error>(
     if !state.is_transferable() {
         return Err(ControllerError::NonTransferableIdentifier);
     }
-    if state.prefix() != &controller.aid {
+    if state.prefix() != controller.aid.as_identifier() {
         return Err(ControllerError::AidMismatch);
     }
-    if state.delegator() != controller.delegator.as_ref() {
+    if state.delegator() != controller.delegator().map(ControllerAid::as_identifier) {
         return Err(ControllerError::DelegatorMismatch);
     }
     Ok(())
@@ -1193,13 +1208,14 @@ fn validate_kel_matches_controller<E: core::error::Error>(
 ) -> Result<(), ControllerError<E>> {
     validate_kel_identity(controller, verified_kel)?;
     let state = verified_kel.state();
-    if state.sn().value() != controller.committed_sn() {
+    let head_sn = SequenceNo::new(state.sn().value());
+    if head_sn != controller.committed_sn() {
         return Err(ControllerError::StaleKelHead {
             expected_sn: controller.committed_sn(),
-            actual_sn: state.sn().value(),
+            actual_sn: head_sn,
         });
     }
-    if state.latest_said() != &controller.latest_said {
+    if state.latest_said() != controller.latest_said.as_said() {
         return Err(ControllerError::KelHeadMismatch);
     }
     Ok(())
@@ -1212,7 +1228,7 @@ fn validate_last_promoted_in_kel(
     let Some(promoted) = last_promoted else {
         return Ok(());
     };
-    let Some(ev) = verified_kel.event_at(promoted.committed_sn()) else {
+    let Some(ev) = verified_kel.event_at(promoted.committed_sn().value()) else {
         return Err(ControllerError::InvalidRehydrationState);
     };
     if !matches!(
@@ -1221,7 +1237,7 @@ fn validate_last_promoted_in_kel(
     ) {
         return Err(ControllerError::InvalidRehydrationState);
     }
-    if ev.coordinate().said() != promoted.rotation_said() {
+    if ev.coordinate().said() != promoted.rotation_said().as_said() {
         return Err(ControllerError::InvalidRehydrationState);
     }
     let expected_gen = count_rotations_up_to(verified_kel, promoted.committed_sn())?;
@@ -1233,12 +1249,12 @@ fn validate_last_promoted_in_kel(
 
 fn rehydrate_idle(
     verified_kel: &VerifiedKel,
-    aid: Identifier<'static>,
-    delegator: Option<Identifier<'static>>,
+    aid: ControllerAid,
+    delegator: Option<ControllerAid>,
     last_promoted: Option<LastPromotedRotation>,
 ) -> Result<ControllerLedger, ControllerError<Infallible>> {
     let state = verified_kel.state();
-    let committed_sn = state.sn().value();
+    let committed_sn = SequenceNo::new(state.sn().value());
     let active_generation = count_rotations_up_to(verified_kel, committed_sn)?;
     let rotation_ledger = RotationLedger::from_parts(
         RotationPhase::Idle {
@@ -1254,8 +1270,8 @@ fn rehydrate_idle(
     Ok(ControllerLedger {
         aid,
         delegator,
-        latest_said: state.latest_said().clone().into_static(),
-        last_est_said: state.last_establishment().said.clone().into_static(),
+        latest_said: EventSaid::new(state.latest_said().clone().into_static()),
+        last_est_said: EventSaid::new(state.last_establishment().said.clone().into_static()),
         rotation_ledger,
         pending_rotation: None,
         last_promoted,
@@ -1264,8 +1280,8 @@ fn rehydrate_idle(
 
 fn rehydrate_prepared(
     verified_kel: &VerifiedKel,
-    aid: Identifier<'static>,
-    delegator: Option<Identifier<'static>>,
+    aid: ControllerAid,
+    delegator: Option<ControllerAid>,
     pending: PendingRotation,
     last_promoted: Option<LastPromotedRotation>,
 ) -> Result<ControllerLedger, ControllerError<Infallible>> {
@@ -1280,13 +1296,18 @@ fn rehydrate_prepared(
     if pending.kind() != expected_kind {
         return Err(ControllerError::DelegatorMismatch);
     }
-    let Some(prior_sn) = pending.next_sn().checked_sub(1) else {
+    let Some(prior_sn) = pending
+        .next_sn()
+        .value()
+        .checked_sub(1)
+        .map(SequenceNo::new)
+    else {
         return Err(ControllerError::InvalidRehydrationState);
     };
-    let Some(prior_ev) = verified_kel.event_at(prior_sn) else {
+    let Some(prior_ev) = verified_kel.event_at(prior_sn.value()) else {
         return Err(ControllerError::InvalidRehydrationState);
     };
-    if prior_ev.coordinate().said() != pending.prior_said() {
+    if prior_ev.coordinate().said() != pending.prior_said().as_said() {
         return Err(ControllerError::KelHeadMismatch);
     }
     let active_generation = count_rotations_up_to(verified_kel, prior_sn)?;
@@ -1307,7 +1328,7 @@ fn rehydrate_prepared(
     Ok(ControllerLedger {
         aid,
         delegator,
-        latest_said: prior_ev.coordinate().said().clone(),
+        latest_said: EventSaid::new(prior_ev.coordinate().said().clone()),
         last_est_said,
         rotation_ledger,
         pending_rotation: Some(pending),
@@ -1317,11 +1338,11 @@ fn rehydrate_prepared(
 
 fn count_rotations_up_to(
     verified_kel: &VerifiedKel,
-    max_sn: u128,
+    max_sn: SequenceNo,
 ) -> Result<u64, ControllerError<Infallible>> {
     let mut rotations: u64 = 0;
     for ev in verified_kel.events() {
-        if ev.coordinate().sn().value() > max_sn {
+        if ev.coordinate().sn().value() > max_sn.value() {
             break;
         }
         if matches!(
@@ -1331,7 +1352,7 @@ fn count_rotations_up_to(
             rotations = rotations
                 .checked_add(1)
                 .ok_or(ControllerError::Transition {
-                    source: crate::error::RotationTransitionError::GenerationOverflow,
+                    source: RotationTransitionError::GenerationOverflow,
                 })?;
         }
     }
@@ -1340,12 +1361,12 @@ fn count_rotations_up_to(
 
 fn latest_establishment_said_up_to(
     verified_kel: &VerifiedKel,
-    max_sn: u128,
-) -> Result<Said<'static>, ControllerError<Infallible>> {
-    let mut latest: Option<Said<'static>> = None;
+    max_sn: SequenceNo,
+) -> Result<EventSaid, ControllerError<Infallible>> {
+    let mut latest: Option<EventSaid> = None;
     for ev in verified_kel.events() {
         let sn = ev.coordinate().sn().value();
-        if sn > max_sn {
+        if sn > max_sn.value() {
             break;
         }
         if matches!(
@@ -1355,7 +1376,7 @@ fn latest_establishment_said_up_to(
                 | KeriEvent::Rotation(_)
                 | KeriEvent::DelegatedRotation(_)
         ) {
-            latest = Some(ev.coordinate().said().clone());
+            latest = Some(EventSaid::new(ev.coordinate().said().clone()));
         }
     }
     latest.ok_or(ControllerError::InvalidRehydrationState)

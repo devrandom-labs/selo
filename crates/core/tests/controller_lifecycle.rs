@@ -9,13 +9,13 @@ use keri_codec::{EventMessage, Serialize as _};
 use keri_events::{ConfigTrait, Digest, Identifier, Receipt, SigningThreshold};
 use p256::ecdsa::Signature as P256Signature;
 use selo_core::{
-    AbandonOrder, AbandonReceipt, CesrFrame, CommitmentMatch, ControllerError, ControllerLedger,
-    CustodyError, CustodyPhase, FrameValidationError, InceptionConfig, KeyAlgorithm,
-    KeyTransferability, PendingRotation, PromotionOrder, PromotionReceipt, PromotionTicket,
-    RotationCommandId, RotationCustody, RotationKind, RotationPlan, SecretSeed, SignStagedOrder,
-    Signer, SoftwareCustody, SoftwareKeyPair, StageRotationOrder, StagedKeyMaterial,
-    delegate_incept, finalize_rotation, incept, interact, pq_pre_rotation_commitment,
-    prepare_rotation, verify_pre_rotation_commitment,
+    AbandonOrder, AbandonReceipt, CesrFrame, CommitmentMatch, ControllerAid, ControllerError,
+    ControllerLedger, CustodyError, CustodyPhase, FrameValidationError, InceptionConfig,
+    KeyAlgorithm, KeyTransferability, PendingRotation, PromotionOrder, PromotionReceipt,
+    PromotionTicket, RoleIdentifierError, RotationCommandId, RotationCustody, RotationKind,
+    RotationPlan, SecretSeed, SequenceNo, SignStagedOrder, Signer, SoftwareCustody,
+    SoftwareKeyPair, StageRotationOrder, StagedKeyMaterial, delegate_incept, finalize_rotation,
+    incept, interact, pq_pre_rotation_commitment, prepare_rotation, verify_pre_rotation_commitment,
 };
 use selo_verify::{DEFAULT_CESR_FRAME_LIMITS, VerificationPolicy, Verifier};
 
@@ -72,14 +72,14 @@ fn incept_ed25519_and_secp256r1_verify_round_trip_with_blake3_512() -> TestOutco
         let incepted = incept(&custody, &cfg)?;
         let kel = verifier().verify_kel_stream(incepted.inception_frame.as_bytes())?;
 
-        assert_eq!(kel.state().prefix(), &incepted.aid);
-        assert_eq!(kel.state().latest_said(), &incepted.inception_said);
+        assert_eq!(kel.state().prefix(), incepted.aid.as_identifier());
+        assert_eq!(kel.state().latest_said(), incepted.inception_said.as_said());
         assert_eq!(kel.state().sn().value(), 0);
         assert_eq!(kel.state().next_keys().len(), 1);
         assert_eq!(kel.state().next_keys()[0].as_matter().code().as_str(), "0D");
         assert_eq!(incepted.controller.aid(), &incepted.aid);
         assert_eq!(incepted.controller.delegator(), None);
-        assert_eq!(incepted.controller.committed_sn(), 0);
+        assert_eq!(incepted.controller.committed_sn(), SequenceNo::ZERO);
         assert_eq!(incepted.controller.active_generation(), 0);
     }
     Ok(())
@@ -209,7 +209,7 @@ fn multi_rotation_algorithm_agility_witness_changes_and_reserve_key_ondex() -> T
     );
     let pending1 = prepare_rotation(&mut controller, &mut custody, &kel0, &plan1)?;
     assert_eq!(pending1.kind(), RotationKind::Direct);
-    assert_eq!(pending1.next_sn(), 1);
+    assert_eq!(pending1.next_sn(), SequenceNo::new(1));
     assert_eq!(controller.active_generation(), 0);
     assert_eq!(custody.active_generation(), 0);
 
@@ -242,7 +242,7 @@ fn multi_rotation_algorithm_agility_witness_changes_and_reserve_key_ondex() -> T
     let kel2 = verifier().verify_kel_stream(&stream)?;
     let fin2 = finalize_rotation(&mut controller, &mut custody, &kel2, cmd2)?;
     assert_eq!(fin2.active_generation, 2);
-    assert_eq!(kel2.state().prefix(), &incepted.aid);
+    assert_eq!(kel2.state().prefix(), incepted.aid.as_identifier());
     assert_eq!(
         *kel2.state().keys()[0].as_matter().code(),
         VerKeyCode::ECDSA256r1
@@ -288,11 +288,11 @@ fn delegation_lifecycle_dip_ixn_anchor_drt_and_establishment_only_anchor() -> Te
         vec![del_incept.anchor_seal.clone()],
     )?;
     // `interact` is read-only: controller has NOT optimistically mutated before KEL commit.
-    assert_eq!(root_ctrl.committed_sn(), 0);
+    assert_eq!(root_ctrl.committed_sn(), SequenceNo::ZERO);
     root_stream.extend_from_slice(anchor_ixn1.interaction_frame.as_bytes());
     let root_kel1 = verifier().verify_kel_stream(&root_stream)?;
     root_ctrl.observe_kel(&root_kel1)?;
-    assert_eq!(root_ctrl.committed_sn(), 1);
+    assert_eq!(root_ctrl.committed_sn(), SequenceNo::new(1));
     assert_eq!(root_ctrl.latest_said(), &anchor_ixn1.interaction_said);
 
     let mut del_stream = del_incept.inception_frame.as_bytes().to_vec();
@@ -452,11 +452,10 @@ fn transferability_and_blake3_512_guards_reject_invalid_inputs() -> TestOutcome 
         incept(&infra_ed, &cfg),
         Err(ControllerError::NonTransferableKey)
     ));
-    let basic_delegator = Identifier::Basic(infra_ed.basic_prefix());
-    assert!(matches!(
-        delegate_incept(basic_delegator, &dummy_next, &cfg),
-        Err(ControllerError::NonTransferableDelegator)
-    ));
+    assert_eq!(
+        ControllerAid::new(Identifier::Basic(infra_ed.basic_prefix())),
+        Err(RoleIdentifierError::NonTransferableController)
+    );
     assert!(matches!(
         SoftwareCustody::with_initial_keys(infra_ed, dummy_next, seed_from_byte(84)?),
         Err(CustodyError::NonTransferableKey)
@@ -581,7 +580,7 @@ fn custody_refuses_arbitrary_payload_signing_and_unsigned_promotion() -> TestOut
         command_id: cmd,
         aid: &icp.aid,
         prior_said: &icp.inception_said,
-        next_sn: 1,
+        next_sn: SequenceNo::new(1),
         next_key_algorithm: KeyAlgorithm::Ed25519,
     })?;
 

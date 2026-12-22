@@ -949,7 +949,7 @@ fn incepted(seed_byte: u8) -> Result<Incepted, Box<dyn std::error::Error>> {
         .verify_kel_stream(inception.inception_frame.as_bytes())?;
     Ok(Incepted {
         custody,
-        aid: inception.aid,
+        aid: inception.aid.as_identifier().clone(),
         kel,
     })
 }

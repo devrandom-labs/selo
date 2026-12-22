@@ -12,16 +12,16 @@ use cesr::crypto::digest;
 use keri_events::{Digest, Identifier};
 use proptest::prelude::*;
 use selo_core::{
-    Argon2Params, CommitmentMatch, CustodyError, ExposeSecret, InceptionConfig, KeyAlgorithm,
-    KeyTransferability, MAX_ARGON2_ITERATIONS, MAX_ARGON2_MEMORY_KIB, MAX_ARGON2_PARALLELISM,
-    MAX_CARD_INPUT_BYTES, MAX_RECOVERY_KIT_WIRE_BYTES, MAX_RECOVERY_PASSPHRASE_BYTES,
-    MIN_ARGON2_ITERATIONS, MIN_ARGON2_MEMORY_KIB, MIN_ARGON2_PARALLELISM,
-    MIN_RECOVERY_PASSPHRASE_BYTES, OpenedRecoveryKit, RECOVERY_CARD_HRP, RECOVERY_CIPHERTEXT_BYTES,
-    RECOVERY_KIT_VERSION_V1, RECOVERY_NONCE_BYTES, RECOVERY_SALT_BYTES, RECOVERY_SECRET_KEY_BYTES,
-    RECOVERY_SECRET_KEY_HRP, RecoveryCard, RecoveryError, RecoveryKit, RecoveryPassphrase,
-    RecoverySecretKey, RotationCommandId, RotationPlan, SecretBox, SecretSeed, SoftwareCustody,
-    SoftwareKeyPair, TryCryptoRng, TryRng, finalize_rotation, incept, open_recovery_kit,
-    prepare_rotation, seal_recovery_kit,
+    Argon2Params, CommitmentMatch, ControllerAid, CustodyError, ExposeSecret, InceptionConfig,
+    KeyAlgorithm, KeyTransferability, MAX_ARGON2_ITERATIONS, MAX_ARGON2_MEMORY_KIB,
+    MAX_ARGON2_PARALLELISM, MAX_CARD_INPUT_BYTES, MAX_RECOVERY_KIT_WIRE_BYTES,
+    MAX_RECOVERY_PASSPHRASE_BYTES, MIN_ARGON2_ITERATIONS, MIN_ARGON2_MEMORY_KIB,
+    MIN_ARGON2_PARALLELISM, MIN_RECOVERY_PASSPHRASE_BYTES, OpenedRecoveryKit, RECOVERY_CARD_HRP,
+    RECOVERY_CIPHERTEXT_BYTES, RECOVERY_KIT_VERSION_V1, RECOVERY_NONCE_BYTES, RECOVERY_SALT_BYTES,
+    RECOVERY_SECRET_KEY_BYTES, RECOVERY_SECRET_KEY_HRP, RecoveryCard, RecoveryError, RecoveryKit,
+    RecoveryPassphrase, RecoverySecretKey, RoleIdentifierError, RotationCommandId, RotationPlan,
+    SecretBox, SecretSeed, SoftwareCustody, SoftwareKeyPair, TryCryptoRng, TryRng,
+    finalize_rotation, incept, open_recovery_kit, prepare_rotation, seal_recovery_kit,
 };
 use selo_verify::{VerificationPolicy, Verifier};
 
@@ -69,8 +69,8 @@ impl TryRng for DeterministicRng {
 impl TryCryptoRng for DeterministicRng {}
 
 struct SharedConstrainedFixture {
-    aid: Identifier<'static>,
-    other_aid: Identifier<'static>,
+    aid: ControllerAid,
+    other_aid: ControllerAid,
     card_bech32m: String,
     secret_key_bech32m: String,
     passphrase_str: &'static str,
@@ -120,7 +120,7 @@ fn shared_fixture() -> &'static SharedConstrainedFixture {
     })
 }
 
-fn make_transferable_aid(tag: &[u8]) -> Result<Identifier<'static>, Box<dyn Error>> {
+fn make_transferable_aid(tag: &[u8]) -> Result<ControllerAid, Box<dyn Error>> {
     let mut raw = *blake3::hash(tag).as_bytes();
     let seed = SecretSeed::from_bytes(&mut raw)?;
     let custody = SoftwareCustody::from_seed(KeyAlgorithm::Ed25519, seed)?;
@@ -670,20 +670,10 @@ fn non_transferable_keypair_and_aid_are_rejected() -> TestOutcome {
         Err(RecoveryError::NonTransferableKey)
     ));
 
-    let mut rng = DeterministicRng::from_tag(b"non-xfr-seal");
-    let non_xfr_aid = make_non_transferable_aid(b"non-xfr-aid")?;
-    let card = RecoveryCard::generate(KeyAlgorithm::Ed25519, &mut rng)?;
-    let sk = RecoverySecretKey::generate(&mut rng)?;
-    let pass = make_passphrase("non-transferable-aid-check")?;
-    let seal_res = seal_recovery_kit(
-        non_xfr_aid,
-        &card,
-        &pass,
-        &sk,
-        Argon2Params::constrained(),
-        &mut rng,
+    assert_eq!(
+        ControllerAid::new(make_non_transferable_aid(b"non-xfr-aid")?),
+        Err(RoleIdentifierError::NonTransferableController)
     );
-    assert!(matches!(seal_res, Err(RecoveryError::NonTransferableAid)));
     Ok(())
 }
 

@@ -16,6 +16,7 @@ use keri_codec::{CodecError, EventMessageError, FrameError};
 use keri_events::ThresholdBitmaskError;
 
 use crate::frame::HIGH_ASSURANCE_MAX_FRAME_BYTES;
+use crate::identifiers::SequenceNo;
 use crate::xwing_keys::{XWingKeyId, XWingKeyPurpose};
 
 /// Failure constructing or validating a [`crate::CesrFrame`] or [`crate::PendingRotation`].
@@ -196,12 +197,12 @@ pub enum RotationTransitionError {
     #[error("rotation is already committed in the verified KEL and must be finalized")]
     AlreadyCommittedInKel,
     /// Requested sequence number does not equal `committed_sn + 1`.
-    #[error("expected sequence number {expected}, got {actual}")]
+    #[error("expected sequence number {expected}, got {actual} (KERI hexadecimal)")]
     SequenceMismatch {
         /// Required next sequence number.
-        expected: u128,
+        expected: SequenceNo,
         /// Supplied sequence number.
-        actual: u128,
+        actual: SequenceNo,
     },
     /// Sequence number would overflow `u128`.
     #[error("sequence number overflow")]
@@ -291,12 +292,14 @@ pub enum ControllerError<E: core::error::Error> {
     #[error("verified KEL delegator does not match controller delegator")]
     DelegatorMismatch,
     /// Verified KEL sequence number is behind or inconsistent with the controller's committed head.
-    #[error("verified KEL head sn {actual_sn} disagrees with controller sn {expected_sn}")]
+    #[error(
+        "verified KEL head sn {actual_sn} disagrees with controller sn {expected_sn} (KERI hexadecimal)"
+    )]
     StaleKelHead {
         /// Expected controller sequence number.
-        expected_sn: u128,
+        expected_sn: SequenceNo,
         /// Sequence number observed in the verified KEL.
-        actual_sn: u128,
+        actual_sn: SequenceNo,
     },
     /// Verified KEL latest SAID or establishment coordinate disagrees with controller state.
     #[error("verified KEL head SAID or establishment coordinate disagrees with controller state")]

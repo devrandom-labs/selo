@@ -8,9 +8,9 @@ use selo_core::{
     AbandonOrder, AbandonReceipt, ControllerError, ControllerLedger, CustodyError, CustodyPhase,
     InceptionConfig, KeyAlgorithm, KeyTransferability, PendingRotation, PromotionOrder,
     PromotionReceipt, PromotionTicket, RotationCommandId, RotationCustody, RotationPhase,
-    RotationPlan, RotationTransitionError, SecretSeed, SignStagedOrder, Signer, SoftwareCustody,
-    SoftwareKeyPair, StageRotationOrder, StagedKeyMaterial, abandon_rotation, finalize_rotation,
-    incept, interact, prepare_rotation,
+    RotationPlan, RotationTransitionError, SecretSeed, SequenceNo, SignStagedOrder, Signer,
+    SoftwareCustody, SoftwareKeyPair, StageRotationOrder, StagedKeyMaterial, abandon_rotation,
+    finalize_rotation, incept, interact, prepare_rotation,
 };
 use selo_verify::{VerificationPolicy, Verifier};
 
@@ -297,15 +297,15 @@ fn crash_after_kel_commit_and_crash_after_promote_both_recover_idempotently() ->
     let mut resumed_ctrl_1 =
         ControllerLedger::rehydrate(&kel1, Some(pending_reloaded.clone()), None)?;
     assert_eq!(resumed_ctrl_1.active_generation(), 0);
-    assert!(matches!(
+    assert_eq!(
         resumed_ctrl_1.rotation_phase(),
         RotationPhase::Prepared {
             active_generation: 0,
-            committed_sn: 0,
-            next_sn: 1,
-            ..
+            committed_sn: SequenceNo::ZERO,
+            command_id: cmd,
+            next_sn: SequenceNo::new(1),
         }
-    ));
+    );
 
     let fin1 = finalize_rotation(&mut resumed_ctrl_1, &mut resumed_custody_1, &kel1, cmd)?;
     assert_eq!(fin1.receipt, PromotionReceipt::Promoted);
@@ -549,9 +549,9 @@ fn finalize_observes_trailing_interactions_and_interact_refuses_prepared_state()
     let kel2 = verifier().verify_kel_stream(&stream)?;
 
     let fin = finalize_rotation(&mut ctrl, &mut custody, &kel2, cmd)?;
-    assert_eq!(fin.committed_sn, 1);
+    assert_eq!(fin.committed_sn, SequenceNo::new(1));
     assert_eq!(fin.active_generation, 1);
-    assert_eq!(ctrl.committed_sn(), 2);
+    assert_eq!(ctrl.committed_sn(), SequenceNo::new(2));
     assert_eq!(ctrl.latest_said(), &ixn.interaction_said);
 
     let cmd2 = cmd_from_byte(67)?;

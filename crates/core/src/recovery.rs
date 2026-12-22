@@ -25,7 +25,7 @@ use bech32::{Bech32, Bech32m, ByteIterExt, Fe32, Fe32IterExt, Hrp};
 use cesr::core::matter::code::DigestCode;
 use hkdf::{HkdfExtract, InvalidLength};
 use hpke::rand_core::CryptoRng;
-use keri_events::{Digest, Identifier, VerifyingKey};
+use keri_events::{Digest, VerifyingKey};
 use secrecy::{ExposeSecret, ExposeSecretMut, SecretBox};
 use selo_verify::VerifiedKel;
 use serde::{Deserialize, Deserializer, Serialize, Serializer, de};
@@ -35,6 +35,7 @@ use zeroize::{Zeroize, ZeroizeOnDrop, Zeroizing};
 
 use crate::custody::{KeyAlgorithm, KeyTransferability, SecretSeed, SoftwareKeyPair};
 use crate::error::RecoveryError;
+use crate::identifiers::ControllerAid;
 use crate::{
     CommitmentMatch, parse_blake3_512_digest_qb64, parse_identifier_qb64,
     verify_pre_rotation_commitment,
@@ -791,7 +792,7 @@ pub struct RecoveryKit {
     salt: [u8; RECOVERY_SALT_BYTES],
     nonce: [u8; RECOVERY_NONCE_BYTES],
     key_commitment: [u8; RECOVERY_KEY_COMMITMENT_BYTES],
-    aid: Identifier<'static>,
+    aid: ControllerAid,
     pre_rotation_commitment: Digest<'static>,
     ciphertext: [u8; RECOVERY_CIPHERTEXT_BYTES],
 }
@@ -857,7 +858,7 @@ impl RecoveryKit {
 
     /// Transferable Root AID bound to this recovery kit.
     #[must_use]
-    pub const fn aid(&self) -> &Identifier<'static> {
+    pub const fn aid(&self) -> &ControllerAid {
         &self.aid
     }
 
@@ -876,7 +877,7 @@ impl RecoveryKit {
     /// Encode this kit into its canonical deterministic binary wire format.
     #[must_use]
     pub fn to_wire_bytes(&self) -> Vec<u8> {
-        let aid_qb64 = identifier_to_qb64(&self.aid);
+        let aid_qb64 = self.aid.to_qb64();
         let commit_qb64 = self.pre_rotation_commitment.to_qb64();
         let aid_len = u16::try_from(aid_qb64.len()).unwrap_or(u16::MAX);
         let commit_len = u16::try_from(commit_qb64.len()).unwrap_or(u16::MAX);
@@ -990,7 +991,7 @@ impl RecoveryKit {
 ///
 /// Redacts both private key material and the unexposed pre-rotated verifying key in `Debug`.
 pub struct OpenedRecoveryKit {
-    aid: Identifier<'static>,
+    aid: ControllerAid,
     card: RecoveryCard,
 }
 
@@ -999,7 +1000,7 @@ impl ZeroizeOnDrop for OpenedRecoveryKit {}
 impl fmt::Debug for OpenedRecoveryKit {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("OpenedRecoveryKit")
-            .field("aid", &identifier_to_qb64(&self.aid))
+            .field("aid", &self.aid.to_qb64())
             .field("key_algorithm", &self.card.key_algorithm())
             .field(
                 "pre_rotation_commitment",
@@ -1012,7 +1013,7 @@ impl fmt::Debug for OpenedRecoveryKit {
 impl OpenedRecoveryKit {
     /// Authenticated Root AID bound to this recovery kit.
     #[must_use]
-    pub const fn aid(&self) -> &Identifier<'static> {
+    pub const fn aid(&self) -> &ControllerAid {
         &self.aid
     }
 
@@ -1049,7 +1050,7 @@ impl OpenedRecoveryKit {
         &self,
         verified_kel: &VerifiedKel,
     ) -> Result<CommitmentMatch, RecoveryError> {
-        if verified_kel.state().prefix() != &self.aid {
+        if verified_kel.state().prefix() != self.aid.as_identifier() {
             return Err(RecoveryError::AidMismatch);
         }
         Ok(self.card.matches_kel_next_commitments(verified_kel))
@@ -1088,19 +1089,15 @@ impl OpenedRecoveryKit {
 /// the printable/QR `secret_key` alongside the cloud ciphertext).
 ///
 /// # Errors
-/// Returns [`RecoveryError`] if `aid` is non-transferable, `rng` emits all-zero salt/nonce,
-/// or key derivation fails.
+/// Returns [`RecoveryError`] if `rng` emits all-zero salt/nonce or key derivation fails.
 pub fn seal_recovery_kit<R: CryptoRng + ?Sized>(
-    aid: Identifier<'static>,
+    aid: ControllerAid,
     card: &RecoveryCard,
     passphrase: &RecoveryPassphrase,
     secret_key: &RecoverySecretKey,
     params: Argon2Params,
     rng: &mut R,
 ) -> Result<RecoveryKit, RecoveryError> {
-    if !aid.is_transferable() {
-        return Err(RecoveryError::NonTransferableAid);
-    }
     let mut salt = [0u8; RECOVERY_SALT_BYTES];
     let mut nonce = [0u8; RECOVERY_NONCE_BYTES];
     rng.fill_bytes(&mut salt);
@@ -1159,7 +1156,7 @@ pub fn seal_recovery_kit<R: CryptoRng + ?Sized>(
 /// Returns [`RecoveryError::AidMismatch`], [`RecoveryError::DecryptionFailed`], or KDF error.
 pub fn open_recovery_kit(
     kit: &RecoveryKit,
-    expected_aid: &Identifier<'_>,
+    expected_aid: &ControllerAid,
     passphrase: &RecoveryPassphrase,
     secret_key: &RecoverySecretKey,
 ) -> Result<OpenedRecoveryKit, RecoveryError> {
@@ -1186,7 +1183,7 @@ struct RecoveryKitHeader<'a> {
     argon2_params: Argon2Params,
     salt: &'a [u8; RECOVERY_SALT_BYTES],
     nonce: &'a [u8; RECOVERY_NONCE_BYTES],
-    aid: &'a Identifier<'static>,
+    aid: &'a ControllerAid,
     pre_rotation_commitment: &'a Digest<'static>,
 }
 
@@ -1221,7 +1218,7 @@ fn derive_recovery_keys(
     let prk_guard = Zeroizing::new(prk);
     drop(argon2_out);
 
-    let aid_qb64 = identifier_to_qb64(header.aid);
+    let aid_qb64 = header.aid.to_qb64();
     let commit_qb64 = header.pre_rotation_commitment.to_qb64();
     let Ok(aid_len_u16) = u16::try_from(aid_qb64.len()) else {
         return Err(RecoveryError::MalformedKitWire);
@@ -1271,7 +1268,7 @@ fn build_aead_aad(
     header: &RecoveryKitHeader<'_>,
     key_commitment: &[u8; RECOVERY_KEY_COMMITMENT_BYTES],
 ) -> Vec<u8> {
-    let aid_qb64 = identifier_to_qb64(header.aid);
+    let aid_qb64 = header.aid.to_qb64();
     let commit_qb64 = header.pre_rotation_commitment.to_qb64();
     let aid_len = u16::try_from(aid_qb64.len()).unwrap_or(u16::MAX);
     let commit_len = u16::try_from(commit_qb64.len()).unwrap_or(u16::MAX);
@@ -1387,13 +1384,6 @@ fn verify_decrypted_recovery_card(
     Ok(card)
 }
 
-fn identifier_to_qb64(id: &Identifier<'_>) -> String {
-    match id {
-        Identifier::Basic(prefix) => prefix.as_matter().to_qb64(),
-        Identifier::SelfAddressing(said) => said.as_matter().to_qb64(),
-    }
-}
-
 fn validate_salt_and_nonce(
     salt: &[u8; RECOVERY_SALT_BYTES],
     nonce: &[u8; RECOVERY_NONCE_BYTES],
@@ -1419,14 +1409,14 @@ fn validate_kit_random_fields(
     Ok(())
 }
 
-fn parse_transferable_aid_bytes(bytes: &[u8]) -> Result<Identifier<'static>, RecoveryError> {
+fn parse_transferable_aid_bytes(bytes: &[u8]) -> Result<ControllerAid, RecoveryError> {
     let Ok(text) = core::str::from_utf8(bytes) else {
         return Err(RecoveryError::MalformedKitWire);
     };
-    let aid = parse_identifier_qb64(text).ok_or(RecoveryError::MalformedKitWire)?;
-    if !aid.is_transferable() {
+    let identifier = parse_identifier_qb64(text).ok_or(RecoveryError::MalformedKitWire)?;
+    let Ok(aid) = ControllerAid::new(identifier) else {
         return Err(RecoveryError::NonTransferableAid);
-    }
+    };
     Ok(aid)
 }
 
@@ -1705,7 +1695,6 @@ mod tests {
     use core::convert::Infallible;
 
     use hpke::rand_core::{TryCryptoRng, TryRng};
-    use keri_events::Identifier;
 
     use super::*;
     use crate::custody::SoftwareCustody;
@@ -1773,9 +1762,7 @@ mod tests {
 
     impl TryCryptoRng for ConstantRng {}
 
-    fn sample_transferable_aid(
-        tag: &[u8],
-    ) -> Result<Identifier<'static>, Box<dyn core::error::Error>> {
+    fn sample_transferable_aid(tag: &[u8]) -> Result<ControllerAid, Box<dyn core::error::Error>> {
         let mut raw = *blake3::hash(tag).as_bytes();
         let seed = SecretSeed::from_bytes(&mut raw)?;
         let custody = SoftwareCustody::from_seed(KeyAlgorithm::Ed25519, seed)?;
@@ -2164,7 +2151,7 @@ mod tests {
             ikm.extend_from_slice(secret_key.expose());
             let (_, hkdf) = hkdf::Hkdf::<Sha512>::extract(Some(kit.salt()), &ikm);
 
-            let aid_qb64 = identifier_to_qb64(kit.aid());
+            let aid_qb64 = kit.aid().to_qb64();
             let commit_qb64 = kit.pre_rotation_commitment().to_qb64();
             let mut info = Vec::new();
             info.extend_from_slice(b"selo.recovery-kit.kek.v1\0");

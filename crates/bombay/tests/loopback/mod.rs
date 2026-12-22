@@ -360,10 +360,10 @@ fn household_logs() -> Fallible<HouseholdLogs> {
 
     Ok(HouseholdLogs {
         household: Household {
-            controller: ControllerAid::new(controller.aid)?,
+            controller: controller.aid,
             controller_kel: verifier.verify_kel_stream(&controller_stream)?,
-            phone: DeviceNodeAid::new(phone.aid)?,
-            laptop: DeviceNodeAid::new(laptop.aid)?,
+            phone: phone.aid,
+            laptop: laptop.aid,
         },
         controller_stream,
         device_streams: [

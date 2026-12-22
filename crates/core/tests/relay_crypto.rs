@@ -150,7 +150,7 @@ fn incept_controller(
     let incepted = incept(&custody, &config)?;
     let verifier = Verifier::new(VerificationPolicy::standard());
     let kel = verifier.verify_kel_stream(incepted.inception_frame.as_bytes())?;
-    let aid = incepted.aid;
+    let aid = incepted.aid.as_identifier().clone();
     Ok(ControllerFixture { custody, kel, aid })
 }
 
@@ -461,7 +461,7 @@ fn round_trip_large_relay_payload_and_delegated_aid() -> TestOutcome {
     )?);
 
     let ctx = make_context(
-        &delegated.aid,
+        delegated.aid.as_identifier(),
         &recipient.aid,
         b"large-command-64k",
         WakeClass::BackgroundSync,

@@ -14,10 +14,10 @@ use keri_events::{
 };
 use selo_core::{
     AbandonOrder, AbandonReceipt, CesrFrame, ControllerError, ControllerLedger, CustodyError,
-    CustodyPhase, FrameValidationError, InceptionConfig, KelCommitProof, KeyAlgorithm,
+    CustodyPhase, EventSaid, FrameValidationError, InceptionConfig, KelCommitProof, KeyAlgorithm,
     KeyTransferability, LastPromotedRotation, LedgerPromotionRecord, PendingRotation,
     PromotionOrder, PromotionReceipt, PromotionTicket, RotationCommandId, RotationCustody,
-    RotationLedger, RotationPhase, RotationPlan, RotationTransitionError, SecretSeed,
+    RotationLedger, RotationPhase, RotationPlan, RotationTransitionError, SecretSeed, SequenceNo,
     SignStagedOrder, Signer, SoftwareCustody, SoftwareKeyPair, StageRotationOrder,
     abandon_orphaned_rotation, finalize_rotation, incept, interact, prepare_rotation,
 };
@@ -58,22 +58,22 @@ fn observe_kel_enforces_monotonic_non_establishment_advances_and_rejects_stale_o
 
     // Idempotent no-op when observed_sn == current_sn.
     ctrl.observe_kel(&kel0)?;
-    assert_eq!(ctrl.committed_sn(), 0);
+    assert_eq!(ctrl.committed_sn(), SequenceNo::new(0));
 
     // Advance by one interaction.
     let ixn1 = interact(&ctrl, &custody, &kel0, Vec::new())?;
     stream.extend_from_slice(ixn1.interaction_frame.as_bytes());
     let kel1 = verifier().verify_kel_stream(&stream)?;
     ctrl.observe_kel(&kel1)?;
-    assert_eq!(ctrl.committed_sn(), 1);
+    assert_eq!(ctrl.committed_sn(), SequenceNo::new(1));
 
     // Stale KEL (observed_sn < current_sn) must fail with StaleKelHead.
     assert!(matches!(
         ctrl.observe_kel(&kel0),
         Err(ControllerError::StaleKelHead {
-            expected_sn: 1,
-            actual_sn: 0
-        })
+            expected_sn,
+            actual_sn
+        }) if expected_sn == SequenceNo::new(1) && actual_sn == SequenceNo::new(0)
     ));
 
     // Unobserved establishment rotation must fail with KelHeadMismatch.
@@ -191,7 +191,7 @@ fn finalize_rejects_superseded_or_stale_kel_and_rehydrate_validates_last_promote
         .ok_or("missing last_promoted")?;
     assert_eq!(lp.command_id(), cmd2);
     assert_eq!(lp.promoted_generation(), 2);
-    assert_eq!(lp.committed_sn(), 2);
+    assert_eq!(lp.committed_sn(), SequenceNo::new(2));
     assert_eq!(lp.rotation_said(), pending2.rotation_said());
 
     // Idle finalize replay with stale kel1 (sn=1 < promoted.committed_sn=2) fails closed.
@@ -216,7 +216,12 @@ fn finalize_rejects_superseded_or_stale_kel_and_rehydrate_validates_last_promote
     let ixn3 = interact(&ctrl, &custody, &kel2, Vec::new())?;
     stream.extend_from_slice(ixn3.interaction_frame.as_bytes());
     let kel3 = verifier().verify_kel_stream(&stream)?;
-    let bogus_lp = LastPromotedRotation::new(cmd_from_byte(8)?, 2, 3, ixn3.interaction_said);
+    let bogus_lp = LastPromotedRotation::new(
+        cmd_from_byte(8)?,
+        2,
+        SequenceNo::new(3),
+        ixn3.interaction_said,
+    );
     assert!(matches!(
         ControllerLedger::rehydrate(&kel3, None, Some(bogus_lp)),
         Err(ControllerError::InvalidRehydrationState)
@@ -236,7 +241,12 @@ fn assert_rehydrate_prepared_and_wrong_generation(
     pending1: &PendingRotation,
     pending2: PendingRotation,
 ) -> TestOutcome {
-    let wrong_gen_lp = LastPromotedRotation::new(cmd1, 2, 1, pending1.rotation_said().clone());
+    let wrong_gen_lp = LastPromotedRotation::new(
+        cmd1,
+        2,
+        SequenceNo::new(1),
+        pending1.rotation_said().clone(),
+    );
     assert!(matches!(
         ControllerLedger::rehydrate(kel2, None, Some(wrong_gen_lp)),
         Err(ControllerError::InvalidRehydrationState)
@@ -247,12 +257,12 @@ fn assert_rehydrate_prepared_and_wrong_generation(
         Some(LastPromotedRotation::new(
             cmd1,
             1,
-            1,
+            SequenceNo::new(1),
             pending1.rotation_said().clone(),
         )),
     )?;
     assert_eq!(rehyd_prep_sn2.active_generation(), 1);
-    assert_eq!(rehyd_prep_sn2.committed_sn(), 1);
+    assert_eq!(rehyd_prep_sn2.committed_sn(), SequenceNo::new(1));
     Ok(())
 }
 
@@ -278,9 +288,9 @@ fn interact_and_prepare_validate_active_signer_key_and_kel_head() -> TestOutcome
     assert!(matches!(
         interact(&ctrl, &custody, &kel1, Vec::new()),
         Err(ControllerError::StaleKelHead {
-            expected_sn: 0,
-            actual_sn: 1
-        })
+            expected_sn,
+            actual_sn
+        }) if expected_sn == SequenceNo::new(0) && actual_sn == SequenceNo::new(1)
     ));
     assert!(matches!(
         prepare_rotation(
@@ -290,9 +300,9 @@ fn interact_and_prepare_validate_active_signer_key_and_kel_head() -> TestOutcome
             &RotationPlan::new(cmd_from_byte(14)?, KeyAlgorithm::Ed25519)
         ),
         Err(ControllerError::StaleKelHead {
-            expected_sn: 0,
-            actual_sn: 1
-        })
+            expected_sn,
+            actual_sn
+        }) if expected_sn == SequenceNo::new(0) && actual_sn == SequenceNo::new(1)
     ));
     Ok(())
 }
@@ -361,14 +371,14 @@ fn custody_domain_tags_ticket_binding_and_recovery_checkpoint_resume() -> TestOu
         command_id: cmd,
         aid: &icp_ed.aid,
         prior_said: &icp_ed.inception_said,
-        next_sn: 1,
+        next_sn: SequenceNo::new(1),
         next_key_algorithm: KeyAlgorithm::Ed25519,
     })?;
     let st_r1_same_aid = c_r1.stage_rotation(&StageRotationOrder {
         command_id: cmd,
         aid: &icp_ed.aid,
         prior_said: &icp_ed.inception_said,
-        next_sn: 1,
+        next_sn: SequenceNo::new(1),
         next_key_algorithm: KeyAlgorithm::Secp256r1,
     })?;
     assert_ne!(
@@ -382,7 +392,7 @@ fn custody_domain_tags_ticket_binding_and_recovery_checkpoint_resume() -> TestOu
         command_id: cmd,
         aid: &icp_r1.aid,
         prior_said: &icp_ed.inception_said,
-        next_sn: 1,
+        next_sn: SequenceNo::new(1),
         next_key_algorithm: KeyAlgorithm::Ed25519,
     })?;
     assert_ne!(
@@ -418,12 +428,12 @@ fn sign_staged_rotation_rejects_order_mismatches() -> TestOutcome {
         command_id: cmd,
         aid: &icp.aid,
         prior_said: &icp.inception_said,
-        next_sn: 1,
+        next_sn: SequenceNo::new(1),
         next_key_algorithm: KeyAlgorithm::Ed25519,
     })?;
     let valid_rot = RotationBuilder::new()
-        .prefix(icp.aid.clone())
-        .prior_event_said(icp.inception_said.clone())
+        .prefix(icp.aid.as_identifier().clone())
+        .prior_event_said(icp.inception_said.as_said().clone())
         .keys(vec![staged.exposed_verifying_key().clone()])
         .prior_witnesses(Vec::new())
         .sn(1)
@@ -436,7 +446,7 @@ fn sign_staged_rotation_rejects_order_mismatches() -> TestOutcome {
         custody.sign_staged_rotation(&SignStagedOrder {
             command_id: cmd_from_byte(43)?,
             aid: &icp.aid,
-            rotation_said: valid_rot.said(),
+            rotation_said: &EventSaid::new(valid_rot.said().clone()),
             payload: valid_rot.as_bytes(),
             index: 0,
             ondex: 0,
@@ -448,7 +458,7 @@ fn sign_staged_rotation_rejects_order_mismatches() -> TestOutcome {
         custody.sign_staged_rotation(&SignStagedOrder {
             command_id: cmd,
             aid: &other_icp.aid,
-            rotation_said: valid_rot.said(),
+            rotation_said: &EventSaid::new(valid_rot.said().clone()),
             payload: valid_rot.as_bytes(),
             index: 0,
             ondex: 0,
@@ -461,7 +471,7 @@ fn sign_staged_rotation_rejects_order_mismatches() -> TestOutcome {
         custody.sign_staged_rotation(&SignStagedOrder {
             command_id: cmd,
             aid: &icp.aid,
-            rotation_said: valid_rot.said(),
+            rotation_said: &EventSaid::new(valid_rot.said().clone()),
             payload: valid_rot.as_bytes(),
             index: 0,
             ondex: 0,
@@ -498,29 +508,29 @@ fn sign_staged_rotation_rejects_body_prefix_prior_and_sn_mismatches() -> TestOut
         command_id: cmd,
         aid: &icp.aid,
         prior_said: &icp.inception_said,
-        next_sn: 1,
+        next_sn: SequenceNo::new(1),
         next_key_algorithm: KeyAlgorithm::Ed25519,
     })?;
 
     let bad_prefix = RotationBuilder::new()
-        .prefix(other_icp.aid.clone())
-        .prior_event_said(icp.inception_said.clone())
+        .prefix(other_icp.aid.as_identifier().clone())
+        .prior_event_said(icp.inception_said.as_said().clone())
         .keys(vec![staged.exposed_verifying_key().clone()])
         .prior_witnesses(Vec::new())
         .sn(1)
         .next_keys(vec![staged.next_key_commitment().clone()])
         .build()?;
     let bad_prior = RotationBuilder::new()
-        .prefix(icp.aid.clone())
-        .prior_event_said(other_icp.inception_said.clone())
+        .prefix(icp.aid.as_identifier().clone())
+        .prior_event_said(other_icp.inception_said.as_said().clone())
         .keys(vec![staged.exposed_verifying_key().clone()])
         .prior_witnesses(Vec::new())
         .sn(1)
         .next_keys(vec![staged.next_key_commitment().clone()])
         .build()?;
     let bad_sn = RotationBuilder::new()
-        .prefix(icp.aid.clone())
-        .prior_event_said(icp.inception_said.clone())
+        .prefix(icp.aid.as_identifier().clone())
+        .prior_event_said(icp.inception_said.as_said().clone())
         .keys(vec![staged.exposed_verifying_key().clone()])
         .prior_witnesses(Vec::new())
         .sn(2)
@@ -531,7 +541,7 @@ fn sign_staged_rotation_rejects_body_prefix_prior_and_sn_mismatches() -> TestOut
             custody.sign_staged_rotation(&SignStagedOrder {
                 command_id: cmd,
                 aid: &icp.aid,
-                rotation_said: bad.said(),
+                rotation_said: &EventSaid::new(bad.said().clone()),
                 payload: bad.as_bytes(),
                 index: 0,
                 ondex: 0,
@@ -556,8 +566,8 @@ fn pending_rotation_rejects_weak_and_empty_next_keys() -> TestOutcome {
         &foreign_kp.verifying_key().to_qb64b(),
     )?);
     let weak_rot = RotationBuilder::new()
-        .prefix(icp.aid.clone())
-        .prior_event_said(icp.inception_said.clone())
+        .prefix(icp.aid.as_identifier().clone())
+        .prior_event_said(icp.inception_said.as_said().clone())
         .keys(vec![foreign_kp.verifying_key()])
         .prior_witnesses(Vec::new())
         .sn(1)
@@ -574,8 +584,8 @@ fn pending_rotation_rejects_weak_and_empty_next_keys() -> TestOutcome {
     ));
 
     let empty_n_rot = RotationBuilder::new()
-        .prefix(icp.aid)
-        .prior_event_said(icp.inception_said)
+        .prefix(icp.aid.as_identifier().clone())
+        .prior_event_said(icp.inception_said.as_said().clone())
         .keys(vec![foreign_kp.verifying_key()])
         .prior_witnesses(Vec::new())
         .sn(1)
@@ -606,14 +616,14 @@ fn sign_staged_promote_and_abandon_enforce_commitments_and_aid_binding() -> Test
         command_id: cmd,
         aid: &icp.aid,
         prior_said: &icp.inception_said,
-        next_sn: 1,
+        next_sn: SequenceNo::new(1),
         next_key_algorithm: KeyAlgorithm::Ed25519,
     })?;
 
     let foreign_kp = SoftwareKeyPair::from_seed(KeyAlgorithm::Ed25519, seed_from_byte(44)?)?;
     let missing_staged = RotationBuilder::new()
-        .prefix(icp.aid.clone())
-        .prior_event_said(icp.inception_said.clone())
+        .prefix(icp.aid.as_identifier().clone())
+        .prior_event_said(icp.inception_said.as_said().clone())
         .keys(vec![staged.exposed_verifying_key().clone()])
         .prior_witnesses(Vec::new())
         .sn(1)
@@ -623,7 +633,7 @@ fn sign_staged_promote_and_abandon_enforce_commitments_and_aid_binding() -> Test
         custody.sign_staged_rotation(&SignStagedOrder {
             command_id: cmd,
             aid: &icp.aid,
-            rotation_said: missing_staged.said(),
+            rotation_said: &EventSaid::new(missing_staged.said().clone()),
             payload: missing_staged.as_bytes(),
             index: 0,
             ondex: 0,
@@ -633,8 +643,8 @@ fn sign_staged_promote_and_abandon_enforce_commitments_and_aid_binding() -> Test
     ));
 
     let valid_rot = RotationBuilder::new()
-        .prefix(icp.aid.clone())
-        .prior_event_said(icp.inception_said)
+        .prefix(icp.aid.as_identifier().clone())
+        .prior_event_said(icp.inception_said.as_said().clone())
         .keys(vec![staged.exposed_verifying_key().clone()])
         .prior_witnesses(Vec::new())
         .sn(1)
@@ -643,7 +653,7 @@ fn sign_staged_promote_and_abandon_enforce_commitments_and_aid_binding() -> Test
     let _ = custody.sign_staged_rotation(&SignStagedOrder {
         command_id: cmd,
         aid: &icp.aid,
-        rotation_said: valid_rot.said(),
+        rotation_said: &EventSaid::new(valid_rot.said().clone()),
         payload: valid_rot.as_bytes(),
         index: 0,
         ondex: 0,
@@ -653,7 +663,7 @@ fn sign_staged_promote_and_abandon_enforce_commitments_and_aid_binding() -> Test
         custody.promote_rotation(&PromotionOrder {
             command_id: cmd,
             aid: &other_icp.aid,
-            rotation_said: valid_rot.said(),
+            rotation_said: &EventSaid::new(valid_rot.said().clone()),
             promotion_ticket: staged.promotion_ticket(),
         }),
         Err(CustodyError::AidMismatch)
@@ -684,12 +694,12 @@ fn custody_generation_overflow_boundaries_are_exact() -> TestOutcome {
         command_id: cmd,
         aid: &icp.aid,
         prior_said: &icp.inception_said,
-        next_sn: 1,
+        next_sn: SequenceNo::new(1),
         next_key_algorithm: KeyAlgorithm::Ed25519,
     })?;
     let rot_at_max = RotationBuilder::new()
-        .prefix(icp.aid.clone())
-        .prior_event_said(icp.inception_said.clone())
+        .prefix(icp.aid.as_identifier().clone())
+        .prior_event_said(icp.inception_said.as_said().clone())
         .keys(vec![staged_max.exposed_verifying_key().clone()])
         .prior_witnesses(Vec::new())
         .sn(1)
@@ -698,7 +708,7 @@ fn custody_generation_overflow_boundaries_are_exact() -> TestOutcome {
     let _ = cust_at_max.sign_staged_rotation(&SignStagedOrder {
         command_id: cmd,
         aid: &icp.aid,
-        rotation_said: rot_at_max.said(),
+        rotation_said: &EventSaid::new(rot_at_max.said().clone()),
         payload: rot_at_max.as_bytes(),
         index: 0,
         ondex: 0,
@@ -708,7 +718,7 @@ fn custody_generation_overflow_boundaries_are_exact() -> TestOutcome {
     let promoted = cust_at_max.promote_rotation(&PromotionOrder {
         command_id: cmd,
         aid: &icp.aid,
-        rotation_said: rot_at_max.said(),
+        rotation_said: &EventSaid::new(rot_at_max.said().clone()),
         promotion_ticket: staged_max.promotion_ticket(),
     })?;
     assert_eq!(promoted, PromotionReceipt::Promoted);
@@ -717,8 +727,8 @@ fn custody_generation_overflow_boundaries_are_exact() -> TestOutcome {
         cust_at_max.stage_rotation(&StageRotationOrder {
             command_id: cmd2,
             aid: &icp.aid,
-            prior_said: rot_at_max.said(),
-            next_sn: 2,
+            prior_said: &EventSaid::new(rot_at_max.said().clone()),
+            next_sn: SequenceNo::new(2),
             next_key_algorithm: KeyAlgorithm::Ed25519,
         }),
         Err(CustodyError::GenerationOverflow)
@@ -755,12 +765,12 @@ fn resume_staged_slot_succeeds_at_exact_max_preparable_generation() -> TestOutco
         command_id: cmd_pre,
         aid: &icp.aid,
         prior_said: &icp.inception_said,
-        next_sn: 1,
+        next_sn: SequenceNo::new(1),
         next_key_algorithm: KeyAlgorithm::Ed25519,
     })?;
     let rot_pre = RotationBuilder::new()
-        .prefix(icp.aid.clone())
-        .prior_event_said(icp.inception_said)
+        .prefix(icp.aid.as_identifier().clone())
+        .prior_event_said(icp.inception_said.as_said().clone())
         .keys(vec![st_pre.exposed_verifying_key().clone()])
         .prior_witnesses(Vec::new())
         .sn(1)
@@ -769,7 +779,7 @@ fn resume_staged_slot_succeeds_at_exact_max_preparable_generation() -> TestOutco
     let _ = cust.sign_staged_rotation(&SignStagedOrder {
         command_id: cmd_pre,
         aid: &icp.aid,
-        rotation_said: rot_pre.said(),
+        rotation_said: &EventSaid::new(rot_pre.said().clone()),
         payload: rot_pre.as_bytes(),
         index: 0,
         ondex: 0,
@@ -778,14 +788,14 @@ fn resume_staged_slot_succeeds_at_exact_max_preparable_generation() -> TestOutco
     cust.promote_rotation(&PromotionOrder {
         command_id: cmd_pre,
         aid: &icp.aid,
-        rotation_said: rot_pre.said(),
+        rotation_said: &EventSaid::new(rot_pre.said().clone()),
         promotion_ticket: st_pre.promotion_ticket(),
     })?;
     let _ = cust.stage_rotation(&StageRotationOrder {
         command_id: cmd_at_max,
         aid: &icp.aid,
-        prior_said: rot_pre.said(),
-        next_sn: 2,
+        prior_said: &EventSaid::new(rot_pre.said().clone()),
+        next_sn: SequenceNo::new(2),
         next_key_algorithm: KeyAlgorithm::Ed25519,
     })?;
     let mut exact_max_staged_cp = serde_json::to_value(cust.checkpoint())?;
@@ -810,9 +820,9 @@ fn rotation_ledger_overflow_boundaries_are_exact() -> TestOutcome {
         RotationLedger::from_parts(
             RotationPhase::Prepared {
                 active_generation: max_ok,
-                committed_sn: 0,
+                committed_sn: SequenceNo::new(0),
                 command_id: cmd,
-                next_sn: 1,
+                next_sn: SequenceNo::new(1),
             },
             None,
             None,
@@ -823,9 +833,9 @@ fn rotation_ledger_overflow_boundaries_are_exact() -> TestOutcome {
         RotationLedger::from_parts(
             RotationPhase::Prepared {
                 active_generation: first_overflow,
-                committed_sn: 0,
+                committed_sn: SequenceNo::new(0),
                 command_id: cmd,
-                next_sn: 1,
+                next_sn: SequenceNo::new(1),
             },
             None,
             None,
@@ -836,23 +846,23 @@ fn rotation_ledger_overflow_boundaries_are_exact() -> TestOutcome {
     let mut idle_at_max = RotationLedger::from_parts(
         RotationPhase::Idle {
             active_generation: max_ok,
-            committed_sn: 0,
+            committed_sn: SequenceNo::new(0),
         },
         None,
         None,
     )?;
-    let prep_max = idle_at_max.prepare(cmd, 1);
+    let prep_max = idle_at_max.prepare(cmd, SequenceNo::new(1));
     assert!(prep_max.is_ok());
 
     let mut idle_at_overflow = RotationLedger::from_parts(
         RotationPhase::Idle {
             active_generation: first_overflow,
-            committed_sn: 0,
+            committed_sn: SequenceNo::new(0),
         },
         None,
         None,
     )?;
-    let prep_over = idle_at_overflow.prepare(cmd, 1);
+    let prep_over = idle_at_overflow.prepare(cmd, SequenceNo::new(1));
     assert!(matches!(
         prep_over,
         Err(RotationTransitionError::GenerationOverflow)
@@ -867,30 +877,30 @@ fn rotation_ledger_from_parts_and_idle_replay_guards_are_exact() -> TestOutcome 
     let cmd3 = cmd_from_byte(59)?;
     let idle_g2 = RotationPhase::Idle {
         active_generation: 2,
-        committed_sn: 2,
+        committed_sn: SequenceNo::new(2),
     };
     let valid_idle = RotationLedger::from_parts(
         idle_g2,
-        Some(LedgerPromotionRecord::new(cmd, 2, 2)),
+        Some(LedgerPromotionRecord::new(cmd, 2, SequenceNo::new(2))),
         Some(cmd3),
     )?;
     let lp_rec = valid_idle.last_promoted().ok_or("missing lp_rec")?;
     assert_eq!(lp_rec.command_id(), cmd);
     assert_eq!(lp_rec.promoted_generation(), 2);
-    assert_eq!(lp_rec.committed_sn(), 2);
+    assert_eq!(lp_rec.committed_sn(), SequenceNo::new(2));
     assert_eq!(valid_idle.last_abandoned(), Some(cmd3));
     for invalid_rec in [
-        LedgerPromotionRecord::new(cmd, 0, 2),
-        LedgerPromotionRecord::new(cmd, 3, 2),
-        LedgerPromotionRecord::new(cmd, 2, 0),
-        LedgerPromotionRecord::new(cmd, 2, 3),
+        LedgerPromotionRecord::new(cmd, 0, SequenceNo::new(2)),
+        LedgerPromotionRecord::new(cmd, 3, SequenceNo::new(2)),
+        LedgerPromotionRecord::new(cmd, 2, SequenceNo::new(0)),
+        LedgerPromotionRecord::new(cmd, 2, SequenceNo::new(3)),
     ] {
         assert!(RotationLedger::from_parts(idle_g2, Some(invalid_rec), None).is_err());
     }
     assert!(matches!(
         RotationLedger::from_parts(
             idle_g2,
-            Some(LedgerPromotionRecord::new(cmd, 2, 2)),
+            Some(LedgerPromotionRecord::new(cmd, 2, SequenceNo::new(2))),
             Some(cmd),
         ),
         Err(RotationTransitionError::InvalidLedgerInvariant)
@@ -900,11 +910,11 @@ fn rotation_ledger_from_parts_and_idle_replay_guards_are_exact() -> TestOutcome 
         RotationLedger::from_parts(
             RotationPhase::Prepared {
                 active_generation: 2,
-                committed_sn: 2,
+                committed_sn: SequenceNo::new(2),
                 command_id: cmd2,
-                next_sn: 3,
+                next_sn: SequenceNo::new(3),
             },
-            Some(LedgerPromotionRecord::new(cmd, 2, 2)),
+            Some(LedgerPromotionRecord::new(cmd, 2, SequenceNo::new(2))),
             Some(cmd3),
         )
         .is_ok()
@@ -913,11 +923,11 @@ fn rotation_ledger_from_parts_and_idle_replay_guards_are_exact() -> TestOutcome 
         RotationLedger::from_parts(
             RotationPhase::Prepared {
                 active_generation: 2,
-                committed_sn: 2,
+                committed_sn: SequenceNo::new(2),
                 command_id: cmd,
-                next_sn: 3,
+                next_sn: SequenceNo::new(3),
             },
-            Some(LedgerPromotionRecord::new(cmd, 2, 2)),
+            Some(LedgerPromotionRecord::new(cmd, 2, SequenceNo::new(2))),
             None,
         ),
         Err(RotationTransitionError::InvalidLedgerInvariant)
@@ -926,9 +936,9 @@ fn rotation_ledger_from_parts_and_idle_replay_guards_are_exact() -> TestOutcome 
         RotationLedger::from_parts(
             RotationPhase::Prepared {
                 active_generation: 2,
-                committed_sn: 2,
+                committed_sn: SequenceNo::new(2),
                 command_id: cmd2,
-                next_sn: 3,
+                next_sn: SequenceNo::new(3),
             },
             None,
             Some(cmd2),
@@ -945,40 +955,45 @@ fn rotation_ledger_finalize_enforces_committed_proof_and_exact_sn() -> TestOutco
     let mut prep_ledger = RotationLedger::from_parts(
         RotationPhase::Prepared {
             active_generation: 0,
-            committed_sn: 0,
+            committed_sn: SequenceNo::new(0),
             command_id: cmd,
-            next_sn: 1,
+            next_sn: SequenceNo::new(1),
         },
         None,
         None,
     )?;
-    let fin_uncommitted = prep_ledger.finalize(cmd, 1, KelCommitProof::NotCommitted);
+    let fin_uncommitted =
+        prep_ledger.finalize(cmd, SequenceNo::new(1), KelCommitProof::NotCommitted);
     assert_eq!(
         fin_uncommitted,
         Err(RotationTransitionError::KelNotCommitted)
     );
-    let fin_wrong_sn = prep_ledger.finalize(cmd, 2, KelCommitProof::Committed);
+    let fin_wrong_sn = prep_ledger.finalize(cmd, SequenceNo::new(2), KelCommitProof::Committed);
     assert_eq!(fin_wrong_sn, Err(RotationTransitionError::KelNotCommitted));
 
     let idle_g2 = RotationPhase::Idle {
         active_generation: 2,
-        committed_sn: 2,
+        committed_sn: SequenceNo::new(2),
     };
-    let mut idle_promoted =
-        RotationLedger::from_parts(idle_g2, Some(LedgerPromotionRecord::new(cmd, 2, 2)), None)?;
+    let mut idle_promoted = RotationLedger::from_parts(
+        idle_g2,
+        Some(LedgerPromotionRecord::new(cmd, 2, SequenceNo::new(2))),
+        None,
+    )?;
     assert_eq!(idle_promoted.last_abandoned(), None);
-    let idle_uncommitted = idle_promoted.finalize(cmd, 2, KelCommitProof::NotCommitted);
+    let idle_uncommitted =
+        idle_promoted.finalize(cmd, SequenceNo::new(2), KelCommitProof::NotCommitted);
     assert_eq!(
         idle_uncommitted,
         Err(RotationTransitionError::KelNotCommitted)
     );
-    let idle_stale = idle_promoted.finalize(cmd, 1, KelCommitProof::Committed);
+    let idle_stale = idle_promoted.finalize(cmd, SequenceNo::new(1), KelCommitProof::Committed);
     assert_eq!(idle_stale, Err(RotationTransitionError::KelNotCommitted));
-    let idle_ok = idle_promoted.finalize(cmd, 2, KelCommitProof::Committed);
+    let idle_ok = idle_promoted.finalize(cmd, SequenceNo::new(2), KelCommitProof::Committed);
     assert_eq!(idle_ok, Ok(PromotionReceipt::AlreadyPromoted));
-    let idle_later = idle_promoted.finalize(cmd, 5, KelCommitProof::Committed);
+    let idle_later = idle_promoted.finalize(cmd, SequenceNo::new(5), KelCommitProof::Committed);
     assert_eq!(idle_later, Ok(PromotionReceipt::AlreadyPromoted));
-    let idle_other = idle_promoted.finalize(cmd2, 2, KelCommitProof::Committed);
+    let idle_other = idle_promoted.finalize(cmd2, SequenceNo::new(2), KelCommitProof::Committed);
     assert_eq!(idle_other, Err(RotationTransitionError::NoPendingRotation));
     Ok(())
 }
@@ -992,12 +1007,12 @@ fn sign_staged_failure_does_not_latch_and_ondex_conflict_is_rejected() -> TestOu
         command_id: cmd,
         aid: &icp.aid,
         prior_said: &icp.inception_said,
-        next_sn: 1,
+        next_sn: SequenceNo::new(1),
         next_key_algorithm: KeyAlgorithm::Ed25519,
     })?;
     let valid_rot = RotationBuilder::new()
-        .prefix(icp.aid.clone())
-        .prior_event_said(icp.inception_said)
+        .prefix(icp.aid.as_identifier().clone())
+        .prior_event_said(icp.inception_said.as_said().clone())
         .keys(vec![staged.exposed_verifying_key().clone()])
         .prior_witnesses(Vec::new())
         .sn(1)
@@ -1008,7 +1023,7 @@ fn sign_staged_failure_does_not_latch_and_ondex_conflict_is_rejected() -> TestOu
     let bad_sign = custody.sign_staged_rotation(&SignStagedOrder {
         command_id: cmd,
         aid: &icp.aid,
-        rotation_said: valid_rot.said(),
+        rotation_said: &EventSaid::new(valid_rot.said().clone()),
         payload: valid_rot.as_bytes(),
         index: 0,
         ondex: 4096,
@@ -1021,7 +1036,7 @@ fn sign_staged_failure_does_not_latch_and_ondex_conflict_is_rejected() -> TestOu
     let prem_promote = custody.promote_rotation(&PromotionOrder {
         command_id: cmd,
         aid: &icp.aid,
-        rotation_said: valid_rot.said(),
+        rotation_said: &EventSaid::new(valid_rot.said().clone()),
         promotion_ticket: staged.promotion_ticket(),
     });
     assert!(matches!(prem_promote, Err(CustodyError::RotationNotSigned)));
@@ -1030,7 +1045,7 @@ fn sign_staged_failure_does_not_latch_and_ondex_conflict_is_rejected() -> TestOu
     let _ = custody.sign_staged_rotation(&SignStagedOrder {
         command_id: cmd,
         aid: &icp.aid,
-        rotation_said: valid_rot.said(),
+        rotation_said: &EventSaid::new(valid_rot.said().clone()),
         payload: valid_rot.as_bytes(),
         index: 0,
         ondex: 0,
@@ -1041,7 +1056,7 @@ fn sign_staged_failure_does_not_latch_and_ondex_conflict_is_rejected() -> TestOu
     let conflict_ondex = custody.sign_staged_rotation(&SignStagedOrder {
         command_id: cmd,
         aid: &icp.aid,
-        rotation_said: valid_rot.said(),
+        rotation_said: &EventSaid::new(valid_rot.said().clone()),
         payload: valid_rot.as_bytes(),
         index: 0,
         ondex: 1,
@@ -1072,10 +1087,10 @@ fn pending_rotation_rejects_sn_zero_and_non_transferable_prefix_or_keys() -> Tes
 
     // 1. Canonical signed `rot` with `sn == 0` must fail closed (`ZeroRotationSequence`).
     let sn_zero_ev = KeriEvent::Rotation(RotationEvent::new(RotationFields {
-        prefix: icp.aid.clone(),
+        prefix: icp.aid.as_identifier().clone(),
         sn: Number::new(0),
-        said: icp.inception_said.clone(),
-        prior_event_said: icp.inception_said.clone(),
+        said: icp.inception_said.as_said().clone(),
+        prior_event_said: icp.inception_said.as_said().clone(),
         keys: vec![trans_kp.verifying_key()],
         threshold: SigningThreshold::Simple(1),
         next_keys: vec![next_kp.pre_rotation_commitment()?],
@@ -1100,7 +1115,7 @@ fn pending_rotation_rejects_sn_zero_and_non_transferable_prefix_or_keys() -> Tes
     // 2. Canonical signed `rot` with non-transferable prefix (`B...`) must fail closed.
     let nt_prefix_rot = RotationBuilder::new()
         .prefix(Identifier::Basic(nontrans_kp.basic_prefix()))
-        .prior_event_said(icp.inception_said.clone())
+        .prior_event_said(icp.inception_said.as_said().clone())
         .keys(vec![trans_kp.verifying_key()])
         .prior_witnesses(Vec::new())
         .sn(1)
@@ -1118,8 +1133,8 @@ fn pending_rotation_rejects_sn_zero_and_non_transferable_prefix_or_keys() -> Tes
 
     // 3. Canonical signed `rot` with non-transferable verifying key in `k` must fail closed.
     let nt_key_rot = RotationBuilder::new()
-        .prefix(icp.aid)
-        .prior_event_said(icp.inception_said)
+        .prefix(icp.aid.as_identifier().clone())
+        .prior_event_said(icp.inception_said.as_said().clone())
         .keys(vec![nontrans_kp.verifying_key()])
         .prior_witnesses(Vec::new())
         .sn(1)
@@ -1201,7 +1216,7 @@ fn abandon_orphaned_rotation_recovers_staged_custody_and_refuses_committed_kel()
         .ok_or("expected staged target")?;
     assert_eq!(target.command_id(), cmd);
     assert_eq!(target.aid(), ctrl.aid());
-    assert_eq!(target.next_sn(), 1);
+    assert_eq!(target.next_sn(), SequenceNo::new(1));
 
     // Refuses when KEL already committed sn=1.
     let mut committed_stream = stream;
@@ -1246,7 +1261,7 @@ fn abandon_orphaned_rotation_recovers_staged_custody_and_refuses_committed_kel()
     let target_sn2 = custody
         .staged_abandon_target()
         .ok_or("expected sn=2 staged target")?;
-    assert_eq!(target_sn2.next_sn(), 2);
+    assert_eq!(target_sn2.next_sn(), SequenceNo::new(2));
     let _ = abandon_orphaned_rotation(&ctrl_sn1, &mut custody, &kel_ixn, &target_sn2)?;
     Ok(())
 }
@@ -1426,12 +1441,12 @@ fn resume_with_external_key_rejects_algorithm_or_verkey_mismatch() -> TestOutcom
         command_id: cmd,
         aid: &icp.aid,
         prior_said: &icp.inception_said,
-        next_sn: 1,
+        next_sn: SequenceNo::new(1),
         next_key_algorithm: KeyAlgorithm::Ed25519,
     })?;
     let rot = RotationBuilder::new()
-        .prefix(icp.aid.clone())
-        .prior_event_said(icp.inception_said)
+        .prefix(icp.aid.as_identifier().clone())
+        .prior_event_said(icp.inception_said.as_said().clone())
         .keys(vec![staged.exposed_verifying_key().clone()])
         .prior_witnesses(Vec::new())
         .sn(1)
@@ -1440,7 +1455,7 @@ fn resume_with_external_key_rejects_algorithm_or_verkey_mismatch() -> TestOutcom
     let _ = rec.sign_staged_rotation(&SignStagedOrder {
         command_id: cmd,
         aid: &icp.aid,
-        rotation_said: rot.said(),
+        rotation_said: &EventSaid::new(rot.said().clone()),
         payload: rot.as_bytes(),
         index: 0,
         ondex: 0,
@@ -1449,7 +1464,7 @@ fn resume_with_external_key_rejects_algorithm_or_verkey_mismatch() -> TestOutcom
     let _ = rec.promote_rotation(&PromotionOrder {
         command_id: cmd,
         aid: &icp.aid,
-        rotation_said: rot.said(),
+        rotation_said: &EventSaid::new(rot.said().clone()),
         promotion_ticket: staged.promotion_ticket(),
     })?;
 
