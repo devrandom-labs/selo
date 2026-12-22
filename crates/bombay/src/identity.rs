@@ -15,14 +15,16 @@ use bombay::ports::identity::{
     VerificationEpoch, VerificationFailure, VerificationInput,
 };
 use bombay::remote::{MeshIdentity, Network, OwnedResponderAuthority, json};
-use cesr::crypto::{DigestError, VerificationError, verify};
-use keri::{Authority, Rejection};
-use keri_events::{BasicPrefix, SigningThresholdError};
+use cesr::crypto::verify;
+use keri::Authority;
+use keri_events::BasicPrefix;
 use selo_core::{InfraNodeAid, RoleIdentifierError, Signer};
 
 use crate::delegation::DelegationSource;
-use crate::key_directory::{InfraTrustStatus, KeyDirectory, KeyLookupError, TopicAuthorityStatus};
+use crate::identity_error::SeloIdentityError;
+use crate::key_directory::{InfraTrustStatus, KeyDirectory, TopicAuthorityStatus};
 use crate::mesh_aid::{PrincipalRole, infra_mesh_node, principal_role};
+use crate::mesh_authority::MeshAuthority;
 use crate::proof_checks::{
     build_envelope_body, clamp_expires_at, invalid_proof, map_key_lookup_failure, required_signer,
     validate_context, validate_infra_verkey_code, validate_signer_for_aid,
@@ -34,7 +36,7 @@ use crate::proof_wire::{
     delegation_grant_view_transcript, encode_proof_envelope, proof_signing_transcript,
     sign_canonical_transcript,
 };
-use crate::topics::authorize_topic_subscriber;
+use crate::topics::{TopicPublisherStanding, authorize_topic_subscriber, topic_publisher_standing};
 
 /// Bootstrap an infrastructure [`InfraNodeAid`] from a non-transferable [`Signer`].
 ///
@@ -56,7 +58,9 @@ where
     InfraNodeAid::new(BasicPrefix::from_matter(verifying_key.as_matter().clone())).map_err(
         |source| match source {
             RoleIdentifierError::TransferableInfraPrefix => SeloIdentityError::UnsupportedInfraKey,
-            RoleIdentifierError::Malformed => SeloIdentityError::InvalidIdentifier,
+            RoleIdentifierError::Malformed
+            | RoleIdentifierError::NonTransferableController
+            | RoleIdentifierError::DeviceNotSelfAddressing => SeloIdentityError::InvalidIdentifier,
         },
     )
 }
@@ -74,170 +78,6 @@ pub fn verify_deployment_roots(
         return Err(SeloIdentityError::UntrustedDeploymentRoot);
     }
     Ok(())
-}
-
-/// Authoritative error returned by [`SeloIdentityProvider`] and [`SeloMeshIdentity`].
-#[derive(Debug, thiserror::Error)]
-pub enum SeloIdentityError {
-    /// Infrastructure `NodeAid` is transferable or outside `Ed25519N | ECDSA256r1N`.
-    #[error("infrastructure NodeAid must use Ed25519N (B...) or ECDSA256r1N (1AAI...)")]
-    UnsupportedInfraKey,
-    /// Transferable signer key uses an unsupported algorithm or non-transferable code.
-    #[error("transferable signer must use Ed25519 (D...) or ECDSA256r1 (1AAJ...)")]
-    UnsupportedTransferableKey,
-    /// Identifier encoding is malformed or non-canonical.
-    #[error("invalid identifier encoding")]
-    InvalidIdentifier,
-    /// Configured signer key does not match a non-transferable basic-prefix AID.
-    #[error("signer verifying key does not match configured non-transferable AID")]
-    SignerKeyMismatch,
-    /// Infrastructure `NodeAid` is not pinned in `trusted_infra_roots`.
-    #[error("infrastructure NodeAid is not trusted by trusted_infra_roots")]
-    UntrustedDeploymentRoot,
-    /// Custody signer backend returned an error.
-    #[error("signer backend failed: {source}")]
-    SignerFailed {
-        /// Underlying signer error.
-        #[source]
-        source: Box<dyn std::error::Error + Send + Sync + 'static>,
-    },
-    /// CESR digest computation failed.
-    #[error("cryptographic digest computation failed: {source}")]
-    DigestFailed {
-        /// Underlying digest error.
-        #[source]
-        source: DigestError,
-    },
-    /// Proof wire decoding failed.
-    #[error("proof wire decoding failed: {reason}")]
-    WireDecode {
-        /// Specific decoding failure reason.
-        reason: String,
-    },
-    /// Payload or encoded proof exceeded size limits.
-    #[error("proof exceeds maximum allowed size")]
-    SizeLimit,
-    /// Encoded proof contained trailing bytes after the envelope.
-    #[error("proof contains trailing bytes")]
-    TrailingBytes,
-    /// Proof signer does not match the required role for the subject.
-    #[error("proof signer does not match expected role")]
-    SignerRoleMismatch,
-    /// Signature framing is non-canonical for the signer class or algorithm.
-    #[error("signature framing is non-canonical for signer class")]
-    NonCanonicalSignature,
-    /// ECDSA P-256 signature used high-$S$.
-    #[error("ECDSA P-256 signature must use canonical low-S")]
-    HighSNotAllowed,
-    /// CESR single-signature verification failed.
-    #[error("signature verification failed: {source}")]
-    SignatureVerification {
-        /// Underlying verification error.
-        #[source]
-        source: VerificationError,
-    },
-    /// KERI threshold verification failed.
-    #[error("threshold verification failed: {source}")]
-    ThresholdVerification {
-        /// Underlying `keri-rs` rejection.
-        #[source]
-        source: Rejection,
-    },
-    /// Malformed signing threshold (`well_formed()` rejected).
-    #[error("malformed signing threshold: {source}")]
-    MalformedThreshold {
-        /// Underlying threshold error.
-        #[source]
-        source: SigningThresholdError,
-    },
-    /// Delegation chain structure failed Bombay validation.
-    #[error("delegation chain is structurally invalid: {refusal:?}")]
-    InvalidDelegation {
-        /// Bombay `GrantRefusal`.
-        refusal: GrantRefusal,
-    },
-    /// Delegation source failed to supply grants.
-    #[error("delegation source failed: {reason}")]
-    DelegationUnavailable {
-        /// Human-readable cause.
-        reason: String,
-    },
-    /// Proof epoch mismatch or exclusive expiry reached.
-    #[error("proof epoch or expiry is stale")]
-    ProofStale,
-    /// Authority clock overflowed while computing proof expiry.
-    #[error("authority clock overflow when computing proof expiry")]
-    ClockOverflow,
-    /// `Forward` proof lacked valid non-empty forwarding provenance.
-    #[error("forward proof requires valid non-empty forwarding provenance: {refusal:?}")]
-    InvalidForwardingProvenance {
-        /// Typed Bombay forwarding refusal.
-        refusal: ForwardingRefusal,
-    },
-    /// `TopicPublicationBinding.sequence` was `u64::MAX`.
-    #[error("topic publication sequence u64::MAX is forbidden")]
-    InvalidTopicSequence,
-    /// Key directory resolution failed.
-    #[error("key directory lookup failed: {source}")]
-    KeyLookup {
-        /// Underlying lookup error.
-        #[source]
-        source: KeyLookupError,
-    },
-}
-
-/// Live hosting, inbound delegation, forwarding, and topic authority backing [`SeloMeshIdentity`].
-///
-/// Every default hook fails closed (`None`, `AuthorizationDenial::Forbidden`,
-/// `ForwardingRefusal::PolicyDenied`, `AuthorizationRefusal::Hosting`).
-pub trait MeshAuthority: Send + Sync + 'static {
-    /// Caller-side live hosting authority for verifying replies (`None` refuses pre-send).
-    fn responder_authority(&self, request: &RequestBinding) -> Option<OwnedResponderAuthority>;
-
-    /// Server-side inbound request authorization evaluated after cryptographic & freshness checks.
-    ///
-    /// # Errors
-    /// Returns [`AuthorizationDenial`] to refuse execution.
-    fn authorize_inbound(
-        &self,
-        claims: &EvidenceClaims,
-        request: &RequestBinding,
-    ) -> Result<(), AuthorizationDenial>;
-
-    /// Server-side inbound topic publication authorization (default fails closed).
-    ///
-    /// # Errors
-    /// Returns [`AuthorizationDenial`] to drop the publication.
-    fn authorize_inbound_publication(
-        &self,
-        _claims: &EvidenceClaims,
-        _binding: &TopicPublicationBinding,
-    ) -> Result<(), AuthorizationDenial> {
-        Err(AuthorizationDenial::Forbidden)
-    }
-
-    /// Gateway forwarding policy check (default fails closed with `PolicyDenied`).
-    ///
-    /// # Errors
-    /// Returns [`ForwardingRefusal`] to drop the relay.
-    fn authorize_forwarding(
-        &self,
-        _claims: &EvidenceClaims,
-        _request: &RequestBinding,
-    ) -> Result<(), ForwardingRefusal> {
-        Err(ForwardingRefusal::PolicyDenied)
-    }
-
-    /// Local topic publish/subscribe authorization (default fails closed).
-    ///
-    /// # Errors
-    /// Returns [`AuthorizationRefusal`] to refuse the topic handle.
-    fn authorize_topic(
-        &self,
-        _request: &TopicAuthorityRequest,
-    ) -> Result<(), AuthorizationRefusal> {
-        Err(AuthorizationRefusal::Hosting)
-    }
 }
 
 /// Pure cryptographic Bombay [`IdentityPort`] reporting [`IdentityAssurance::Cryptographic`].
@@ -476,21 +316,7 @@ where
                         SeloIdentityError::ProofStale,
                     )));
                 }
-                match self
-                    .directory
-                    .topic_authority(&binding)
-                    .map_err(map_key_lookup_failure)?
-                {
-                    TopicAuthorityStatus::Active => ProofEvidence::TopicPublication(binding),
-                    TopicAuthorityStatus::Expired => {
-                        return Err(VerificationFailure::Stale(Some(
-                            SeloIdentityError::ProofStale,
-                        )));
-                    }
-                    TopicAuthorityStatus::Denied => {
-                        return Err(VerificationFailure::Invalid(InvalidEvidence::Binding));
-                    }
-                }
+                self.verify_topic_publication(binding)?
             }
         };
         if proof_epoch != current_epoch || current_time >= effective_expires {
@@ -499,6 +325,32 @@ where
             )));
         }
         Ok(evidence)
+    }
+
+    /// Admit a fresh publication whose publisher may publish on its topic and whose binding
+    /// the directory backs with a live grant.
+    fn verify_topic_publication(
+        &self,
+        binding: TopicPublicationBinding,
+    ) -> Result<ProofEvidence, VerificationFailure<SeloIdentityError>> {
+        if topic_publisher_standing(&self.directory, &binding).map_err(map_key_lookup_failure)?
+            == TopicPublisherStanding::Refused
+        {
+            return Err(VerificationFailure::Invalid(InvalidEvidence::Binding));
+        }
+        match self
+            .directory
+            .topic_authority(&binding)
+            .map_err(map_key_lookup_failure)?
+        {
+            TopicAuthorityStatus::Active => Ok(ProofEvidence::TopicPublication(binding)),
+            TopicAuthorityStatus::Expired => Err(VerificationFailure::Stale(Some(
+                SeloIdentityError::ProofStale,
+            ))),
+            TopicAuthorityStatus::Denied => {
+                Err(VerificationFailure::Invalid(InvalidEvidence::Binding))
+            }
+        }
     }
 
     fn verify_delegation_chain(
@@ -600,8 +452,9 @@ pub struct SeloMeshConfig {
     pub proof_ttl_ticks: NonZeroU64,
     /// Wire size and JSON depth bounds enforced on mesh messages.
     ///
-    /// Selo nodes use [`crate::HIGH_ASSURANCE_MESH_WIRE_LIMITS`]; any configuration
-    /// whose proof or input bound exceeds it is refused at construction.
+    /// Selo nodes use [`crate::HIGH_ASSURANCE_MESH_WIRE_LIMITS`]. Construction refuses any
+    /// limit above that profile, and any limit too small for a full frame batch, the largest
+    /// proof envelope, or a maximum-size push teaser.
     pub wire_limits: json::Limits,
 }
 
@@ -693,14 +546,49 @@ where
         &self.provider
     }
 
-    fn claims_are_fresh(&self, claims: &EvidenceClaims) -> bool {
-        let Ok(epoch) = self.provider.directory.current_epoch() else {
-            return false;
+    /// The directory's current time, when `claims` belong to its current epoch and are
+    /// unexpired at that time.
+    fn fresh_at(&self, claims: &EvidenceClaims) -> Option<AuthorityTime> {
+        let epoch = self.provider.directory.current_epoch().ok()?;
+        let now = self.provider.directory.current_time().ok()?;
+        (claims.epoch == epoch && now < claims.expires_at).then_some(now)
+    }
+
+    /// The time at which `claims` are this deployment's fresh proof of exactly `request`.
+    fn request_claims_fresh_at(
+        &self,
+        claims: &EvidenceClaims,
+        request: &RequestBinding,
+    ) -> Option<AuthorityTime> {
+        if request.deployment != self.config.deployment
+            || claims.subject() != ProofSubject::Request(request)
+        {
+            return None;
+        }
+        self.fresh_at(claims)
+    }
+
+    /// Check the request's verified delegation at `now`: the leaf grant names the exact
+    /// operation, the chain descends from the configured root, and every issuer is live at
+    /// the revision its grant was issued under and unexpired.
+    ///
+    /// `SeloIdentityProvider::verify` proves each grant's signature and the chain's shape;
+    /// what the chain permits right now is decided here, on every inbound and forwarded
+    /// request, so no [`MeshAuthority`] has to repeat it.
+    fn authorize_delegation(
+        &self,
+        claims: &EvidenceClaims,
+        request: &RequestBinding,
+        now: AuthorityTime,
+    ) -> Result<(), GrantRefusal> {
+        let ProofEvidence::Request { delegation, .. } = &claims.proof else {
+            return Err(GrantRefusal::Empty);
         };
-        let Ok(now) = self.provider.directory.current_time() else {
-            return false;
-        };
-        claims.epoch == epoch && now < claims.expires_at
+        let authority = self
+            .authority
+            .delegation_authority(request)
+            .ok_or(GrantRefusal::UnknownIssuer)?;
+        authority.authorize(delegation, request, now)
     }
 }
 
@@ -774,10 +662,11 @@ where
         claims: &EvidenceClaims,
         request: &RequestBinding,
     ) -> Result<(), AuthorizationDenial> {
-        if request.deployment != self.config.deployment
-            || claims.subject() != ProofSubject::Request(request)
-            || !self.claims_are_fresh(claims)
-        {
+        let Some(now) = self.request_claims_fresh_at(claims, request) else {
+            return Err(AuthorizationDenial::Forbidden);
+        };
+        // The caller's denial is bounded to `Forbidden`, so the grant refusal stays local.
+        if self.authorize_delegation(claims, request, now).is_err() {
             return Err(AuthorizationDenial::Forbidden);
         }
         self.authority.authorize_inbound(claims, request)
@@ -788,18 +677,20 @@ where
         claims: &EvidenceClaims,
         request: &RequestBinding,
     ) -> Result<(), ForwardingRefusal> {
-        if request.deployment != self.config.deployment
-            || claims.subject() != ProofSubject::Request(request)
-            || !self.claims_are_fresh(claims)
-        {
+        let Some(now) = self.request_claims_fresh_at(claims, request) else {
             return Err(ForwardingRefusal::PolicyDenied);
-        }
+        };
         let Some(provenance) = &request.forwarding else {
             return Err(ForwardingRefusal::Empty);
         };
         provenance.validate_for_request(request, ForwardingLimits::two_hop())?;
         if provenance.first_hop().gateway != self.node_aid {
             return Err(ForwardingRefusal::UnexpectedGateway);
+        }
+        // A gateway relays only what the target could accept, and `ForwardingRefusal` has no
+        // variant for a grant refusal.
+        if self.authorize_delegation(claims, request, now).is_err() {
+            return Err(ForwardingRefusal::PolicyDenied);
         }
         self.authority.authorize_forwarding(claims, request)
     }
@@ -841,7 +732,8 @@ where
         subscriber: &CallerSession,
         topic: &TopicName,
     ) -> Result<(), AuthorizationDenial> {
-        authorize_topic_subscriber(&self.provider.directory, subscriber, topic)
+        authorize_topic_subscriber(&self.provider.directory, subscriber, topic)?;
+        self.authority.authorize_topic_subscribe(subscriber, topic)
     }
 
     fn authorize_inbound_publication(
@@ -851,8 +743,15 @@ where
     ) -> Result<(), AuthorizationDenial> {
         if binding.deployment != self.config.deployment
             || claims.subject() != ProofSubject::TopicPublication(binding)
-            || !self.claims_are_fresh(claims)
+            || self.fresh_at(claims).is_none()
         {
+            return Err(AuthorizationDenial::Forbidden);
+        }
+        // Trust is re-read here: a publisher unpinned after its proof verified is refused.
+        if !matches!(
+            topic_publisher_standing(&self.provider.directory, binding),
+            Ok(TopicPublisherStanding::Admitted)
+        ) {
             return Err(AuthorizationDenial::Forbidden);
         }
         self.authority

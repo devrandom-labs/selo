@@ -3834,7 +3834,6 @@ dependencies = [
  "bytes",
  "cesr-rs 0.13.0",
  "ciborium",
- "keri-codec",
  "keri-events 0.7.0",
  "keri-rs",
  "p256",

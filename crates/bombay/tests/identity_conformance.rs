@@ -19,7 +19,7 @@ use bombay::ports::identity::{
     VerificationEpoch, VerificationFailure, VerificationInput,
 };
 use bombay::remote::{
-    ConnectionEndpoints, CredentialSource, DEFAULT_MESH_WIRE_LIMITS, MeshIdentity, Network,
+    ConnectionEndpoints, CredentialSource, HIGH_ASSURANCE_MESH_WIRE_LIMITS, MeshIdentity, Network,
     OwnedResponderAuthority, json,
 };
 use bombay::testing::conformance::identity::{
@@ -35,11 +35,11 @@ use cesr::crypto::{Ed25519, KeyPair, Secp256k1};
 use keri_events::{BasicPrefix, Identifier, SigningThreshold};
 use p256::ecdsa::Signature as P256Signature;
 use selo_bombay::{
-    DelegationSource, InfraTrustStatus, KeyDirectory, KeyLookupError, MAX_PROOF_ENVELOPE_BYTES,
-    MAX_PROTECTED_BYTES, MeshAuthority, ProofEnvelope, ProofEnvelopeBody, ProofSignature,
-    ResolvedKeyAuthority, SeloIdentityError, SeloIdentityProvider, SeloMeshConfig,
+    DelegationAuthority, DelegationSource, InfraTrustStatus, KeyDirectory, KeyLookupError,
+    MAX_PROOF_ENVELOPE_BYTES, MAX_PROTECTED_BYTES, MeshAuthority, ProofEnvelope, ProofEnvelopeBody,
+    ProofSignature, ResolvedKeyAuthority, SeloIdentityError, SeloIdentityProvider, SeloMeshConfig,
     SeloMeshIdentity, SignedDelegationGrant, StaticDelegationSource, TopicAuthorityStatus,
-    TopicPublicationGrant, VerifiedKelDirectory, bootstrap_infra_node_aid,
+    TopicPublicationGrant, VerifiedKelDirectory, WireLimit, bootstrap_infra_node_aid,
     controller_mesh_principal, decode_proof_envelope, encode_proof_envelope, infra_mesh_node,
     infra_node_aid, proof_signing_transcript, verify_deployment_roots,
 };
@@ -101,7 +101,7 @@ fn make_basic_aid(keypair: &SoftwareKeyPair) -> Result<PrincipalAid, Box<dyn std
         Identifier::Basic(BasicPrefix::from_matter(
             vk.as_matter().clone().into_static(),
         )),
-    ))?)
+    )?)?)
 }
 
 fn make_single_authority(
@@ -679,16 +679,40 @@ impl IdentityFixture for SeloConformanceFixture {
     }
 }
 
+#[derive(Clone, Copy)]
+enum InboundPolicy {
+    Admit,
+    Refuse,
+}
+
+/// The delegation root and live issuer state a test deployment reports for every request.
+struct RootedDelegation {
+    deployment: DeploymentId,
+    issuer: PrincipalAid,
+    scopes: BTreeSet<RequestScope>,
+    issuers: BTreeMap<PrincipalAid, IssuerAuthority>,
+}
+
+impl RootedDelegation {
+    /// The conformance fixture's root: its controller delegates `permitted`'s scope, and both
+    /// the controller and the broker are active at the revisions their grants name.
+    fn conformance(permitted: &RequestBinding) -> Self {
+        Self {
+            deployment: permitted.deployment.clone(),
+            issuer: permitted.scope.actor.controller.clone(),
+            scopes: BTreeSet::from([permitted.scope.clone()]),
+            issuers: active_issuers(&permitted.scope.actor.controller, &permitted.grant_issuer),
+        }
+    }
+}
+
 struct TestMeshAuthority {
-    allow_responder: bool,
-    allow_inbound: bool,
+    inbound: InboundPolicy,
+    delegation: Option<RootedDelegation>,
 }
 
 impl MeshAuthority for TestMeshAuthority {
     fn responder_authority(&self, request: &RequestBinding) -> Option<OwnedResponderAuthority> {
-        if !self.allow_responder {
-            return None;
-        }
         Some(OwnedResponderAuthority {
             hosting: HostingGrant {
                 deployment: request.deployment.clone(),
@@ -706,15 +730,40 @@ impl MeshAuthority for TestMeshAuthority {
         })
     }
 
+    fn delegation_authority(&self, _request: &RequestBinding) -> Option<DelegationAuthority> {
+        self.delegation
+            .as_ref()
+            .map(|delegation| DelegationAuthority {
+                root: DelegationRoot {
+                    deployment: delegation.deployment.clone(),
+                    issuer: delegation.issuer.clone(),
+                    expires_at: GRANT_EXPIRY,
+                    depth: DelegationDepth::Exactly(TWO),
+                    scopes: delegation.scopes.clone(),
+                },
+                issuers: delegation.issuers.clone(),
+            })
+    }
+
     fn authorize_inbound(
         &self,
         _claims: &EvidenceClaims,
         _request: &RequestBinding,
     ) -> Result<(), AuthorizationDenial> {
-        if self.allow_inbound {
-            Ok(())
-        } else {
-            Err(AuthorizationDenial::Forbidden)
+        match self.inbound {
+            InboundPolicy::Admit => Ok(()),
+            InboundPolicy::Refuse => Err(AuthorizationDenial::Forbidden),
+        }
+    }
+
+    fn authorize_forwarding(
+        &self,
+        _claims: &EvidenceClaims,
+        _request: &RequestBinding,
+    ) -> Result<(), ForwardingRefusal> {
+        match self.inbound {
+            InboundPolicy::Admit => Ok(()),
+            InboundPolicy::Refuse => Err(ForwardingRefusal::PolicyDenied),
         }
     }
 }
@@ -1406,7 +1455,7 @@ fn verified_kel_directory_enforces_rotation_rollback_and_duplicity() -> TestOutc
     let cfg = InceptionConfig::from_custody(&custody)?;
     let incepted = incept(&custody, &cfg)?;
     let icp_bytes = incepted.inception_frame.as_bytes().to_vec();
-    let aid_str = controller_mesh_principal(&ControllerAid::new(incepted.aid.clone()))?.to_qb64();
+    let aid_str = controller_mesh_principal(&ControllerAid::new(incepted.aid.clone())?)?.to_qb64();
     let registered = dir.register_kel(&icp_bytes)?;
     assert_eq!(registered.to_qb64(), aid_str);
     assert_eq!(dir.current_epoch()?, VerificationEpoch(1));
@@ -1487,8 +1536,8 @@ async fn selo_mesh_identity_production_hooks_fail_closed() -> TestOutcome {
         Arc::clone(&dir),
         Arc::new(StaticDelegationSource::empty()),
         TestMeshAuthority {
-            allow_responder: true,
-            allow_inbound: false,
+            inbound: InboundPolicy::Refuse,
+            delegation: None,
         },
         SeloMeshConfig {
             deployment: name("selo-prod")?,
@@ -1497,7 +1546,7 @@ async fn selo_mesh_identity_production_hooks_fail_closed() -> TestOutcome {
             discovery_epoch: DiscoveryEpoch::Volatile,
             discovery_ttl_millis: NonZeroU64::new(30_000).ok_or("nonzero ttl")?,
             proof_ttl_ticks: NonZeroU64::new(50).ok_or("nonzero pttl")?,
-            wire_limits: DEFAULT_MESH_WIRE_LIMITS,
+            wire_limits: HIGH_ASSURANCE_MESH_WIRE_LIMITS,
         },
         &trusted,
     )?;
@@ -1583,8 +1632,8 @@ fn selo_mesh_identity_authorize_forwarding_requires_matching_gateway() -> TestOu
         dir,
         Arc::new(StaticDelegationSource::empty()),
         TestMeshAuthority {
-            allow_responder: true,
-            allow_inbound: true,
+            inbound: InboundPolicy::Admit,
+            delegation: None,
         },
         SeloMeshConfig {
             deployment: name("selo-prod")?,
@@ -1593,7 +1642,7 @@ fn selo_mesh_identity_authorize_forwarding_requires_matching_gateway() -> TestOu
             discovery_epoch: DiscoveryEpoch::Volatile,
             discovery_ttl_millis: NonZeroU64::new(30_000).ok_or("ttl")?,
             proof_ttl_ticks: NonZeroU64::new(50).ok_or("pttl")?,
-            wire_limits: DEFAULT_MESH_WIRE_LIMITS,
+            wire_limits: HIGH_ASSURANCE_MESH_WIRE_LIMITS,
         },
         &trusted,
     )?;
@@ -2011,6 +2060,20 @@ async fn spliced_delegation_leaf_revision_is_rejected() -> TestOutcome {
     Ok(())
 }
 
+fn conformance_config(
+    wire_limits: json::Limits,
+) -> Result<SeloMeshConfig, Box<dyn std::error::Error>> {
+    Ok(SeloMeshConfig {
+        deployment: name("selo-conformance")?,
+        tenant: name("selo-tenant")?,
+        network: dummy_network(),
+        discovery_epoch: DiscoveryEpoch::Volatile,
+        discovery_ttl_millis: NonZeroU64::new(30_000).ok_or("ttl")?,
+        proof_ttl_ticks: NonZeroU64::new(50).ok_or("pttl")?,
+        wire_limits,
+    })
+}
+
 #[test]
 fn selo_mesh_identity_fail_closed_clock_freshness_limits_and_static_source() -> TestOutcome {
     let fixture = SeloConformanceFixture::new(KeyAlgorithm::Ed25519)?;
@@ -2022,16 +2085,8 @@ fn selo_mesh_identity_fail_closed_clock_freshness_limits_and_static_source() -> 
     let infra = bootstrap_infra_node_aid(&host_key)?;
     let trusted = BTreeSet::from([infra.clone()]);
 
-    // 64-byte json::Limits::standard() must be rejected.
-    let bad_cfg = SeloMeshConfig {
-        deployment: name("selo-conformance")?,
-        tenant: name("selo-tenant")?,
-        network: dummy_network(),
-        discovery_epoch: DiscoveryEpoch::Volatile,
-        discovery_ttl_millis: NonZeroU64::new(30_000).ok_or("ttl")?,
-        proof_ttl_ticks: NonZeroU64::new(50).ok_or("pttl")?,
-        wire_limits: json::Limits::standard(),
-    };
+    // `json::Limits::standard()` cannot carry a full frame batch.
+    let bad_cfg = conformance_config(json::Limits::standard())?;
     assert!(matches!(
         SeloMeshIdentity::bootstrap_infra(
             make_keypair(
@@ -2044,13 +2099,18 @@ fn selo_mesh_identity_fail_closed_clock_freshness_limits_and_static_source() -> 
             },
             Arc::new(StaticDelegationSource::empty()),
             TestMeshAuthority {
-                allow_responder: true,
-                allow_inbound: true,
+                inbound: InboundPolicy::Admit,
+                delegation: None,
             },
             bad_cfg,
             &trusted,
         ),
-        Err(SeloIdentityError::SizeLimit)
+        Err(SeloIdentityError::WireLimitOutOfRange {
+            limit: WireLimit::InputBytes,
+            configured: 8_192,
+            floor: 327_680,
+            ceiling: 524_288,
+        })
     ));
 
     // When directory is Unavailable, authority_time fails closed to u64::MAX and
@@ -2062,18 +2122,10 @@ fn selo_mesh_identity_fail_closed_clock_freshness_limits_and_static_source() -> 
         },
         Arc::new(StaticDelegationSource::empty()),
         TestMeshAuthority {
-            allow_responder: true,
-            allow_inbound: true,
+            inbound: InboundPolicy::Admit,
+            delegation: None,
         },
-        SeloMeshConfig {
-            deployment: name("selo-conformance")?,
-            tenant: name("selo-tenant")?,
-            network: dummy_network(),
-            discovery_epoch: DiscoveryEpoch::Volatile,
-            discovery_ttl_millis: NonZeroU64::new(30_000).ok_or("ttl")?,
-            proof_ttl_ticks: NonZeroU64::new(50).ok_or("pttl")?,
-            wire_limits: DEFAULT_MESH_WIRE_LIMITS,
-        },
+        conformance_config(HIGH_ASSURANCE_MESH_WIRE_LIMITS)?,
         &trusted,
     )?;
     fixture.verification(VerificationChange::Unavailable)?;
@@ -2217,8 +2269,8 @@ fn topic_publication_expires_at_is_clamped_to_delegation_cap() -> TestOutcome {
         dir,
         Arc::new(CappedTopicDelegationSource(AuthorityTime(25))),
         TestMeshAuthority {
-            allow_responder: true,
-            allow_inbound: true,
+            inbound: InboundPolicy::Admit,
+            delegation: None,
         },
         SeloMeshConfig {
             deployment: name("selo-prod")?,
@@ -2227,7 +2279,7 @@ fn topic_publication_expires_at_is_clamped_to_delegation_cap() -> TestOutcome {
             discovery_epoch: DiscoveryEpoch::Volatile,
             discovery_ttl_millis: NonZeroU64::new(30_000).ok_or("ttl")?,
             proof_ttl_ticks: NonZeroU64::new(50).ok_or("pttl")?,
-            wire_limits: DEFAULT_MESH_WIRE_LIMITS,
+            wire_limits: HIGH_ASSURANCE_MESH_WIRE_LIMITS,
         },
         &trusted,
     )?;
@@ -2250,4 +2302,163 @@ fn verified_kel_directory_rejects_multisig_golden_kel() {
         dir.register_kel(multisig_icp),
         Err(KeyLookupError::UnsupportedMultisigThreshold)
     ));
+}
+
+type HostMesh = SeloMeshIdentity<
+    SoftwareKeyPair,
+    SharedKeyDirectory,
+    Arc<StaticDelegationSource>,
+    TestMeshAuthority,
+>;
+
+/// The conformance host as a mesh identity whose deployment reports `delegation`.
+fn conformance_host_mesh(
+    fixture: &SeloConformanceFixture,
+    delegation: RootedDelegation,
+) -> Result<HostMesh, Box<dyn std::error::Error>> {
+    let host_key = make_keypair(
+        KeyAlgorithm::Ed25519,
+        KeyTransferability::NonTransferable,
+        0x22,
+    )?;
+    let trusted = BTreeSet::from([bootstrap_infra_node_aid(&host_key)?]);
+    Ok(SeloMeshIdentity::bootstrap_infra(
+        host_key,
+        SharedKeyDirectory {
+            state: Arc::clone(&fixture.state),
+        },
+        Arc::new(StaticDelegationSource::empty()),
+        TestMeshAuthority {
+            inbound: InboundPolicy::Admit,
+            delegation: Some(delegation),
+        },
+        SeloMeshConfig {
+            deployment: name("selo-conformance")?,
+            tenant: name("selo-tenant")?,
+            network: dummy_network(),
+            discovery_epoch: DiscoveryEpoch::Volatile,
+            discovery_ttl_millis: NonZeroU64::new(30_000).ok_or("ttl")?,
+            proof_ttl_ticks: PROOF_TTL,
+            wire_limits: HIGH_ASSURANCE_MESH_WIRE_LIMITS,
+        },
+        &trusted,
+    )?)
+}
+
+#[tokio::test]
+async fn host_mesh_admits_a_signed_request_only_while_its_delegation_holds() -> TestOutcome {
+    let fixture = SeloConformanceFixture::new(KeyAlgorithm::Ed25519)?;
+    let caller = fixture.open_provider(IdentityRole::Caller)?;
+    let permitted = fixture.transcript(GrantScenario::Permitted)?;
+    let excluded = fixture.transcript(GrantScenario::OperationExcluded)?;
+    let broker = permitted.binding.grant_issuer.clone();
+    let mut revoked = RootedDelegation::conformance(&permitted.binding);
+    revoked
+        .issuers
+        .insert(broker.clone(), IssuerAuthority::Revoked);
+    let mut rotated = RootedDelegation::conformance(&permitted.binding);
+    rotated.issuers.insert(
+        broker,
+        IssuerAuthority::Active {
+            revision: BROKER_REVISION + 1,
+        },
+    );
+
+    for (delegation, transcript, outcome) in [
+        (
+            RootedDelegation::conformance(&permitted.binding),
+            &permitted,
+            Ok(()),
+        ),
+        (
+            RootedDelegation::conformance(&permitted.binding),
+            &excluded,
+            Err(AuthorizationDenial::Forbidden),
+        ),
+        (revoked, &permitted, Err(AuthorizationDenial::Forbidden)),
+        (rotated, &permitted, Err(AuthorizationDenial::Forbidden)),
+    ] {
+        let mesh = conformance_host_mesh(&fixture, delegation)?;
+        let proof = caller
+            .protect(ProtectionInput {
+                protected: &transcript.request,
+                subject: ProofSubject::Request(&transcript.binding),
+            })
+            .await?;
+        let claims = mesh
+            .verify(VerificationInput {
+                protected: &transcript.request,
+                proof: &proof,
+                context: VerificationContext::InboundRequest {
+                    deployment: &transcript.binding.deployment,
+                },
+            })
+            .await
+            .map_err(|failure| format!("signed request did not verify: {failure:?}"))?;
+        assert_eq!(
+            mesh.authorize_inbound(&claims, &transcript.binding),
+            outcome
+        );
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_fresh_envelope_over_an_expired_grant_is_stale() -> TestOutcome {
+    let fixture = SeloConformanceFixture::new(KeyAlgorithm::Ed25519)?;
+    let transcript = fixture.transcript(GrantScenario::Permitted)?;
+    let caller = fixture.open_provider(IdentityRole::Caller)?;
+    let host = fixture.open_provider(IdentityRole::Host)?;
+    let caller_key = make_keypair(
+        KeyAlgorithm::Ed25519,
+        KeyTransferability::Transferable,
+        0x11,
+    )?;
+    let request = ProtectionInput {
+        protected: &transcript.request,
+        subject: ProofSubject::Request(&transcript.binding),
+    };
+    let context = VerificationContext::InboundRequest {
+        deployment: &transcript.binding.deployment,
+    };
+
+    // Signed at tick 1 with a 39-tick proof lifetime, yet the claims end with the grants.
+    let honest = caller.protect(request).await?;
+    fixture.authority(AuthorityChange::Advance(AuthorityTime(31)))?;
+    let claims = host
+        .verify(VerificationInput {
+            protected: &transcript.request,
+            proof: &honest,
+            context,
+        })
+        .await
+        .map_err(|failure| format!("honest request did not verify: {failure:?}"))?;
+    assert_eq!(claims.expires_at, GRANT_EXPIRY);
+
+    // At the grants' expiry the caller signs the same chain into an envelope good to tick 40.
+    fixture.authority(AuthorityChange::Advance(GRANT_EXPIRY))?;
+    let envelope = decode_proof_envelope(&honest)?;
+    let fresh = resign_envelope(
+        &caller_key,
+        &envelope.signer,
+        envelope.proof,
+        &transcript.request,
+    )?;
+    assert_eq!(decode_proof_envelope(&fresh)?.expires_at, AuthorityTime(40));
+    assert!(matches!(
+        host.verify(VerificationInput {
+            protected: &transcript.request,
+            proof: &fresh,
+            context,
+        })
+        .await,
+        Err(VerificationFailure::Stale(Some(
+            SeloIdentityError::ProofStale
+        )))
+    ));
+    assert!(matches!(
+        caller.protect(request).await,
+        Err(SeloIdentityError::ProofStale)
+    ));
+    Ok(())
 }

@@ -6,14 +6,16 @@
 //! reply vocabulary of one method rather than a single message enum per protocol.
 
 use selo_core::{
-    BoundedTeaserBytes, CesrFrame, CommandSaid, ControllerAid, DelEvidenceSaid, EnvelopeSaid,
-    EventSaid, SequenceNo, WakeClass,
+    CesrFrame, CommandSaid, ControllerAid, DelEvidenceSaid, DeviceNodeAid, EnvelopeContext,
+    EnvelopeSaid, EventSaid, SealedPushTeaser, SealedRelayEnvelope, SenderAid, SequenceNo,
+    WakeClass,
 };
 use serde::{Deserialize, Deserializer, Serialize, de};
 
 use crate::handle::NormalizedHandle;
 use crate::wire::{
-    FrameBatch, KelRangeLimit, MailboxFetchLimit, MailboxSeq, WireBoundError, check_batch_budget,
+    FrameBatch, KelRangeLimit, MailboxCursor, MailboxFetchLimit, MailboxSeq, WireBoundError,
+    check_batch_budget,
 };
 
 /// Protocol name of the witness ingress actor.
@@ -78,14 +80,113 @@ pub enum RangeCompleteness {
     },
 }
 
+/// A KEL range reply that would stall the reader following it.
+#[derive(Clone, Copy, Debug, Eq, PartialEq, thiserror::Error)]
+pub enum KelRangeError {
+    /// The reply carries no event yet claims more follow.
+    #[error("a KEL range with no events claims more events follow")]
+    EmptyRangeClaimsMore,
+    /// The reply resumes at or before the sequence number it was asked from.
+    #[error(
+        "a KEL range asked from sequence number {} resumes at {}",
+        .asked_from.value(),
+        .resume_from.value()
+    )]
+    DidNotAdvance {
+        /// First sequence number the query asked for.
+        asked_from: SequenceNo,
+        /// Sequence number the reply says to continue from.
+        resume_from: SequenceNo,
+    },
+}
+
 /// Committed key events with their receipts, in sequence order.
+///
+/// A range that says more events follow always carries at least one event,
+/// and [`KelRange::next_query`] refuses a reply that does not move past the
+/// query it answers, so a reader paging through a log advances on every reply.
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
+#[serde(try_from = "KelRangeWire")]
 pub struct KelRange {
+    frames: FrameBatch,
+    completeness: RangeCompleteness,
+}
+
+/// Wire form of [`KelRange`] before its invariant is checked.
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields, rename = "KelRange")]
+struct KelRangeWire {
+    frames: FrameBatch,
+    completeness: RangeCompleteness,
+}
+
+impl TryFrom<KelRangeWire> for KelRange {
+    type Error = KelRangeError;
+
+    fn try_from(wire: KelRangeWire) -> Result<Self, Self::Error> {
+        Self::new(wire.frames, wire.completeness)
+    }
+}
+
+impl KelRange {
+    /// Pair `frames` with whether the log continues past them.
+    ///
+    /// # Errors
+    /// Returns [`KelRangeError::EmptyRangeClaimsMore`] for no frames with
+    /// [`RangeCompleteness::More`].
+    pub fn new(frames: FrameBatch, completeness: RangeCompleteness) -> Result<Self, KelRangeError> {
+        if frames.frames().is_empty() && matches!(completeness, RangeCompleteness::More { .. }) {
+            return Err(KelRangeError::EmptyRangeClaimsMore);
+        }
+        Ok(Self {
+            frames,
+            completeness,
+        })
+    }
+
     /// The events, each framed with its attached receipts.
-    pub frames: FrameBatch,
+    #[must_use]
+    pub const fn frames(&self) -> &FrameBatch {
+        &self.frames
+    }
+
+    /// Take the events, each framed with its attached receipts.
+    #[must_use]
+    pub fn into_frames(self) -> FrameBatch {
+        self.frames
+    }
+
     /// Whether the log continues past this reply.
-    pub completeness: RangeCompleteness,
+    #[must_use]
+    pub const fn completeness(&self) -> RangeCompleteness {
+        self.completeness
+    }
+
+    /// The query that continues after this reply to `asked`, or `None` once
+    /// the log is complete.
+    ///
+    /// # Errors
+    /// Returns [`KelRangeError::DidNotAdvance`] if the reply resumes at or
+    /// before `asked.from_sn`.
+    pub fn next_query(
+        &self,
+        asked: &KelRangeQuery,
+    ) -> Result<Option<KelRangeQuery>, KelRangeError> {
+        match self.completeness {
+            RangeCompleteness::Complete => Ok(None),
+            RangeCompleteness::More { resume_from } if resume_from > asked.from_sn => {
+                Ok(Some(KelRangeQuery {
+                    subject: asked.subject.clone(),
+                    from_sn: resume_from,
+                    limit: asked.limit,
+                }))
+            }
+            RangeCompleteness::More { resume_from } => Err(KelRangeError::DidNotAdvance {
+                asked_from: asked.from_sn,
+                resume_from,
+            }),
+        }
+    }
 }
 
 /// Why a witness refused a call.
@@ -209,28 +310,64 @@ pub enum RegistrarRefusal {
     Unavailable,
 }
 
-/// One sealed envelope offered to a device mailbox.
+/// One sealed envelope offered to a device mailbox, with the context its seal is bound to.
+///
+/// A sealed frame carries none of `sender_aid`, `recipient_node`, `command_said`, and
+/// `wake_class`, yet its seal binds all four, so the recipient can open it only if the relay
+/// hands every one of them on.
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct MailboxEnqueue {
     /// SAID the mailbox deduplicates the envelope on.
     pub envelope_said: EnvelopeSaid,
+    /// Device the envelope is sealed to, whose mailbox the call must be routed to.
+    pub recipient_node: DeviceNodeAid,
+    /// Identifier the envelope is signed as.
+    pub sender_aid: SenderAid,
     /// Deterministic identifier of the command the envelope carries.
-    pub command_id: CommandSaid,
-    /// The end-to-end encrypted envelope.
-    pub sealed_envelope: CesrFrame,
-    /// Encrypted teaser to forward with the wake, when the sender supplies one.
-    pub sealed_push_teaser: Option<BoundedTeaserBytes>,
+    pub command_said: CommandSaid,
     /// Urgency of the wake.
     pub wake_class: WakeClass,
+    /// The end-to-end encrypted envelope.
+    pub sealed_envelope: SealedRelayEnvelope,
+    /// Key push services collapse this wake on, when it is not the command's own SAID.
+    pub collapse_key: Option<CommandSaid>,
+    /// Encrypted teaser to forward with the wake, when the sender supplies one.
+    pub push_teaser: Option<SealedPushTeaser>,
+}
+
+impl MailboxEnqueue {
+    /// Context the sealed envelope and teaser are bound to.
+    #[must_use]
+    pub fn context(&self) -> EnvelopeContext {
+        EnvelopeContext::new(
+            self.sender_aid.clone(),
+            self.recipient_node.clone(),
+            self.command_said.clone(),
+            self.wake_class,
+        )
+    }
+
+    /// This envelope as the recipient's mailbox holds it at `seq`.
+    #[must_use]
+    pub fn queued_at(&self, seq: MailboxSeq) -> RelayQueuedItem {
+        RelayQueuedItem {
+            seq,
+            envelope_said: self.envelope_said.clone(),
+            sender_aid: self.sender_aid.clone(),
+            command_said: self.command_said.clone(),
+            wake_class: self.wake_class,
+            sealed_envelope: self.sealed_envelope.clone(),
+        }
+    }
 }
 
 /// Request for the envelopes queued after one mailbox position.
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct MailboxFetch {
-    /// Position the device has already received through.
-    pub after_seq: MailboxSeq,
+    /// How far the device has already received.
+    pub after: MailboxCursor,
     /// Most envelopes to return.
     pub limit: MailboxFetchLimit,
 }
@@ -254,7 +391,9 @@ pub struct RelayEnqueueReceipt {
     pub disposition: EnqueueDisposition,
 }
 
-/// One queued envelope.
+/// One queued envelope with everything but the recipient that its seal is bound to.
+///
+/// The device fetching its own mailbox supplies the recipient: itself.
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct RelayQueuedItem {
@@ -262,11 +401,59 @@ pub struct RelayQueuedItem {
     pub seq: MailboxSeq,
     /// SAID of the envelope.
     pub envelope_said: EnvelopeSaid,
+    /// Identifier the envelope is signed as.
+    pub sender_aid: SenderAid,
+    /// Deterministic identifier of the command the envelope carries.
+    pub command_said: CommandSaid,
+    /// Urgency the envelope was enqueued with.
+    pub wake_class: WakeClass,
     /// The end-to-end encrypted envelope.
-    pub sealed_envelope: CesrFrame,
+    pub sealed_envelope: SealedRelayEnvelope,
+}
+
+impl RelayQueuedItem {
+    /// Context the sealed envelope is bound to, for the device `recipient_node` whose
+    /// mailbox held it.
+    #[must_use]
+    pub fn context(&self, recipient_node: &DeviceNodeAid) -> EnvelopeContext {
+        EnvelopeContext::new(
+            self.sender_aid.clone(),
+            recipient_node.clone(),
+            self.command_said.clone(),
+            self.wake_class,
+        )
+    }
+}
+
+/// A set of queued envelopes that cannot be one mailbox reply.
+#[derive(Clone, Copy, Debug, Eq, PartialEq, thiserror::Error)]
+pub enum MailboxBatchError {
+    /// The batch exceeds the shared item or byte budget.
+    #[error(transparent)]
+    Budget(#[from] WireBoundError),
+    /// An envelope does not sit at a later position than the one before it.
+    #[error(
+        "mailbox batch position {} does not follow position {}",
+        .next.value(),
+        .previous.value()
+    )]
+    OutOfOrder {
+        /// Position of the earlier item.
+        previous: MailboxSeq,
+        /// Position of the item after it.
+        next: MailboxSeq,
+    },
+    /// Two items carry the same envelope.
+    #[error("mailbox batch repeats an envelope at position {}", .seq.value())]
+    DuplicateEnvelope {
+        /// Position of the repeated envelope.
+        seq: MailboxSeq,
+    },
 }
 
 /// Queued envelopes returned together, bounded so the reply fits the high-assurance wire.
+///
+/// Positions rise strictly and no envelope appears twice, on construction and on decode.
 #[derive(Clone, Debug, Eq, PartialEq, Serialize)]
 #[serde(transparent)]
 pub struct MailboxBatch {
@@ -274,17 +461,38 @@ pub struct MailboxBatch {
 }
 
 impl MailboxBatch {
-    /// Bound `items` to the shared batch item and byte budget.
+    /// Admit `items` as one reply.
     ///
     /// # Errors
-    /// Returns [`WireBoundError`] if either bound is exceeded.
-    pub fn new(items: Vec<RelayQueuedItem>) -> Result<Self, WireBoundError> {
+    /// Returns [`MailboxBatchError::Budget`] if the shared item or byte budget is exceeded,
+    /// [`MailboxBatchError::OutOfOrder`] unless positions rise strictly, or
+    /// [`MailboxBatchError::DuplicateEnvelope`] if an envelope SAID repeats.
+    pub fn new(items: Vec<RelayQueuedItem>) -> Result<Self, MailboxBatchError> {
         check_batch_budget(
             items.len(),
             items
                 .iter()
                 .map(|item| item.sealed_envelope.as_bytes().len()),
         )?;
+        if let Some((previous, next)) = items
+            .iter()
+            .zip(items.iter().skip(1))
+            .find(|(previous, next)| previous.seq >= next.seq)
+        {
+            return Err(MailboxBatchError::OutOfOrder {
+                previous: previous.seq,
+                next: next.seq,
+            });
+        }
+        // At most `MAX_FRAME_BATCH_ITEMS` items, so the quadratic scan allocates nothing.
+        if let Some((_index, repeated)) = items.iter().enumerate().find(|(index, item)| {
+            items
+                .iter()
+                .take(*index)
+                .any(|earlier| earlier.envelope_said == item.envelope_said)
+        }) {
+            return Err(MailboxBatchError::DuplicateEnvelope { seq: repeated.seq });
+        }
         Ok(Self { items })
     }
 
@@ -328,6 +536,9 @@ pub enum RelayRefusal {
     /// Only the mailbox's own device may fetch or acknowledge.
     #[error("the caller is not the mailbox's device")]
     UnauthorizedCaller,
+    /// The envelope is sealed to a different device than the mailbox the call reached.
+    #[error("the envelope is sealed to a different device than this mailbox's")]
+    MisroutedEnvelope,
     /// The relay hosts no mailbox for the recipient.
     #[error("the recipient has no mailbox on this relay")]
     UnknownRecipient,

@@ -18,7 +18,7 @@ use cesr::core::matter::builder::MatterBuilder;
 use cesr::core::matter::code::SignatureCode;
 use cesr::core::primitives::Siger;
 
-use crate::identity::SeloIdentityError;
+use crate::identity_error::SeloIdentityError;
 use crate::proof_wire::{
     EPOCH_FENCED, EPOCH_VOLATILE, FWD_DISABLED, FWD_ENABLED, GrantView, MAX_ADV_ENDPOINTS,
     MAX_ADV_PROTOCOLS, MAX_DELEGATION_DEPTH, MAX_ENDPOINT_STR_BYTES, MAX_IDENTITY_STR_BYTES,

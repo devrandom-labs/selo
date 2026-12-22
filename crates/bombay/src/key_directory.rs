@@ -9,11 +9,10 @@ use bombay::ports::identity::{
 };
 use keri::Authority;
 use keri_events::{SigningThreshold, SigningThresholdError, VerifyingKey};
-use selo_core::{ControllerAid, InfraNodeAid};
+use selo_core::{ControllerAid, InfraNodeAid, RoleIdentifierError};
 use selo_verify::{VerifiedEvent, VerifiedKel, Verifier, VerifyError};
 
 use crate::mesh_aid::{MeshAidError, controller_mesh_principal};
-use crate::proof_checks::is_non_transferable_aid;
 use crate::topics::{SeloTopic, TopicSubscriberStatus};
 
 /// Authoritative key-resolution failure preserving staleness and unavailability distinctly.
@@ -233,14 +232,18 @@ pub trait KeyDirectory: Send + Sync + 'static {
         Ok(TopicAuthorityStatus::Denied)
     }
 
-    /// Whether `subscriber` may subscribe to and replay `topic` (default fails closed).
+    /// Whether the infrastructure node `subscriber` holds a grant to subscribe to and replay
+    /// `topic` (default fails closed).
+    ///
+    /// A grant is one of three conditions a subscription needs; the caller also requires
+    /// [`KeyDirectory::infra_trust`] to answer [`InfraTrustStatus::Trusted`] for the node.
     ///
     /// # Errors
     /// Returns [`KeyLookupError`] if the directory cannot answer; callers deny on error.
     fn topic_subscriber(
         &self,
         _topic: SeloTopic,
-        _subscriber: &PrincipalAid,
+        _subscriber: &InfraNodeAid,
     ) -> Result<TopicSubscriberStatus, KeyLookupError> {
         Ok(TopicSubscriberStatus::Unauthorized)
     }
@@ -276,10 +279,34 @@ impl<D: KeyDirectory> KeyDirectory for Arc<D> {
     fn topic_subscriber(
         &self,
         topic: SeloTopic,
-        subscriber: &PrincipalAid,
+        subscriber: &InfraNodeAid,
     ) -> Result<TopicSubscriberStatus, KeyLookupError> {
         (**self).topic_subscriber(topic, subscriber)
     }
+}
+
+/// The mesh principal a verified key event log speaks for.
+///
+/// A log whose prefix is a non-transferable basic prefix is refused: such an identifier is
+/// its own key and belongs in `trusted_infra_roots`.
+fn kel_principal(kel: &VerifiedKel) -> Result<PrincipalAid, KeyLookupError> {
+    let controller =
+        ControllerAid::new(kel.state().prefix().clone().into_static()).map_err(|refusal| {
+            match refusal {
+                RoleIdentifierError::NonTransferableController => {
+                    KeyLookupError::NonTransferablePrefixRequiresInfraRoot
+                }
+                RoleIdentifierError::Malformed
+                | RoleIdentifierError::TransferableInfraPrefix
+                | RoleIdentifierError::DeviceNotSelfAddressing => {
+                    KeyLookupError::InvalidIdentifier {
+                        source: MeshAidError::Role { source: refusal },
+                    }
+                }
+            }
+        })?;
+    controller_mesh_principal(&controller)
+        .map_err(|source| KeyLookupError::InvalidIdentifier { source })
 }
 
 #[derive(Clone, Debug, Eq, PartialEq, Ord, PartialOrd)]
@@ -298,7 +325,7 @@ struct VerifiedKelDirectoryState {
     trusted_infra_roots: BTreeSet<InfraNodeAid>,
     kels: BTreeMap<PrincipalAid, VerifiedKel>,
     topic_grants: BTreeMap<TopicKey, TopicPublicationGrant>,
-    topic_subscribers: BTreeMap<SeloTopic, BTreeSet<PrincipalAid>>,
+    topic_subscribers: BTreeMap<SeloTopic, BTreeSet<InfraNodeAid>>,
 }
 
 /// In-memory [`KeyDirectory`] value backed by `selo_verify::Verifier` and pinned
@@ -342,6 +369,14 @@ impl VerifiedKelDirectory {
         self.state.trusted_infra_roots.insert(root);
     }
 
+    /// Stop trusting the infrastructure root `root`.
+    ///
+    /// Its proofs stop verifying and its topic grants stop taking effect at once; the grants
+    /// themselves stay recorded and apply again if the root is pinned again.
+    pub fn unpin_infra_root(&mut self, root: &InfraNodeAid) {
+        self.state.trusted_infra_roots.remove(root);
+    }
+
     /// Verify and register (or monotonically advance) a standalone KEL stream.
     ///
     /// # Errors
@@ -367,10 +402,7 @@ impl VerifiedKelDirectory {
         stream: &[u8],
         delegator: &VerifiedKel,
     ) -> Result<PrincipalAid, KeyLookupError> {
-        let delegator_aid = controller_mesh_principal(&ControllerAid::new(
-            delegator.state().prefix().clone().into_static(),
-        ))
-        .map_err(|source| KeyLookupError::InvalidIdentifier { source })?;
+        let delegator_aid = kel_principal(delegator)?;
         let authoritative_delegator = {
             let existing = self
                 .state
@@ -416,12 +448,7 @@ impl VerifiedKelDirectory {
             .map(|vk| VerifyingKey::from_matter(vk.as_matter().clone().into_static()))
             .collect();
         let threshold = view.threshold().clone();
-        let aid =
-            controller_mesh_principal(&ControllerAid::new(view.prefix().clone().into_static()))
-                .map_err(|source| KeyLookupError::InvalidIdentifier { source })?;
-        if is_non_transferable_aid(&aid) {
-            return Err(KeyLookupError::NonTransferablePrefixRequiresInfraRoot);
-        }
+        let aid = kel_principal(&kel)?;
         let candidate_sn = view.sn().value();
 
         let state = &mut self.state;
@@ -493,8 +520,11 @@ impl VerifiedKelDirectory {
         self.state.topic_grants.remove(&key);
     }
 
-    /// Authorize `subscriber` to subscribe to and replay `topic`.
-    pub fn grant_topic_subscriber(&mut self, topic: SeloTopic, subscriber: PrincipalAid) {
+    /// Grant the infrastructure node `subscriber` subscription to and replay of `topic`.
+    ///
+    /// Every Selo topic carries deployment-wide traffic, so only an infrastructure node can
+    /// hold a grant, and the grant takes effect only while that node is a pinned root.
+    pub fn grant_topic_subscriber(&mut self, topic: SeloTopic, subscriber: InfraNodeAid) {
         self.state
             .topic_subscribers
             .entry(topic)
@@ -503,7 +533,7 @@ impl VerifiedKelDirectory {
     }
 
     /// Withdraw `subscriber`'s authorization for `topic`.
-    pub fn revoke_topic_subscriber(&mut self, topic: SeloTopic, subscriber: &PrincipalAid) {
+    pub fn revoke_topic_subscriber(&mut self, topic: SeloTopic, subscriber: &InfraNodeAid) {
         if let Some(subscribers) = self.state.topic_subscribers.get_mut(&topic) {
             subscribers.remove(subscriber);
         }
@@ -595,13 +625,14 @@ impl KeyDirectory for VerifiedKelDirectory {
     fn topic_subscriber(
         &self,
         topic: SeloTopic,
-        subscriber: &PrincipalAid,
+        subscriber: &InfraNodeAid,
     ) -> Result<TopicSubscriberStatus, KeyLookupError> {
-        let granted = self
-            .state
-            .topic_subscribers
-            .get(&topic)
-            .is_some_and(|subscribers| subscribers.contains(subscriber));
+        let granted = self.state.trusted_infra_roots.contains(subscriber)
+            && self
+                .state
+                .topic_subscribers
+                .get(&topic)
+                .is_some_and(|subscribers| subscribers.contains(subscriber));
         Ok(if granted {
             TopicSubscriberStatus::Authorized
         } else {

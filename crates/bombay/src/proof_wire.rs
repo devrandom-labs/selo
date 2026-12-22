@@ -19,7 +19,7 @@ use cesr::crypto::digest;
 use p256::ecdsa::Signature as P256Signature;
 use selo_core::Signer;
 
-use crate::identity::SeloIdentityError;
+use crate::identity_error::SeloIdentityError;
 use crate::proof_checks::{is_non_transferable_aid, validate_signer_for_aid};
 use crate::proof_codec::{
     WireReader, decode_body, decode_signature, encode_body, encode_grant_fields, encode_signature,
@@ -337,14 +337,21 @@ impl ProofEnvelopeBody {
         }
     }
 
-    /// Inner expiry carried by discovery and topic subjects, if any.
+    /// Earliest expiry carried inside the body, if any: the subject's own for discovery and
+    /// topic subjects, and the soonest-expiring delegation grant for a request.
+    ///
+    /// A proof is never good for longer than the authority it rests on, so a request's
+    /// claims expire no later than any grant in its chain.
     #[must_use]
-    pub const fn inner_expires_at(&self) -> Option<AuthorityTime> {
+    pub fn inner_expires_at(&self) -> Option<AuthorityTime> {
         match self {
             Self::NodeAdvertisement(advertisement) => Some(advertisement.expires_at()),
             Self::AdvertisementWithdrawal(withdrawal) => Some(withdrawal.expires_at),
             Self::TopicPublication(binding) => Some(binding.expires_at),
-            Self::Request { .. } | Self::Forward(_) | Self::Reply(_) | Self::Denial(_) => None,
+            Self::Request { delegation, .. } => {
+                delegation.iter().map(|grant| grant.expires_at).min()
+            }
+            Self::Forward(_) | Self::Reply(_) | Self::Denial(_) => None,
         }
     }
 }

@@ -1,15 +1,18 @@
 //! Closed set of Selo mesh topics, their typed payloads, and who may subscribe to them.
 
 use bombay::ports::identity::{
-    AuthorizationDenial, CallerSession, ConcreteSegmentError, TopicName,
+    AuthorizationDenial, CallerSession, ConcreteSegmentError, PrincipalAid, TopicName,
+    TopicPublicationBinding, TopicPublisherId,
 };
 use selo_core::{
-    BoundedTeaserBytes, CommandSaid, ControllerAid, DeviceNodeAid, EventSaid, InfraNodeAid,
-    SequenceNo, WakeClass,
+    CommandSaid, ControllerAid, DeviceNodeAid, EnvelopeContext, EventSaid, InfraNodeAid,
+    SealedPushTeaser, SenderAid, SequenceNo, WakeClass,
 };
 use serde::{Deserialize, Serialize};
 
-use crate::key_directory::KeyDirectory;
+use crate::key_directory::{InfraTrustStatus, KeyDirectory, KeyLookupError};
+use crate::mesh_aid::{PrincipalRole, infra_node_aid, principal_role};
+use crate::protocols::MailboxEnqueue;
 
 /// Topic a witness publishes on once its receipt for a committed event is stored.
 pub const WITNESS_RECEIPTED_TOPIC: &str = "selo/witness/receipted";
@@ -56,64 +59,221 @@ impl TryFrom<SeloTopic> for TopicName {
     }
 }
 
-/// Whether a principal holds a subscription grant for one [`SeloTopic`].
+/// Whether an infrastructure node holds a subscription grant for one [`SeloTopic`].
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum TopicSubscriberStatus {
-    /// The deployment granted this principal the topic.
+    /// The deployment granted this node the topic.
     Authorized,
-    /// No grant covers this principal for the topic.
+    /// No grant covers this node for the topic.
     Unauthorized,
 }
 
-/// Admit `subscriber` to `topic` only when the topic is in the closed set and the directory
-/// holds a grant for that exact principal and topic.
+/// Admit `subscriber` to `topic` only when the topic is in the closed set, the subscriber is
+/// an infrastructure node the deployment trusts right now, and the directory holds a grant
+/// for that node and topic.
+///
+/// Every Selo topic carries deployment-wide traffic, so a device or controller principal is
+/// refused whatever the directory answers.
 pub(crate) fn authorize_topic_subscriber<D: KeyDirectory>(
     directory: &D,
     subscriber: &CallerSession,
     topic: &TopicName,
 ) -> Result<(), AuthorizationDenial> {
     let topic = SeloTopic::classify(topic).ok_or(AuthorizationDenial::Forbidden)?;
-    match directory.topic_subscriber(topic, &subscriber.principal) {
-        Ok(TopicSubscriberStatus::Authorized) => Ok(()),
-        // `AuthorizationDenial` carries no cause, so a directory outage denies like a missing grant.
-        Ok(TopicSubscriberStatus::Unauthorized) | Err(_) => Err(AuthorizationDenial::Forbidden),
+    let Ok(PrincipalRole::Infra(node)) = principal_role(&subscriber.principal) else {
+        return Err(AuthorizationDenial::Forbidden);
+    };
+    // `AuthorizationDenial` carries no cause, so a directory outage denies like a missing grant.
+    match (
+        directory.infra_trust(&node),
+        directory.topic_subscriber(topic, &node),
+    ) {
+        (Ok(InfraTrustStatus::Trusted), Ok(TopicSubscriberStatus::Authorized)) => Ok(()),
+        (Ok(_) | Err(_), Ok(_) | Err(_)) => Err(AuthorizationDenial::Forbidden),
     }
 }
 
-/// A witness stored its receipt for one committed key event.
+/// Whether the node that signed a publication may publish on its topic.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum TopicPublisherStanding {
+    /// The topic is outside the closed set, or its publisher is a trusted infrastructure node
+    /// publishing as itself.
+    Admitted,
+    /// The topic is in the closed set and its publisher is not such a node.
+    Refused,
+}
+
+/// Decide whether `binding`'s publisher may publish on its topic.
+///
+/// A topic in the closed set is published only by an infrastructure node the deployment
+/// trusts right now, acting as its own principal. Other topics are left to the directory's
+/// publication grants.
+pub(crate) fn topic_publisher_standing<D: KeyDirectory>(
+    directory: &D,
+    binding: &TopicPublicationBinding,
+) -> Result<TopicPublisherStanding, KeyLookupError> {
+    if SeloTopic::classify(&binding.topic).is_none() {
+        return Ok(TopicPublisherStanding::Admitted);
+    }
+    let Ok(node) = infra_node_aid(&binding.publisher.node) else {
+        return Ok(TopicPublisherStanding::Refused);
+    };
+    if binding.publisher.principal != PrincipalAid::from(binding.publisher.node.clone()) {
+        return Ok(TopicPublisherStanding::Refused);
+    }
+    Ok(match directory.infra_trust(&node)? {
+        InfraTrustStatus::Trusted => TopicPublisherStanding::Admitted,
+        InfraTrustStatus::Untrusted => TopicPublisherStanding::Refused,
+    })
+}
+
+/// A witness's notice that it stored its receipt for one committed key event, as published.
+///
+/// The notice names its own witness, which a publisher could set to any node. The fields are
+/// readable only through [`VerifiedWitnessReceipted`], which requires the named witness to be
+/// the node that signed the publication.
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct WitnessReceipted {
-    /// Controller whose event was receipted.
-    pub aid: ControllerAid,
-    /// Sequence number of the receipted event.
-    pub sn: SequenceNo,
-    /// SAID of the receipted event.
-    pub event_said: EventSaid,
-    /// Witness that stored the receipt.
-    pub witness: InfraNodeAid,
+    aid: ControllerAid,
+    sn: SequenceNo,
+    event_said: EventSaid,
+    witness: InfraNodeAid,
 }
 
 impl WitnessReceipted {
     /// Topic this payload is published on.
     pub const TOPIC: SeloTopic = SeloTopic::WitnessReceipted;
+
+    /// The notice `witness` publishes for its receipt of `aid`'s event `event_said` at `sn`.
+    #[must_use]
+    pub const fn new(
+        aid: ControllerAid,
+        sn: SequenceNo,
+        event_said: EventSaid,
+        witness: InfraNodeAid,
+    ) -> Self {
+        Self {
+            aid,
+            sn,
+            event_said,
+            witness,
+        }
+    }
+}
+
+/// Why a delivered [`WitnessReceipted`] notice was not admitted.
+#[derive(Clone, Copy, Debug, Eq, PartialEq, thiserror::Error)]
+pub enum WitnessNoticeRefusal {
+    /// The publication was signed by a node that is not an infrastructure node.
+    #[error("the publisher is not an infrastructure node")]
+    PublisherNotInfrastructure,
+    /// The notice names a witness other than the node that signed the publication.
+    #[error("the notice names a witness other than its publisher")]
+    WitnessNotPublisher,
+}
+
+/// A [`WitnessReceipted`] notice whose named witness is the node that signed its publication.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct VerifiedWitnessReceipted {
+    notice: WitnessReceipted,
+}
+
+impl VerifiedWitnessReceipted {
+    /// Admit `notice` as delivered in a publication signed by `publisher`.
+    ///
+    /// # Errors
+    /// Returns [`WitnessNoticeRefusal::PublisherNotInfrastructure`] if the publishing node is
+    /// not a non-transferable basic prefix, or [`WitnessNoticeRefusal::WitnessNotPublisher`]
+    /// if the notice names a different witness.
+    pub fn admit(
+        publisher: &TopicPublisherId,
+        notice: WitnessReceipted,
+    ) -> Result<Self, WitnessNoticeRefusal> {
+        let Ok(publishing_node) = infra_node_aid(&publisher.node) else {
+            return Err(WitnessNoticeRefusal::PublisherNotInfrastructure);
+        };
+        if publishing_node != notice.witness {
+            return Err(WitnessNoticeRefusal::WitnessNotPublisher);
+        }
+        Ok(Self { notice })
+    }
+
+    /// Controller whose event was receipted.
+    #[must_use]
+    pub const fn aid(&self) -> &ControllerAid {
+        &self.notice.aid
+    }
+
+    /// Sequence number of the receipted event.
+    #[must_use]
+    pub const fn sn(&self) -> SequenceNo {
+        self.notice.sn
+    }
+
+    /// SAID of the receipted event.
+    #[must_use]
+    pub const fn event_said(&self) -> &EventSaid {
+        &self.notice.event_said
+    }
+
+    /// Witness that stored the receipt and signed this notice's publication.
+    #[must_use]
+    pub const fn witness(&self) -> &InfraNodeAid {
+        &self.notice.witness
+    }
 }
 
 /// A device mailbox accepted an envelope and its device should be woken.
+///
+/// Carries the whole context the push teaser is sealed under, because the code that opens a
+/// teaser on the device runs with no network access and can ask nobody for a missing field.
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct RelayWakeSignal {
     /// Device whose mailbox received the envelope.
     pub recipient_node_aid: DeviceNodeAid,
+    /// Identifier the envelope is signed as.
+    pub sender_aid: SenderAid,
+    /// Deterministic identifier of the command the envelope carries.
+    pub command_said: CommandSaid,
     /// Urgency the push service must honour.
     pub wake_class: WakeClass,
-    /// Deterministic command identifier push services collapse duplicate wakes on.
+    /// Key push services collapse duplicate wakes on: the sender's, else the command's SAID.
     pub collapse_key: CommandSaid,
     /// Encrypted teaser forwarded inline to the push service, when the sender supplied one.
-    pub push_teaser: Option<BoundedTeaserBytes>,
+    pub push_teaser: Option<SealedPushTeaser>,
 }
 
 impl RelayWakeSignal {
     /// Topic this payload is published on.
     pub const TOPIC: SeloTopic = SeloTopic::RelayWakeSignal;
+
+    /// The wake a relay publishes once a mailbox accepts `enqueue`.
+    #[must_use]
+    pub fn for_enqueue(enqueue: &MailboxEnqueue) -> Self {
+        Self {
+            recipient_node_aid: enqueue.recipient_node.clone(),
+            sender_aid: enqueue.sender_aid.clone(),
+            command_said: enqueue.command_said.clone(),
+            wake_class: enqueue.wake_class,
+            collapse_key: enqueue
+                .collapse_key
+                .as_ref()
+                .unwrap_or(&enqueue.command_said)
+                .clone(),
+            push_teaser: enqueue.push_teaser.clone(),
+        }
+    }
+
+    /// Context the push teaser is bound to.
+    #[must_use]
+    pub fn context(&self) -> EnvelopeContext {
+        EnvelopeContext::new(
+            self.sender_aid.clone(),
+            self.recipient_node_aid.clone(),
+            self.command_said.clone(),
+            self.wake_class,
+        )
+    }
 }

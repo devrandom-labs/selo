@@ -4,7 +4,7 @@ use std::sync::Arc;
 
 use bombay::ports::identity::{AuthorityTime, NodeAid, PrincipalAid, RequestBinding, TopicName};
 
-use crate::identity::SeloIdentityError;
+use crate::identity_error::SeloIdentityError;
 use crate::proof_wire::SignedDelegationGrant;
 
 /// Source supplying signed delegation grants and outbound issuer metadata.

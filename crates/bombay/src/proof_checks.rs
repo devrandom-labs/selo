@@ -1,19 +1,22 @@
 //! Signer, subject, and verification-context checks applied to every mesh proof.
 
+use std::num::NonZeroUsize;
+
 use bombay::ports::identity::{
     AuthorityTime, DeploymentId, ForwardingLimits, ForwardingRefusal, GrantRefusal,
     InvalidEvidence, NodeAdvertisement, NodeAid, PrincipalAid, ProofPurpose, ProofSubject,
     VerificationContext, VerificationFailure,
 };
-use bombay::remote::{HIGH_ASSURANCE_MESH_WIRE_LIMITS, json};
+use bombay::remote::{DEFAULT_MESH_WIRE_LIMITS, HIGH_ASSURANCE_MESH_WIRE_LIMITS, json};
 use cesr::core::matter::code::VerKeyCode;
-use selo_core::Signer;
+use selo_core::{HIGH_ASSURANCE_MAX_FRAME_BYTES, MAX_PUSH_TEASER_WIRE_BYTES, Signer};
 
 use crate::delegation::DelegationSource;
-use crate::identity::SeloIdentityError;
+use crate::identity_error::{SeloIdentityError, WireLimit};
 use crate::key_directory::KeyLookupError;
 use crate::mesh_aid::{PrincipalRole, principal_role};
-use crate::proof_wire::{MAX_DELEGATION_DEPTH, MAX_PROTECTED_BYTES, ProofEnvelopeBody};
+use crate::proof_wire::{MAX_DELEGATION_DEPTH, MAX_PROOF_ENVELOPE_BYTES, ProofEnvelopeBody};
+use crate::wire::MAX_FRAME_BATCH_BYTES;
 
 pub(crate) fn is_non_transferable_aid(aid: &PrincipalAid) -> bool {
     matches!(principal_role(aid), Ok(PrincipalRole::Infra(_)))
@@ -49,23 +52,74 @@ where
     Ok(())
 }
 
+/// Largest protected message a Selo contract produces: one full frame batch plus one
+/// maximum-size frame of room for the per-item metadata and the envelope around it.
+const SELO_INPUT_BYTES: usize = MAX_FRAME_BATCH_BYTES + HIGH_ASSURANCE_MAX_FRAME_BYTES;
+
+/// Longest JSON string token a Selo topic publishes: a maximum-size push teaser as unpadded
+/// Base64 text.
+const SELO_TOKEN_BYTES: usize = (MAX_PUSH_TEASER_WIRE_BYTES * 4).div_ceil(3);
+
+struct LimitRange {
+    limit: WireLimit,
+    configured: NonZeroUsize,
+    floor: usize,
+    ceiling: NonZeroUsize,
+}
+
+/// Refuse wire limits a Selo node cannot run under.
+///
+/// No limit may exceed [`HIGH_ASSURANCE_MESH_WIRE_LIMITS`], which bounds what a peer can make
+/// this node buffer and parse. No limit may fall below what Selo itself sends: a full frame
+/// batch, the largest proof envelope the proof codec emits, a maximum-size push teaser as one
+/// JSON string, and the nesting and parser depth of Bombay's own default envelope profile.
 pub(crate) fn validate_wire_limits(limits: json::Limits) -> Result<(), SeloIdentityError> {
-    const MIN_PROOF_BYTES: usize = 512;
-    const FORWARD_OVERHEAD_BYTES: usize = 26;
-    if limits.proof_bytes.get() < MIN_PROOF_BYTES
-        || limits.proof_bytes > HIGH_ASSURANCE_MESH_WIRE_LIMITS.proof_bytes
-        || limits.input_bytes > HIGH_ASSURANCE_MESH_WIRE_LIMITS.input_bytes
-    {
-        return Err(SeloIdentityError::SizeLimit);
-    }
-    let forward_total = FORWARD_OVERHEAD_BYTES
-        .checked_add(limits.input_bytes.get())
-        .and_then(|sum| sum.checked_add(limits.proof_bytes.get()))
-        .ok_or(SeloIdentityError::SizeLimit)?;
-    if forward_total > MAX_PROTECTED_BYTES {
-        return Err(SeloIdentityError::SizeLimit);
-    }
-    Ok(())
+    let ceiling = HIGH_ASSURANCE_MESH_WIRE_LIMITS;
+    [
+        LimitRange {
+            limit: WireLimit::InputBytes,
+            configured: limits.input_bytes,
+            floor: SELO_INPUT_BYTES,
+            ceiling: ceiling.input_bytes,
+        },
+        LimitRange {
+            limit: WireLimit::ProofBytes,
+            configured: limits.proof_bytes,
+            floor: MAX_PROOF_ENVELOPE_BYTES,
+            ceiling: ceiling.proof_bytes,
+        },
+        LimitRange {
+            limit: WireLimit::TokenBytes,
+            configured: limits.token_bytes,
+            floor: SELO_TOKEN_BYTES,
+            ceiling: ceiling.token_bytes,
+        },
+        LimitRange {
+            limit: WireLimit::Nesting,
+            configured: limits.nesting,
+            floor: DEFAULT_MESH_WIRE_LIMITS.nesting.get(),
+            ceiling: ceiling.nesting,
+        },
+        LimitRange {
+            limit: WireLimit::ParserStates,
+            configured: limits.parser_states,
+            floor: DEFAULT_MESH_WIRE_LIMITS.parser_states.get(),
+            ceiling: ceiling.parser_states,
+        },
+    ]
+    .into_iter()
+    .try_for_each(|range| {
+        if (range.floor..=range.ceiling.get()).contains(&range.configured.get()) {
+            Ok(())
+        } else {
+            Err(SeloIdentityError::WireLimitOutOfRange {
+                limit: range.limit,
+                configured: range.configured.get(),
+                floor: range.floor,
+                ceiling: range.ceiling.get(),
+            })
+        }
+    })
 }
 
 /// Mesh proofs carry `Ed25519` or `ECDSA P-256` signatures only, so every other

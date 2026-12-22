@@ -7,18 +7,20 @@ use std::collections::BTreeSet;
 use std::num::{NonZeroU64, NonZeroUsize};
 
 use bombay::ports::identity::{
-    AuthorityTime, AuthorizationDenial, DiscoveryEpoch, EvidenceClaims, NodeAid, PrincipalAid,
-    RequestBinding, VerificationEpoch,
+    AuthorityTime, AuthorizationDenial, CallContext, CallerSession, DiscoveryEpoch, EvidenceClaims,
+    NodeAid, OperationPermission, PrincipalAid, RequestBinding, RuntimeSessionId,
+    VerificationEpoch,
 };
 use bombay::remote::{
     ConnectionEndpoints, CredentialSource, DEFAULT_MESH_WIRE_LIMITS, MeshIdentity, MeshWireLimits,
     Network, OwnedResponderAuthority,
 };
 use selo_bombay::{
-    HIGH_ASSURANCE_MESH_WIRE_LIMITS, MeshAidError, MeshAuthority, PrincipalRole, SeloIdentityError,
-    SeloMeshConfig, SeloMeshIdentity, StaticDelegationSource, VerifiedKelDirectory,
-    bootstrap_infra_node_aid, controller_mesh_principal, device_mesh_node, device_node_aid,
-    infra_mesh_node, infra_node_aid, principal_role,
+    DelegationAuthority, HIGH_ASSURANCE_MESH_WIRE_LIMITS, MeshAidError, MeshAuthority,
+    PrincipalRole, SeloIdentityError, SeloMeshConfig, SeloMeshIdentity, StaticDelegationSource,
+    VerifiedKelDirectory, WireLimit, bootstrap_infra_node_aid, caller_device_node,
+    controller_mesh_principal, device_mesh_node, device_node_aid, device_principal,
+    infra_mesh_node, infra_node_aid, principal_device_node, principal_role,
 };
 use selo_core::{
     ControllerAid, DeviceNodeAid, InfraNodeAid, KeyAlgorithm, KeyTransferability,
@@ -36,6 +38,10 @@ struct RefusingAuthority;
 
 impl MeshAuthority for RefusingAuthority {
     fn responder_authority(&self, _request: &RequestBinding) -> Option<OwnedResponderAuthority> {
+        None
+    }
+
+    fn delegation_authority(&self, _request: &RequestBinding) -> Option<DelegationAuthority> {
         None
     }
 
@@ -142,63 +148,304 @@ fn transferable_mesh_node_is_not_an_infra_identifier() -> TestOutcome {
 }
 
 #[test]
-fn principal_role_follows_the_identifier_derivation() -> TestOutcome {
+fn principal_role_brands_only_what_the_identifier_text_establishes() -> TestOutcome {
     let infra: PrincipalAid = NON_TRANSFERABLE_BASIC.parse()?;
     assert_eq!(
         principal_role(&infra)?,
         PrincipalRole::Infra(InfraNodeAid::parse(NON_TRANSFERABLE_BASIC)?)
     );
+
+    let controller: PrincipalAid = TRANSFERABLE_BASIC.parse()?;
+    assert_eq!(
+        principal_role(&controller)?,
+        PrincipalRole::Controller(ControllerAid::parse(TRANSFERABLE_BASIC)?)
+    );
+
+    // A self-addressing identifier is a controller or a delegated device; its text does not
+    // say which, so it is branded as neither.
+    let self_addressing: PrincipalAid = SELF_ADDRESSING.parse()?;
+    assert_eq!(
+        principal_role(&self_addressing)?,
+        PrincipalRole::SelfAddressing
+    );
+    Ok(())
+}
+
+#[test]
+fn controller_identifier_round_trips_through_the_mesh_principal() -> TestOutcome {
     for transferable in [SELF_ADDRESSING, TRANSFERABLE_BASIC] {
-        let principal: PrincipalAid = transferable.parse()?;
-        assert_eq!(
-            principal_role(&principal)?,
-            PrincipalRole::Controller(ControllerAid::parse(transferable)?)
-        );
-        assert_eq!(
-            controller_mesh_principal(&ControllerAid::parse(transferable)?)?,
-            principal
-        );
+        let principal = controller_mesh_principal(&ControllerAid::parse(transferable)?)?;
+        assert_eq!(principal.to_qb64(), transferable);
     }
     Ok(())
 }
 
 #[test]
-fn wire_limits_up_to_the_high_assurance_profile_are_accepted() -> TestOutcome {
+fn device_identifier_round_trips_through_the_mesh_principal() -> TestOutcome {
+    let device = DeviceNodeAid::parse(SELF_ADDRESSING)?;
+    let principal = device_principal(&device)?;
+    assert_eq!(principal.to_qb64(), SELF_ADDRESSING);
+    assert_eq!(principal_device_node(&principal)?, device);
+    Ok(())
+}
+
+#[test]
+fn a_basic_prefix_principal_designates_no_device() -> TestOutcome {
+    for basic in [TRANSFERABLE_BASIC, NON_TRANSFERABLE_BASIC] {
+        let principal: PrincipalAid = basic.parse()?;
+        let role_failure = match principal_device_node(&principal) {
+            Err(MeshAidError::Role { source }) => source,
+            other => return Err(format!("expected a role failure, got {other:?}").into()),
+        };
+        assert_eq!(role_failure, RoleIdentifierError::DeviceNotSelfAddressing);
+    }
+    Ok(())
+}
+
+fn call_from(principal: &str) -> Result<CallContext, Box<dyn std::error::Error>> {
+    Ok(CallContext::new(
+        CallerSession {
+            principal: principal.parse()?,
+            runtime: RuntimeSessionId::try_from(Box::<str>::from("device-runtime"))
+                .map_err(|err| format!("invalid runtime session id: {err:?}"))?,
+        },
+        None,
+        OperationPermission::Send,
+    ))
+}
+
+#[test]
+fn the_calling_device_is_read_from_the_verified_caller() -> TestOutcome {
+    assert_eq!(
+        caller_device_node(&call_from(SELF_ADDRESSING)?)?,
+        DeviceNodeAid::parse(SELF_ADDRESSING)?
+    );
+    for basic in [TRANSFERABLE_BASIC, NON_TRANSFERABLE_BASIC] {
+        let role_failure = match caller_device_node(&call_from(basic)?) {
+            Err(MeshAidError::Role { source }) => source,
+            other => return Err(format!("expected a role failure, got {other:?}").into()),
+        };
+        assert_eq!(role_failure, RoleIdentifierError::DeviceNotSelfAddressing);
+    }
+    Ok(())
+}
+
+/// The limit a refused configuration names and the range it had to fall in.
+#[derive(Debug, Eq, PartialEq)]
+struct RefusedLimit {
+    limit: WireLimit,
+    configured: usize,
+    floor: usize,
+    ceiling: usize,
+}
+
+fn refused_limit(wire_limits: MeshWireLimits) -> Result<RefusedLimit, Box<dyn std::error::Error>> {
+    match bootstrap_with(wire_limits)? {
+        Err(SeloIdentityError::WireLimitOutOfRange {
+            limit,
+            configured,
+            floor,
+            ceiling,
+        }) => Ok(RefusedLimit {
+            limit,
+            configured,
+            floor,
+            ceiling,
+        }),
+        Err(other) => Err(format!("expected a wire limit refusal, got {other:?}").into()),
+        Ok(_accepted) => Err("wire limits were accepted".into()),
+    }
+}
+
+fn limit(value: usize) -> Result<NonZeroUsize, Box<dyn std::error::Error>> {
+    Ok(NonZeroUsize::new(value).ok_or("wire limit is zero")?)
+}
+
+/// The smallest limits a Selo node runs under: one full frame batch, the largest proof
+/// envelope, a maximum-size push teaser as one JSON string, and Bombay's default nesting and
+/// parser depth.
+fn smallest_admissible_limits() -> Result<MeshWireLimits, Box<dyn std::error::Error>> {
+    Ok(MeshWireLimits {
+        input_bytes: limit(327_680)?,
+        proof_bytes: limit(131_072)?,
+        token_bytes: limit(2_731)?,
+        nesting: limit(8)?,
+        parser_states: limit(32)?,
+    })
+}
+
+#[test]
+fn wire_limits_from_selos_floor_to_the_high_assurance_profile_are_accepted() -> TestOutcome {
     assert_eq!(
         bootstrap_with(HIGH_ASSURANCE_MESH_WIRE_LIMITS)??.wire_limits(),
         HIGH_ASSURANCE_MESH_WIRE_LIMITS
     );
+    let floor = smallest_admissible_limits()?;
+    assert_eq!(bootstrap_with(floor)??.wire_limits(), floor);
+    Ok(())
+}
+
+#[test]
+fn bombays_default_wire_limits_cannot_carry_selo_messages() -> TestOutcome {
     assert_eq!(
-        bootstrap_with(DEFAULT_MESH_WIRE_LIMITS)??.wire_limits(),
-        DEFAULT_MESH_WIRE_LIMITS
+        refused_limit(DEFAULT_MESH_WIRE_LIMITS)?,
+        RefusedLimit {
+            limit: WireLimit::InputBytes,
+            configured: 8_192,
+            floor: 327_680,
+            ceiling: 524_288,
+        }
     );
     Ok(())
 }
 
 #[test]
-fn wire_limits_above_the_high_assurance_profile_are_refused() -> TestOutcome {
-    let proof_over = MeshWireLimits {
-        proof_bytes: NonZeroUsize::new(131_073).ok_or("proof bytes")?,
-        ..HIGH_ASSURANCE_MESH_WIRE_LIMITS
-    };
-    let input_over = MeshWireLimits {
-        input_bytes: NonZeroUsize::new(524_289).ok_or("input bytes")?,
-        ..HIGH_ASSURANCE_MESH_WIRE_LIMITS
-    };
-    let proof_under = MeshWireLimits {
-        proof_bytes: NonZeroUsize::new(511).ok_or("proof bytes")?,
-        ..HIGH_ASSURANCE_MESH_WIRE_LIMITS
-    };
-    for refused in [proof_over, input_over, proof_under] {
-        assert!(matches!(
-            bootstrap_with(refused)?,
-            Err(SeloIdentityError::SizeLimit)
-        ));
+fn each_wire_limit_is_refused_one_below_its_floor() -> TestOutcome {
+    let floor = smallest_admissible_limits()?;
+    for (refused, expected) in [
+        (
+            MeshWireLimits {
+                input_bytes: limit(327_679)?,
+                ..floor
+            },
+            RefusedLimit {
+                limit: WireLimit::InputBytes,
+                configured: 327_679,
+                floor: 327_680,
+                ceiling: 524_288,
+            },
+        ),
+        (
+            MeshWireLimits {
+                proof_bytes: limit(131_071)?,
+                ..floor
+            },
+            RefusedLimit {
+                limit: WireLimit::ProofBytes,
+                configured: 131_071,
+                floor: 131_072,
+                ceiling: 131_072,
+            },
+        ),
+        (
+            MeshWireLimits {
+                token_bytes: limit(2_730)?,
+                ..floor
+            },
+            RefusedLimit {
+                limit: WireLimit::TokenBytes,
+                configured: 2_730,
+                floor: 2_731,
+                ceiling: 131_072,
+            },
+        ),
+        (
+            MeshWireLimits {
+                nesting: limit(7)?,
+                ..floor
+            },
+            RefusedLimit {
+                limit: WireLimit::Nesting,
+                configured: 7,
+                floor: 8,
+                ceiling: 16,
+            },
+        ),
+        (
+            MeshWireLimits {
+                parser_states: limit(31)?,
+                ..floor
+            },
+            RefusedLimit {
+                limit: WireLimit::ParserStates,
+                configured: 31,
+                floor: 32,
+                ceiling: 64,
+            },
+        ),
+    ] {
+        assert_eq!(refused_limit(refused)?, expected);
     }
-    let proof_floor = MeshWireLimits {
-        proof_bytes: NonZeroUsize::new(512).ok_or("proof bytes")?,
-        ..HIGH_ASSURANCE_MESH_WIRE_LIMITS
-    };
-    assert_eq!(bootstrap_with(proof_floor)??.wire_limits(), proof_floor);
+    Ok(())
+}
+
+#[test]
+fn each_wire_limit_is_refused_one_above_the_high_assurance_profile() -> TestOutcome {
+    for (refused, expected) in [
+        (
+            MeshWireLimits {
+                input_bytes: limit(524_289)?,
+                ..HIGH_ASSURANCE_MESH_WIRE_LIMITS
+            },
+            RefusedLimit {
+                limit: WireLimit::InputBytes,
+                configured: 524_289,
+                floor: 327_680,
+                ceiling: 524_288,
+            },
+        ),
+        (
+            MeshWireLimits {
+                proof_bytes: limit(131_073)?,
+                ..HIGH_ASSURANCE_MESH_WIRE_LIMITS
+            },
+            RefusedLimit {
+                limit: WireLimit::ProofBytes,
+                configured: 131_073,
+                floor: 131_072,
+                ceiling: 131_072,
+            },
+        ),
+        (
+            MeshWireLimits {
+                token_bytes: limit(131_073)?,
+                ..HIGH_ASSURANCE_MESH_WIRE_LIMITS
+            },
+            RefusedLimit {
+                limit: WireLimit::TokenBytes,
+                configured: 131_073,
+                floor: 2_731,
+                ceiling: 131_072,
+            },
+        ),
+        (
+            MeshWireLimits {
+                nesting: limit(17)?,
+                ..HIGH_ASSURANCE_MESH_WIRE_LIMITS
+            },
+            RefusedLimit {
+                limit: WireLimit::Nesting,
+                configured: 17,
+                floor: 8,
+                ceiling: 16,
+            },
+        ),
+        (
+            MeshWireLimits {
+                parser_states: limit(65)?,
+                ..HIGH_ASSURANCE_MESH_WIRE_LIMITS
+            },
+            RefusedLimit {
+                limit: WireLimit::ParserStates,
+                configured: 65,
+                floor: 32,
+                ceiling: 64,
+            },
+        ),
+        (
+            MeshWireLimits {
+                token_bytes: NonZeroUsize::MAX,
+                ..HIGH_ASSURANCE_MESH_WIRE_LIMITS
+            },
+            RefusedLimit {
+                limit: WireLimit::TokenBytes,
+                configured: usize::MAX,
+                floor: 2_731,
+                ceiling: 131_072,
+            },
+        ),
+    ] {
+        assert_eq!(refused_limit(refused)?, expected);
+    }
     Ok(())
 }
