@@ -14,21 +14,7 @@ use keri_codec::{CodecError, EventMessageError, FrameError};
 use keri_events::ThresholdBitmaskError;
 
 use crate::frame::HIGH_ASSURANCE_MAX_FRAME_BYTES;
-use crate::relay_crypto::{MAX_PUSH_TEASER_WIRE_BYTES, XWingKeyId, XWingKeyPurpose};
-
-/// Failure admitting sealed push-teaser bytes.
-#[derive(Clone, Copy, Debug, Eq, PartialEq, thiserror::Error)]
-pub enum TeaserBoundError {
-    /// Teaser held no bytes.
-    #[error("push teaser is empty")]
-    Empty,
-    /// Teaser exceeded the push-teaser wire bound.
-    #[error("push teaser of {len} bytes exceeds {MAX_PUSH_TEASER_WIRE_BYTES} bytes")]
-    Oversize {
-        /// Length of the refused teaser.
-        len: usize,
-    },
-}
+use crate::xwing_keys::{XWingKeyId, XWingKeyPurpose};
 
 /// Failure constructing or validating a [`crate::CesrFrame`] or [`crate::PendingRotation`].
 #[derive(Debug, thiserror::Error)]
@@ -400,15 +386,12 @@ pub enum RelayCryptoError<E: core::error::Error> {
     /// Keyring version counter reached `u64::MAX`.
     #[error("X-Wing keyring version counter overflow")]
     VersionOverflow,
-    /// Command identifier qb64 string was malformed or non-canonical.
-    #[error("command identifier must be a canonical CESR SAID")]
-    InvalidCommandId,
     /// Routing context qb64 encoding or field length bounds were invalid.
     #[error("envelope context encoding or field length bounds are invalid")]
     InvalidContextEncoding,
-    /// A transferable basic prefix (`D...` / `1AAJ...`) was supplied without a verified KEL.
-    #[error("transferable basic prefix requires VerifiedKel sender authority")]
-    TransferableBasicPrefixRequiresKel,
+    /// A sealed frame length does not fit the platform word.
+    #[error("sealed frame length overflows the platform word")]
+    WireLengthOverflow,
     /// Sealed wire frame was shorter than the minimum valid sealed envelope size.
     #[error("sealed wire frame length {actual} is shorter than minimum {min} bytes")]
     WireFrameTooShort {
@@ -439,13 +422,19 @@ pub enum RelayCryptoError<E: core::error::Error> {
         /// Maximum permitted wire bytes (`2,048`).
         max_bytes: usize,
     },
-    /// Relay envelope exceeded the bounded `1 MiB` wire ceiling.
+    /// Relay envelope exceeded the high-assurance mesh frame bound (`128 KiB`).
     #[error("sealed relay envelope is {wire_bytes} bytes, exceeding {max_bytes}-byte limit")]
     RelayEnvelopeTooLarge {
         /// Computed or observed wire byte length.
         wire_bytes: usize,
-        /// Maximum permitted wire bytes (`1,048,576`).
+        /// Maximum permitted wire bytes (`131,072`).
         max_bytes: usize,
+    },
+    /// Sealed frame text was not canonical unpadded URL-safe Base64.
+    #[error("sealed frame text is not canonical unpadded URL-safe Base64: {reason}")]
+    WireTextEncoding {
+        /// Why the decoder refused the text.
+        reason: base64::DecodeError,
     },
     /// Signer's current verifying key is not an active signing key in the verified KEL.
     #[error("sender signer verifying key is not active in the supplied verified KEL")]

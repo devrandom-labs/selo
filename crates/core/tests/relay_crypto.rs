@@ -8,25 +8,30 @@ use core::sync::atomic::{AtomicUsize, Ordering as AtomicOrdering};
 use std::collections::hash_map::DefaultHasher;
 use std::collections::{BTreeSet, HashSet};
 
+use base64::Engine as _;
+use base64::engine::general_purpose::URL_SAFE_NO_PAD;
+use bytes::Bytes;
 use cesr::core::indexer::IndexerBuilder;
 use cesr::core::indexer::code::IndexedSigCode;
+use cesr::core::matter::code::DigestCode;
 use cesr::core::primitives::{Cigar, Siger};
+use cesr::crypto::digest;
 use keri::Rejection;
 use keri_codec::InceptionBuilder;
-use keri_events::{BasicPrefix, Identifier, SigningThreshold, VerifyingKey};
+use keri_events::{BasicPrefix, Identifier, Said, SigningThreshold, VerifyingKey};
 use p256::elliptic_curve::ops::Reduce;
 use p256::{Scalar, U256};
 use proptest::prelude::*;
 use selo_core::{
-    CommandSaid, ControllerAid, DecryptionKeySlot, EnvelopeContext, ExposeSecret, InceptionConfig,
-    KeyAlgorithm, KeyTransferability, MAX_INNER_SIGNATURES, MAX_PUSH_TEASER_WIRE_BYTES,
-    MAX_RELAY_ENVELOPE_WIRE_BYTES, MIN_SEALED_WIRE_BYTES, RelayCryptoError, RetirePreviousOutcome,
-    RoleIdentifierError, SealedPushTeaser, SealedRelayEnvelope, SecretSeed, SenderAuthority,
-    SenderSigningSlot, Signer, SoftwareCustody, SoftwareKeyPair, TryCryptoRng, TryRng, WakeClass,
-    XWING_ENCAPPED_KEY_BYTES, XWING_KEY_ID_BYTES, XWING_PUBLIC_KEY_BYTES, XWingEncryptionKeyring,
-    XWingKeyId, XWingKeyPair, XWingKeyPurpose, XWingKeySlot, XWingPublicKey, delegate_incept,
-    envelope_signing_transcript, incept, interact, open_push_teaser, open_relay,
-    parse_non_transferable_basic_prefix, pq_pre_rotation_commitment, seal_push_teaser,
+    Base64DecodeError, CommandSaid, DecryptionKeySlot, DeviceNodeAid, EnvelopeContext,
+    ExposeSecret, HIGH_ASSURANCE_MAX_FRAME_BYTES, InceptionConfig, InfraNodeAid, KeyAlgorithm,
+    KeyTransferability, MAX_INNER_SIGNATURES, MAX_PUSH_TEASER_WIRE_BYTES, MIN_SEALED_WIRE_BYTES,
+    RelayCryptoError, RetirePreviousOutcome, RoleIdentifierError, SealedPushTeaser,
+    SealedRelayEnvelope, SecretSeed, SenderAid, SenderAuthority, SenderSigningSlot, Signer,
+    SoftwareCustody, SoftwareKeyPair, TryCryptoRng, TryRng, WakeClass, XWING_ENCAPPED_KEY_BYTES,
+    XWING_KEY_ID_BYTES, XWING_PUBLIC_KEY_BYTES, XWingEncryptionKeyring, XWingKeyId, XWingKeyPair,
+    XWingKeyPurpose, XWingKeySlot, XWingPublicKey, delegate_incept, envelope_signing_transcript,
+    incept, interact, open_push_teaser, open_relay, pq_pre_rotation_commitment, seal_push_teaser,
     seal_push_teaser_with_signatures, seal_relay, seal_relay_with_signatures,
 };
 use selo_verify::{VerificationPolicy, VerifiedKel, Verifier};
@@ -149,19 +154,62 @@ fn incept_controller(
     Ok(ControllerFixture { custody, kel, aid })
 }
 
+fn sender_of(aid: &Identifier<'static>) -> SenderAid {
+    SenderAid::new(aid.clone())
+}
+
+fn device_of(aid: &Identifier<'static>) -> Result<DeviceNodeAid, RoleIdentifierError> {
+    DeviceNodeAid::new(aid.clone())
+}
+
 fn make_context(
     sender_aid: &Identifier<'static>,
     recipient_aid: &Identifier<'static>,
     command_payload: &[u8],
     wake_class: WakeClass,
 ) -> Result<EnvelopeContext, Box<dyn core::error::Error>> {
-    let command_id = CommandSaid::derive(sender_aid, recipient_aid, command_payload)?;
+    let sender = sender_of(sender_aid);
+    let recipient = device_of(recipient_aid)?;
+    let command_said = CommandSaid::derive(&sender, &recipient, command_payload)?;
     Ok(EnvelopeContext::new(
-        sender_aid.clone(),
-        recipient_aid.clone(),
-        command_id,
+        sender,
+        recipient,
+        command_said,
         wake_class,
     ))
+}
+
+fn cbor<T: serde::Serialize>(value: &T) -> Result<Vec<u8>, Box<dyn core::error::Error>> {
+    let mut encoded = Vec::new();
+    ciborium::into_writer(value, &mut encoded)?;
+    Ok(encoded)
+}
+
+/// The message of the semantic rejection `encoded` draws when decoded as `T`:
+/// a refusal of the value, never a CBOR syntax or framing failure.
+fn cbor_rejection<T: serde::de::DeserializeOwned + core::fmt::Debug>(
+    encoded: &[u8],
+) -> Result<String, Box<dyn core::error::Error>> {
+    match ciborium::from_reader::<T, _>(encoded) {
+        Err(ciborium::de::Error::Semantic(_, message)) => Ok(message),
+        other => Err(format!("expected a semantic rejection, got {other:?}").into()),
+    }
+}
+
+/// The message of the data rejection `text` draws when decoded as `T`, without
+/// the source position `serde_json` appends to some of them: a refusal of the
+/// value, never a JSON syntax failure.
+fn json_rejection<T: serde::de::DeserializeOwned + core::fmt::Debug>(
+    text: &str,
+) -> Result<String, Box<dyn core::error::Error>> {
+    match serde_json::from_str::<T>(text) {
+        Err(refusal) if refusal.is_data() => {
+            let message = refusal.to_string();
+            let end = message.rfind(" at line ").unwrap_or(message.len());
+            Ok(message[..end].to_owned())
+        }
+        other => Err(format!("expected a data rejection, got {other:?}").into()),
+    }
 }
 
 fn make_keypair(
@@ -278,7 +326,7 @@ fn assert_relay_round_trip(
     let sealed = seal_relay(&ctx, relay_keyring.active_public_key(), &slot, payload, rng)?;
     assert_eq!(sealed.recipient_key_id(), relay_keyring.active_key_id());
     assert_eq!(
-        sealed.encapped_key_bytes().as_slice(),
+        sealed.encapped_key_bytes(),
         &sealed.as_bytes()
             [2 + XWING_KEY_ID_BYTES..2 + XWING_KEY_ID_BYTES + XWING_ENCAPPED_KEY_BYTES]
     );
@@ -353,7 +401,7 @@ fn round_trip_push_teaser_ed25519_and_p256() -> TestOutcome {
             push_keyring.active_key_id()
         );
         assert_eq!(
-            sealed_teaser.encapped_key_bytes().as_slice(),
+            sealed_teaser.encapped_key_bytes(),
             &sealed_teaser.as_bytes()
                 [2 + XWING_KEY_ID_BYTES..2 + XWING_KEY_ID_BYTES + XWING_ENCAPPED_KEY_BYTES]
         );
@@ -455,10 +503,8 @@ fn non_transferable_basic_prefix_round_trip() -> TestOutcome {
             test_seed(seed_tag)?,
         )?;
         let prefix = infra_kp.basic_prefix();
-        assert_eq!(
-            parse_non_transferable_basic_prefix(&prefix.as_matter().to_qb64())?,
-            prefix
-        );
+        let node = InfraNodeAid::parse(&prefix.as_matter().to_qb64())?;
+        assert_eq!(node.as_basic_prefix(), &prefix);
 
         let sender_aid = Identifier::Basic(prefix.clone());
         let ctx = make_context(
@@ -475,12 +521,7 @@ fn non_transferable_basic_prefix_round_trip() -> TestOutcome {
             b"duplicity-alarm",
             &mut rng,
         )?;
-        let opened = open_relay(
-            &ctx,
-            &relay_keyring,
-            SenderAuthority::from(&prefix),
-            &sealed,
-        )?;
+        let opened = open_relay(&ctx, &relay_keyring, SenderAuthority::from(&node), &sealed)?;
         assert_eq!(opened.plaintext(), b"duplicity-alarm");
         assert_eq!(opened.verified_signature_count(), 1);
 
@@ -511,12 +552,12 @@ fn non_transferable_basic_prefix_round_trip() -> TestOutcome {
             ),
             Err(RelayCryptoError::SenderKeyNotActive)
         ));
-        let wrong_prefix = wrong_infra.basic_prefix();
+        let wrong_node = InfraNodeAid::new(wrong_infra.basic_prefix())?;
         assert!(matches!(
             open_relay(
                 &ctx,
                 &relay_keyring,
-                SenderAuthority::BasicPrefix(&wrong_prefix),
+                SenderAuthority::InfraNode(&wrong_node),
                 &sealed,
             ),
             Err(RelayCryptoError::SenderAidMismatch)
@@ -539,10 +580,16 @@ fn transferable_basic_prefix_refused_without_kel() -> TestOutcome {
     ] {
         let transferable_kp = SoftwareKeyPair::from_seed(alg, test_seed(seed_tag)?)?;
         let transferable_prefix: BasicPrefix<'static> = transferable_kp.basic_prefix();
-        assert!(matches!(
-            parse_non_transferable_basic_prefix(&transferable_prefix.as_matter().to_qb64()),
-            Err(RelayCryptoError::TransferableBasicPrefixRequiresKel)
-        ));
+        // A transferable prefix is never an infrastructure node, so no key-only
+        // authority can be built for it.
+        assert_eq!(
+            InfraNodeAid::new(transferable_prefix.clone()),
+            Err(RoleIdentifierError::TransferableInfraPrefix)
+        );
+        assert_eq!(
+            InfraNodeAid::parse(&transferable_prefix.as_matter().to_qb64()),
+            Err(RoleIdentifierError::TransferableInfraPrefix)
+        );
 
         let transferable_aid = Identifier::Basic(transferable_prefix.clone());
         let ctx = make_context(
@@ -559,37 +606,55 @@ fn transferable_basic_prefix_refused_without_kel() -> TestOutcome {
             b"forged-after-rotation",
             &mut rng,
         )?;
+        // The same public key under its non-transferable code is a different
+        // identifier: it does not prove the transferable sender the context names.
+        let same_key_node = SoftwareKeyPair::from_seed_with_transferability(
+            alg,
+            KeyTransferability::NonTransferable,
+            test_seed(seed_tag)?,
+        )?;
+        let same_key_prefix = same_key_node.basic_prefix();
+        assert_eq!(
+            same_key_prefix.as_matter().raw(),
+            transferable_prefix.as_matter().raw()
+        );
+        let same_key_authority = InfraNodeAid::new(same_key_prefix)?;
         assert!(matches!(
             open_relay(
                 &ctx,
                 &relay_keyring,
-                SenderAuthority::BasicPrefix(&transferable_prefix),
+                SenderAuthority::InfraNode(&same_key_authority),
                 &sealed,
             ),
-            Err(RelayCryptoError::TransferableBasicPrefixRequiresKel)
+            Err(RelayCryptoError::SenderAidMismatch)
         ));
     }
 
-    assert!(matches!(
-        parse_non_transferable_basic_prefix("not-qb64"),
-        Err(RelayCryptoError::InvalidContextEncoding)
-    ));
+    assert_eq!(
+        InfraNodeAid::parse("not-qb64"),
+        Err(RoleIdentifierError::Malformed)
+    );
     // Regression vectors discovered by Bolero libFuzzer: embedded `=` padding must fail closed without panicking.
     for fuzz_vector in ["", "RA----0=", "RJfRJJ0=JJ1"] {
-        assert!(matches!(
-            parse_non_transferable_basic_prefix(fuzz_vector),
-            Err(RelayCryptoError::InvalidContextEncoding)
-        ));
+        assert_eq!(
+            InfraNodeAid::parse(fuzz_vector),
+            Err(RoleIdentifierError::Malformed)
+        );
         assert_eq!(
             CommandSaid::parse(fuzz_vector),
             Err(RoleIdentifierError::Malformed)
         );
     }
-    let said_qb64 = CommandSaid::derive(&recipient.aid, &recipient.aid, b"x")?.to_qb64();
-    assert!(matches!(
-        parse_non_transferable_basic_prefix(&said_qb64),
-        Err(RelayCryptoError::InvalidContextEncoding)
-    ));
+    let said_qb64 = CommandSaid::derive(
+        &sender_of(&recipient.aid),
+        &device_of(&recipient.aid)?,
+        b"x",
+    )?
+    .to_qb64();
+    assert_eq!(
+        InfraNodeAid::parse(&said_qb64),
+        Err(RoleIdentifierError::Malformed)
+    );
     Ok(())
 }
 
@@ -839,14 +904,14 @@ fn bit_flip_tamper_across_all_wire_segments() -> TestOutcome {
     let mut bad_ver = orig.to_vec();
     bad_ver[0] ^= 0x01;
     assert!(matches!(
-        SealedRelayEnvelope::from_bytes(bad_ver),
+        SealedRelayEnvelope::from_bytes(Bytes::from(bad_ver)),
         Err(RelayCryptoError::UnsupportedWireVersion { version: 0x00 })
     ));
 
     let mut bad_purpose = orig.to_vec();
     bad_purpose[1] = 0x02;
     assert!(matches!(
-        SealedRelayEnvelope::from_bytes(bad_purpose),
+        SealedRelayEnvelope::from_bytes(Bytes::from(bad_purpose)),
         Err(RelayCryptoError::WirePurposeMismatch {
             expected: XWingKeyPurpose::RelayEnvelope,
             actual: 0x02
@@ -855,7 +920,7 @@ fn bit_flip_tamper_across_all_wire_segments() -> TestOutcome {
 
     let mut bad_kid = orig.to_vec();
     bad_kid[2] ^= 0x80;
-    let parsed_kid = SealedRelayEnvelope::from_bytes(bad_kid)?;
+    let parsed_kid = SealedRelayEnvelope::from_bytes(Bytes::from(bad_kid))?;
     assert!(matches!(
         open_relay(
             &ctx,
@@ -875,7 +940,7 @@ fn bit_flip_tamper_across_all_wire_segments() -> TestOutcome {
     for offset in tamper_offsets {
         let mut flipped = orig.to_vec();
         flipped[offset] ^= 0x01;
-        let parsed = SealedRelayEnvelope::from_bytes(flipped)?;
+        let parsed = SealedRelayEnvelope::from_bytes(Bytes::from(flipped))?;
         assert!(matches!(
             open_relay(
                 &ctx,
@@ -934,7 +999,7 @@ fn non_contributory_x25519_rejected_on_both_sender_and_receiver() -> TestOutcome
     for low_order in X25519_LOW_ORDER_POINTS {
         let mut bad_wire = sealed.as_bytes().to_vec();
         bad_wire[18 + 1088..18 + 1120].copy_from_slice(&low_order);
-        let parsed = SealedRelayEnvelope::from_bytes(bad_wire)?;
+        let parsed = SealedRelayEnvelope::from_bytes(Bytes::from(bad_wire))?;
         assert!(matches!(
             open_relay(
                 &ctx,
@@ -976,9 +1041,9 @@ fn wrong_aad_mutations_fail_closed() -> TestOutcome {
     )?;
 
     let wrong_sender_ctx = EnvelopeContext::new(
-        bob.aid.clone(),
-        bob.aid.clone(),
-        ctx.command_id().clone(),
+        sender_of(&bob.aid),
+        device_of(&bob.aid)?,
+        ctx.command_said().clone(),
         WakeClass::UserActionRequired,
     );
     assert!(matches!(
@@ -993,21 +1058,25 @@ fn wrong_aad_mutations_fail_closed() -> TestOutcome {
 
     let wrong_contexts = [
         EnvelopeContext::new(
-            alice.aid.clone(),
-            charlie.aid.clone(),
-            ctx.command_id().clone(),
+            sender_of(&alice.aid),
+            device_of(&charlie.aid)?,
+            ctx.command_said().clone(),
             WakeClass::UserActionRequired,
         ),
         EnvelopeContext::new(
-            alice.aid.clone(),
-            bob.aid.clone(),
-            CommandSaid::derive(&alice.aid, &bob.aid, b"cmd-swapped")?,
+            sender_of(&alice.aid),
+            device_of(&bob.aid)?,
+            CommandSaid::derive(
+                &sender_of(&alice.aid),
+                &device_of(&bob.aid)?,
+                b"cmd-swapped",
+            )?,
             WakeClass::UserActionRequired,
         ),
         EnvelopeContext::new(
-            alice.aid.clone(),
-            bob.aid.clone(),
-            ctx.command_id().clone(),
+            sender_of(&alice.aid),
+            device_of(&bob.aid)?,
+            ctx.command_said().clone(),
             WakeClass::BackgroundSync,
         ),
     ];
@@ -1217,11 +1286,11 @@ fn cross_purpose_refusal_across_keys_keyrings_and_wire_frames() -> TestOutcome {
         })
     ));
     assert!(matches!(
-        SealedRelayEnvelope::from_bytes(valid_teaser.as_bytes().to_vec()),
+        SealedRelayEnvelope::from_bytes(valid_teaser.shared().clone()),
         Err(RelayCryptoError::WirePurposeMismatch { .. })
     ));
     assert!(matches!(
-        SealedPushTeaser::from_bytes(valid_relay.as_bytes().to_vec()),
+        SealedPushTeaser::from_bytes(valid_relay.shared().clone()),
         Err(RelayCryptoError::WirePurposeMismatch { .. })
     ));
     assert!(matches!(
@@ -1587,7 +1656,7 @@ fn push_teaser_exact_2048_byte_bound_and_oversized_refusal() -> TestOutcome {
     let mut over_wire = sealed_exact.as_bytes().to_vec();
     over_wire.push(0x00);
     assert!(matches!(
-        SealedPushTeaser::from_bytes(over_wire),
+        SealedPushTeaser::from_bytes(Bytes::from(over_wire)),
         Err(RelayCryptoError::PushTeaserTooLarge {
             wire_bytes: 2_049,
             max_bytes: MAX_PUSH_TEASER_WIRE_BYTES
@@ -1600,23 +1669,96 @@ fn push_teaser_exact_2048_byte_bound_and_oversized_refusal() -> TestOutcome {
 #[cfg_attr(miri, ignore)]
 fn sealed_wire_from_bytes_min_and_max_bounds() {
     assert!(matches!(
-        SealedPushTeaser::from_bytes(vec![0u8; MIN_SEALED_WIRE_BYTES - 1]),
+        SealedPushTeaser::from_bytes(Bytes::from(vec![0u8; MIN_SEALED_WIRE_BYTES - 1])),
         Err(RelayCryptoError::WireFrameTooShort {
             actual: 1_249,
             min: MIN_SEALED_WIRE_BYTES
         })
     ));
     assert!(matches!(
-        SealedRelayEnvelope::from_bytes(vec![0u8; MIN_SEALED_WIRE_BYTES - 1]),
+        SealedRelayEnvelope::from_bytes(Bytes::from(vec![0u8; MIN_SEALED_WIRE_BYTES - 1])),
         Err(RelayCryptoError::WireFrameTooShort {
             actual: 1_249,
             min: MIN_SEALED_WIRE_BYTES
         })
     ));
     assert!(matches!(
-        SealedRelayEnvelope::from_bytes(vec![0u8; MAX_RELAY_ENVELOPE_WIRE_BYTES + 1]),
-        Err(RelayCryptoError::RelayEnvelopeTooLarge { .. })
+        SealedPushTeaser::from_bytes(Bytes::new()),
+        Err(RelayCryptoError::WireFrameTooShort {
+            actual: 0,
+            min: MIN_SEALED_WIRE_BYTES
+        })
     ));
+    // A frame of exactly the bound passes the size check and is refused only
+    // for its header; one byte more is refused for its size.
+    assert!(matches!(
+        SealedRelayEnvelope::from_bytes(Bytes::from(vec![0u8; HIGH_ASSURANCE_MAX_FRAME_BYTES])),
+        Err(RelayCryptoError::UnsupportedWireVersion { version: 0x00 })
+    ));
+    assert!(matches!(
+        SealedRelayEnvelope::from_bytes(Bytes::from(vec![0u8; HIGH_ASSURANCE_MAX_FRAME_BYTES + 1])),
+        Err(RelayCryptoError::RelayEnvelopeTooLarge {
+            wire_bytes: 131_073,
+            max_bytes: 131_072
+        })
+    ));
+}
+
+#[test]
+#[cfg_attr(miri, ignore)]
+fn relay_envelope_exact_128_kib_bound_and_oversized_refusal() -> TestOutcome {
+    let mut rng = DeterministicTestRng::from_tag(b"relay-bound");
+    let sender = incept_controller(KeyAlgorithm::Ed25519, 103)?;
+    let recipient = incept_controller(KeyAlgorithm::Ed25519, 104)?;
+    let relay_keyring =
+        XWingEncryptionKeyring::new(make_keypair(XWingKeyPurpose::RelayEnvelope, 105)?);
+    let ctx = make_context(
+        &sender.aid,
+        &recipient.aid,
+        b"relay-bound-check",
+        WakeClass::BackgroundSync,
+    )?;
+    let counting = CountingSigner::new(&sender.custody);
+    let slot = SenderSigningSlot::single_key(&counting);
+
+    let exact_max_pt = vec![b'A'; HIGH_ASSURANCE_MAX_FRAME_BYTES - MIN_SEALED_WIRE_BYTES];
+    let sealed_exact = seal_relay(
+        &ctx,
+        relay_keyring.active_public_key(),
+        &slot,
+        &exact_max_pt,
+        &mut rng,
+    )?;
+    assert_eq!(
+        sealed_exact.as_bytes().len(),
+        HIGH_ASSURANCE_MAX_FRAME_BYTES
+    );
+    assert_eq!(counting.calls(), 1);
+    let opened = open_relay(
+        &ctx,
+        &relay_keyring,
+        SenderAuthority::VerifiedKel(&sender.kel),
+        &sealed_exact,
+    )?;
+    assert_eq!(opened.plaintext(), exact_max_pt.as_slice());
+
+    // One plaintext byte more is refused before the signer is asked to sign.
+    let over_by_one_pt = vec![b'B'; exact_max_pt.len() + 1];
+    assert!(matches!(
+        seal_relay(
+            &ctx,
+            relay_keyring.active_public_key(),
+            &slot,
+            &over_by_one_pt,
+            &mut rng,
+        ),
+        Err(RelayCryptoError::RelayEnvelopeTooLarge {
+            wire_bytes: 131_073,
+            max_bytes: 131_072
+        })
+    ));
+    assert_eq!(counting.calls(), 1);
+    Ok(())
 }
 
 #[test]
@@ -1709,8 +1851,16 @@ fn key_id_ord_hash_and_partial_cmp_laws() -> TestOutcome {
 fn command_id_ord_hash_and_partial_cmp_laws() -> TestOutcome {
     let sender = incept_controller(KeyAlgorithm::Ed25519, 110)?;
     let recipient = incept_controller(KeyAlgorithm::Ed25519, 111)?;
-    let cmd1 = CommandSaid::derive(&sender.aid, &recipient.aid, b"cmd-1")?;
-    let cmd2 = CommandSaid::derive(&sender.aid, &recipient.aid, b"cmd-2")?;
+    let cmd1 = CommandSaid::derive(
+        &sender_of(&sender.aid),
+        &device_of(&recipient.aid)?,
+        b"cmd-1",
+    )?;
+    let cmd2 = CommandSaid::derive(
+        &sender_of(&sender.aid),
+        &device_of(&recipient.aid)?,
+        b"cmd-2",
+    )?;
     assert_eq!(CommandSaid::new(cmd1.as_said().clone()), cmd1);
     assert_eq!(CommandSaid::parse(&cmd1.to_qb64())?, cmd1);
     assert_ne!(cmd1, cmd2);
@@ -1725,27 +1875,16 @@ fn command_id_ord_hash_and_partial_cmp_laws() -> TestOutcome {
         CommandSaid::parse("invalid-said"),
         Err(RoleIdentifierError::Malformed)
     );
-    let sender_qb64 = ControllerAid::new(sender.aid.clone()).to_qb64();
-    let recipient_qb64 = ControllerAid::new(recipient.aid.clone()).to_qb64();
-    assert!(matches!(
-        EnvelopeContext::from_qb64(
-            &sender_qb64,
-            &recipient_qb64,
-            "invalid-said",
-            WakeClass::BackgroundSync,
-        ),
-        Err(RelayCryptoError::InvalidCommandId)
-    ));
-    assert_eq!(
-        EnvelopeContext::from_qb64(
-            &sender_qb64,
-            &recipient_qb64,
-            &cmd1.to_qb64(),
-            WakeClass::BackgroundSync,
-        )?
-        .command_id(),
-        &cmd1
+    let context = EnvelopeContext::new(
+        sender_of(&sender.aid),
+        device_of(&recipient.aid)?,
+        cmd1.clone(),
+        WakeClass::BackgroundSync,
     );
+    assert_eq!(context.sender_aid(), &sender_of(&sender.aid));
+    assert_eq!(context.recipient_node(), &device_of(&recipient.aid)?);
+    assert_eq!(context.command_said(), &cmd1);
+    assert_eq!(context.wake_class(), WakeClass::BackgroundSync);
     let mut cmd_btree = BTreeSet::new();
     cmd_btree.insert(cmd1.clone());
     cmd_btree.insert(cmd2.clone());
@@ -1761,17 +1900,100 @@ fn command_id_ord_hash_and_partial_cmp_laws() -> TestOutcome {
 #[test]
 #[cfg_attr(miri, ignore)]
 fn fail_closed_serde_across_all_wire_and_context_dtos() -> TestOutcome {
-    let mut rng = DeterministicTestRng::from_tag(b"serde-dtos");
     let sender = incept_controller(KeyAlgorithm::Ed25519, 114)?;
     let recipient = incept_controller(KeyAlgorithm::Ed25519, 115)?;
     let relay_ring =
         XWingEncryptionKeyring::new(make_keypair(XWingKeyPurpose::RelayEnvelope, 116)?);
-    let push_ring = XWingEncryptionKeyring::new(make_keypair(XWingKeyPurpose::PushTeaser, 117)?);
 
     let ctx = make_context(
         &sender.aid,
         &recipient.aid,
         b"dto-cmd",
+        WakeClass::UserActionRequired,
+    )?;
+    let pk = relay_ring.active_public_key().clone();
+    let kid = pk.key_id();
+    let cmd = ctx.command_said().clone();
+
+    // The context is one object of four canonical text fields, each re-validated on decode.
+    let ctx_json = serde_json::to_string(&ctx)?;
+    assert_eq!(
+        ctx_json,
+        format!(
+            r#"{{"sender_aid":"{}","recipient_node":"{}","command_said":"{}","wake_class":"UserActionRequired"}}"#,
+            ctx.sender_aid().to_qb64(),
+            ctx.recipient_node().to_qb64(),
+            cmd.to_qb64(),
+        )
+    );
+    assert_eq!(serde_json::from_str::<EnvelopeContext>(&ctx_json)?, ctx);
+    let basic_qb64 = sender.custody.current_verifying_key()?.to_qb64();
+    assert_eq!(
+        json_rejection::<EnvelopeContext>(
+            &ctx_json.replace(&ctx.recipient_node().to_qb64(), &basic_qb64)
+        )?,
+        RoleIdentifierError::DeviceNotSelfAddressing.to_string()
+    );
+    assert_eq!(
+        json_rejection::<EnvelopeContext>(&ctx_json.replace(&cmd.to_qb64(), "bad"))?,
+        RoleIdentifierError::Malformed.to_string()
+    );
+    assert_eq!(
+        json_rejection::<EnvelopeContext>(&ctx_json.replacen('{', r#"{"extra":1,"#, 1))?,
+        "unknown field `extra`, expected one of `sender_aid`, `recipient_node`, `command_said`, `wake_class`"
+    );
+
+    assert_eq!(
+        serde_json::from_str::<XWingKeyId>(&serde_json::to_string(&kid)?)?,
+        kid
+    );
+    assert_eq!(
+        json_rejection::<XWingKeyId>(r#"{"bytes":[0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0],"extra":1}"#)?,
+        "unknown field `extra`, expected `bytes`"
+    );
+
+    assert_eq!(
+        serde_json::from_str::<XWingPublicKey>(&serde_json::to_string(&pk)?)?,
+        pk
+    );
+    assert_eq!(
+        json_rejection::<XWingPublicKey>(r#"{"purpose":"RelayEnvelope","bytes":[1,2,3]}"#)?,
+        RelayCryptoError::<Infallible>::InvalidPublicKeyLength { actual: 3 }.to_string()
+    );
+
+    assert_eq!(
+        serde_json::to_string(&cmd)?,
+        format!("\"{}\"", cmd.to_qb64())
+    );
+    assert_eq!(
+        serde_json::from_str::<CommandSaid>(&serde_json::to_string(&cmd)?)?,
+        cmd
+    );
+    assert_eq!(
+        json_rejection::<CommandSaid>(r#""bad""#)?,
+        RoleIdentifierError::Malformed.to_string()
+    );
+    Ok(())
+}
+
+/// One relay envelope and one push teaser, each sealing a four-byte plaintext.
+fn sealed_pair(
+    tag: &[u8],
+    first_seed: u8,
+) -> Result<(SealedRelayEnvelope, SealedPushTeaser), Box<dyn core::error::Error>> {
+    let mut rng = DeterministicTestRng::from_tag(tag);
+    let sender = incept_controller(KeyAlgorithm::Ed25519, first_seed)?;
+    let recipient = incept_controller(KeyAlgorithm::Ed25519, first_seed + 1)?;
+    let relay_ring = XWingEncryptionKeyring::new(make_keypair(
+        XWingKeyPurpose::RelayEnvelope,
+        first_seed + 2,
+    )?);
+    let push_ring =
+        XWingEncryptionKeyring::new(make_keypair(XWingKeyPurpose::PushTeaser, first_seed + 3)?);
+    let ctx = make_context(
+        &sender.aid,
+        &recipient.aid,
+        b"encodings-cmd",
         WakeClass::UserActionRequired,
     )?;
     let slot = SenderSigningSlot::single_key(&sender.custody);
@@ -1789,60 +2011,212 @@ fn fail_closed_serde_across_all_wire_and_context_dtos() -> TestOutcome {
         b"peek",
         &mut rng,
     )?;
-    let pk = relay_ring.active_public_key().clone();
-    let kid = pk.key_id();
-    let cmd = ctx.command_id().clone();
+    Ok((sealed, teaser))
+}
 
-    assert_eq!(
-        serde_json::from_str::<EnvelopeContext>(&serde_json::to_string(&ctx)?)?,
-        ctx
-    );
-    assert!(matches!(
-        EnvelopeContext::from_qb64("bad", "bad", &cmd.to_qb64(), WakeClass::BackgroundSync),
-        Err(RelayCryptoError::InvalidContextEncoding)
-    ));
+#[test]
+#[cfg_attr(miri, ignore)]
+fn sealed_frames_travel_as_one_cbor_byte_string() -> TestOutcome {
+    let (sealed, teaser) = sealed_pair(b"sealed-cbor", 130)?;
+    // 1,250 bytes of framing around a four-byte plaintext.
+    assert_eq!(sealed.as_bytes().len(), 1_254);
+    assert_eq!(teaser.as_bytes().len(), 1_254);
 
+    // CBOR major type 2 with a 16-bit length (0x59 0x04 0xE6), then the frame verbatim.
+    let sealed_cbor = cbor(&sealed)?;
+    assert_eq!(&sealed_cbor[..3], &[0x59, 0x04, 0xE6]);
+    assert_eq!(&sealed_cbor[3..], sealed.as_bytes());
     assert_eq!(
-        serde_json::from_str::<XWingKeyId>(&serde_json::to_string(&kid)?)?,
-        kid
-    );
-    assert!(
-        serde_json::from_str::<XWingKeyId>(
-            r#"{"bytes":[0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0],"extra":1}"#
-        )
-        .is_err()
-    );
-
-    assert_eq!(
-        serde_json::from_str::<XWingPublicKey>(&serde_json::to_string(&pk)?)?,
-        pk
-    );
-    assert!(
-        serde_json::from_str::<XWingPublicKey>(r#"{"purpose":"RelayEnvelope","bytes":[1,2,3]}"#)
-            .is_err()
-    );
-
-    assert_eq!(
-        serde_json::to_string(&cmd)?,
-        format!("\"{}\"", cmd.to_qb64())
-    );
-    assert_eq!(
-        serde_json::from_str::<CommandSaid>(&serde_json::to_string(&cmd)?)?,
-        cmd
-    );
-    assert!(serde_json::from_str::<CommandSaid>(r#""bad""#).is_err());
-
-    assert_eq!(
-        serde_json::from_str::<SealedRelayEnvelope>(&serde_json::to_string(&sealed)?)?,
+        ciborium::from_reader::<SealedRelayEnvelope, _>(sealed_cbor.as_slice())?,
         sealed
     );
-    assert!(serde_json::from_str::<SealedRelayEnvelope>(r#"{"bytes":[1,2,3]}"#).is_err());
-
+    let teaser_cbor = cbor(&teaser)?;
+    assert_eq!(&teaser_cbor[..3], &[0x59, 0x04, 0xE6]);
+    assert_eq!(&teaser_cbor[3..], teaser.as_bytes());
     assert_eq!(
-        serde_json::from_str::<SealedPushTeaser>(&serde_json::to_string(&teaser)?)?,
+        ciborium::from_reader::<SealedPushTeaser, _>(teaser_cbor.as_slice())?,
         teaser
     );
-    assert!(serde_json::from_str::<SealedPushTeaser>(r#"{"bytes":[1,2,3]}"#).is_err());
+    Ok(())
+}
+
+#[test]
+#[cfg_attr(miri, ignore)]
+fn sealed_frames_travel_as_unpadded_base64url_text() -> TestOutcome {
+    let (sealed, teaser) = sealed_pair(b"sealed-json", 134)?;
+
+    // 1,672 characters for 1,254 bytes, between two quotes.
+    let sealed_json = serde_json::to_string(&sealed)?;
+    assert_eq!(
+        sealed_json,
+        format!("\"{}\"", URL_SAFE_NO_PAD.encode(sealed.as_bytes()))
+    );
+    assert_eq!(sealed_json.len(), 1_674);
+    assert_eq!(
+        serde_json::from_str::<SealedRelayEnvelope>(&sealed_json)?,
+        sealed
+    );
+    let teaser_json = serde_json::to_string(&teaser)?;
+    assert_eq!(
+        teaser_json,
+        format!("\"{}\"", URL_SAFE_NO_PAD.encode(teaser.as_bytes()))
+    );
+    assert_eq!(teaser_json.len(), 1_674);
+    assert_eq!(
+        serde_json::from_str::<SealedPushTeaser>(&teaser_json)?,
+        teaser
+    );
+    Ok(())
+}
+
+#[test]
+#[cfg_attr(miri, ignore)]
+fn a_sealed_frame_decodes_only_as_the_kind_its_outer_header_names() -> TestOutcome {
+    let (sealed, teaser) = sealed_pair(b"sealed-kind", 138)?;
+    let relay_as_teaser = RelayCryptoError::<Infallible>::WirePurposeMismatch {
+        expected: XWingKeyPurpose::PushTeaser,
+        actual: 0x01,
+    }
+    .to_string();
+    let teaser_as_relay = RelayCryptoError::<Infallible>::WirePurposeMismatch {
+        expected: XWingKeyPurpose::RelayEnvelope,
+        actual: 0x02,
+    }
+    .to_string();
+
+    assert_eq!(
+        cbor_rejection::<SealedPushTeaser>(&cbor(&sealed)?)?,
+        relay_as_teaser
+    );
+    assert_eq!(
+        json_rejection::<SealedPushTeaser>(&serde_json::to_string(&sealed)?)?,
+        relay_as_teaser
+    );
+    assert_eq!(
+        cbor_rejection::<SealedRelayEnvelope>(&cbor(&teaser)?)?,
+        teaser_as_relay
+    );
+    assert_eq!(
+        json_rejection::<SealedRelayEnvelope>(&serde_json::to_string(&teaser)?)?,
+        teaser_as_relay
+    );
+    Ok(())
+}
+
+#[test]
+#[cfg_attr(miri, ignore)]
+fn each_encoding_accepts_a_sealed_frame_only_in_its_own_form() -> TestOutcome {
+    let (sealed, _teaser) = sealed_pair(b"sealed-form", 142)?;
+    let expected_form = "a sealed frame as one byte string or unpadded URL-safe Base64 text";
+
+    assert_eq!(
+        json_rejection::<SealedRelayEnvelope>(r#"{"bytes":[1,2,3]}"#)?,
+        format!("invalid type: map, expected {expected_form}")
+    );
+    assert_eq!(
+        json_rejection::<SealedPushTeaser>("[1,2,3]")?,
+        format!("invalid type: sequence, expected {expected_form}")
+    );
+    // The text form a human-readable encoding carries is not a CBOR byte string.
+    let text = URL_SAFE_NO_PAD.encode(sealed.as_bytes());
+    assert_eq!(
+        cbor_rejection::<SealedRelayEnvelope>(&cbor(&text)?)?,
+        "invalid type: string, expected byte buffer"
+    );
+    assert_eq!(
+        cbor_rejection::<SealedPushTeaser>(&cbor(&vec![1_u8, 2, 3])?)?,
+        format!("invalid type: sequence, expected {expected_form}")
+    );
+    Ok(())
+}
+
+#[test]
+#[cfg_attr(miri, ignore)]
+fn sealed_frame_text_must_be_canonical_unpadded_base64url() -> TestOutcome {
+    let mut rng = DeterministicTestRng::from_tag(b"sealed-text");
+    let sender = incept_controller(KeyAlgorithm::Ed25519, 146)?;
+    let recipient = incept_controller(KeyAlgorithm::Ed25519, 147)?;
+    let relay_ring =
+        XWingEncryptionKeyring::new(make_keypair(XWingKeyPurpose::RelayEnvelope, 148)?);
+    let ctx = make_context(
+        &sender.aid,
+        &recipient.aid,
+        b"text-cmd",
+        WakeClass::BackgroundSync,
+    )?;
+    let slot = SenderSigningSlot::single_key(&sender.custody);
+    // 1,255 bytes leave one byte in the final Base64 group: two characters
+    // whose last carries four bits that must be zero.
+    let sealed = seal_relay(
+        &ctx,
+        relay_ring.active_public_key(),
+        &slot,
+        b"body!",
+        &mut rng,
+    )?;
+    assert_eq!(sealed.as_bytes().len(), 1_255);
+    let text = URL_SAFE_NO_PAD.encode(sealed.as_bytes());
+    assert_eq!(text.len(), 1_674);
+    let refusal = |reason: Base64DecodeError| {
+        RelayCryptoError::<Infallible>::WireTextEncoding { reason }.to_string()
+    };
+    let decode = |text: &str| json_rejection::<SealedRelayEnvelope>(&format!("\"{text}\""));
+
+    assert_eq!(
+        serde_json::from_str::<SealedRelayEnvelope>(&format!("\"{text}\""))?,
+        sealed
+    );
+    // Padding is refused even though it decodes to the same bytes elsewhere.
+    assert_eq!(
+        decode(&format!("{text}=="))?,
+        refusal(Base64DecodeError::InvalidPadding)
+    );
+    // Three more characters leave one in the final group: a length no byte string encodes to.
+    assert_eq!(
+        decode(&format!("{text}AAA"))?,
+        refusal(Base64DecodeError::InvalidLength(1_677))
+    );
+    // Non-zero bits after the last byte would give one frame a second spelling.
+    let last = text.as_bytes()[1_673];
+    let spare_bits_set = match last {
+        b'A' => b'B',
+        b'Q' => b'R',
+        b'g' => b'h',
+        b'w' => b'x',
+        other => return Err(format!("final symbol {other} carries non-zero spare bits").into()),
+    };
+    let mut second_spelling = text.clone().into_bytes();
+    second_spelling[1_673] = spare_bits_set;
+    assert_eq!(
+        decode(std::str::from_utf8(&second_spelling)?)?,
+        refusal(Base64DecodeError::InvalidLastSymbol(1_673, spare_bits_set))
+    );
+    // The standard alphabet's `+` is not in the URL-safe alphabet.
+    let mut standard_alphabet = text.into_bytes();
+    standard_alphabet[100] = b'+';
+    assert_eq!(
+        decode(std::str::from_utf8(&standard_alphabet)?)?,
+        refusal(Base64DecodeError::InvalidByte(100, b'+'))
+    );
+    // Size bounds are applied to the decoded length before any byte is decoded.
+    assert_eq!(
+        decode("AQID")?,
+        RelayCryptoError::<Infallible>::WireFrameTooShort {
+            actual: 3,
+            min: MIN_SEALED_WIRE_BYTES
+        }
+        .to_string()
+    );
+    let too_large = RelayCryptoError::<Infallible>::RelayEnvelopeTooLarge {
+        wire_bytes: 131_073,
+        max_bytes: 131_072,
+    }
+    .to_string();
+    let oversize_text = "A".repeat(174_764);
+    assert_eq!(decode(&oversize_text)?, too_large);
+    // An over-long text is refused for its size without its symbols being read.
+    let oversize_and_malformed = format!("+{}", "A".repeat(174_763));
+    assert_eq!(decode(&oversize_and_malformed)?, too_large);
     Ok(())
 }
 
@@ -1857,9 +2231,13 @@ fn miri_exercised_xwing_relay_push_and_secret_box_smoke() -> TestOutcome {
         KeyTransferability::NonTransferable,
         test_seed(120)?,
     )?;
-    let prefix = infra.basic_prefix();
-    let aid = Identifier::Basic(prefix.clone());
-    let ctx = make_context(&aid, &aid, b"miri-cmd", WakeClass::UserActionRequired)?;
+    let node = InfraNodeAid::new(infra.basic_prefix())?;
+    let aid = Identifier::Basic(node.as_basic_prefix().clone());
+    let device = Identifier::SelfAddressing(Said::from_matter(digest(
+        DigestCode::Blake3_256,
+        b"miri-device",
+    )?));
+    let ctx = make_context(&aid, &device, b"miri-cmd", WakeClass::UserActionRequired)?;
     let slot = SenderSigningSlot::single_key(&infra);
 
     let push_kp = make_keypair(XWingKeyPurpose::PushTeaser, 121)?;
@@ -1870,12 +2248,7 @@ fn miri_exercised_xwing_relay_push_and_secret_box_smoke() -> TestOutcome {
     ));
     let sealed = seal_push_teaser(&ctx, reloaded.active_public_key(), &slot, b"hi", &mut rng)?;
     assert!(sealed.as_bytes().len() <= MAX_PUSH_TEASER_WIRE_BYTES);
-    let opened = open_push_teaser(
-        &ctx,
-        &reloaded,
-        SenderAuthority::BasicPrefix(&prefix),
-        &sealed,
-    )?;
+    let opened = open_push_teaser(&ctx, &reloaded, SenderAuthority::InfraNode(&node), &sealed)?;
     assert_eq!(opened.plaintext(), b"hi");
     assert_eq!(opened.verified_signature_count(), 1);
     Ok(())
@@ -2001,21 +2374,23 @@ proptest! {
         // Mutated AAD (wake_class or command_id) MUST fail closed.
         let mutated_ctx = if mutate_wake {
             EnvelopeContext::new(
-                sender.aid.clone(),
-                recipient.aid.clone(),
-                ctx.command_id().clone(),
+                ctx.sender_aid().clone(),
+                ctx.recipient_node().clone(),
+                ctx.command_said().clone(),
                 WakeClass::BackgroundSync,
             )
         } else {
             let mut altered = payload.clone();
             altered.push(0xFF);
-            let Ok(alt_cmd) = CommandSaid::derive(&sender.aid, &recipient.aid, &altered) else {
+            let Ok(alt_cmd) =
+                CommandSaid::derive(ctx.sender_aid(), ctx.recipient_node(), &altered)
+            else {
                 prop_assert!(false, "alt cmd");
                 return Ok(());
             };
             EnvelopeContext::new(
-                sender.aid,
-                recipient.aid,
+                ctx.sender_aid().clone(),
+                ctx.recipient_node().clone(),
                 alt_cmd,
                 WakeClass::UserActionRequired,
             )

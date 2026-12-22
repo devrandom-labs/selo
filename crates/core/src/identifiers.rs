@@ -25,6 +25,14 @@ pub enum RoleIdentifierError {
     /// An infrastructure node identifier must be a non-transferable basic prefix.
     #[error("infrastructure node identifier must be a non-transferable basic prefix")]
     TransferableInfraPrefix,
+    /// A controller identifier must be transferable: its key authority lives
+    /// in a key event log, which a non-transferable basic prefix cannot have.
+    #[error("controller identifier must be transferable")]
+    NonTransferableController,
+    /// A device node identifier must be self-addressing: a delegated
+    /// identifier is the digest of its own delegated inception.
+    #[error("device node identifier must be self-addressing")]
+    DeviceNotSelfAddressing,
 }
 
 /// A KERI sequence number could not advance past the largest ordinal.
@@ -63,10 +71,26 @@ fn identifier_identity<'a>(identifier: &'a Identifier<'_>) -> CanonicalIdentity<
     }
 }
 
-fn identifier_qb64(identifier: &Identifier<'_>) -> String {
+/// Canonical qualified Base64 text of `identifier`.
+pub(crate) fn identifier_qb64(identifier: &Identifier<'_>) -> String {
     match identifier {
         Identifier::Basic(prefix) => prefix.to_qb64(),
         Identifier::SelfAddressing(said) => said.to_qb64(),
+    }
+}
+
+const fn transferable_controller(identifier: &Identifier<'_>) -> Result<(), RoleIdentifierError> {
+    if identifier.is_transferable() {
+        Ok(())
+    } else {
+        Err(RoleIdentifierError::NonTransferableController)
+    }
+}
+
+const fn self_addressing_device(identifier: &Identifier<'_>) -> Result<(), RoleIdentifierError> {
+    match identifier {
+        Identifier::SelfAddressing(_) => Ok(()),
+        Identifier::Basic(_) => Err(RoleIdentifierError::DeviceNotSelfAddressing),
     }
 }
 
@@ -175,7 +199,8 @@ impl InfraNodeAid {
 
 canonical_text_role!(InfraNodeAid, prefix_identity);
 
-/// Accountable root or organizational controller identifier.
+/// Accountable root or organizational controller identifier: transferable,
+/// so its key authority lives in a key event log.
 ///
 /// ```compile_fail,E0308
 /// use selo_core::{ControllerAid, DeviceNodeAid};
@@ -190,6 +215,9 @@ pub struct ControllerAid(Identifier<'static>);
 
 /// Per-device delegated identifier: the sole legal key of a relay mailbox.
 ///
+/// A delegated identifier is self-addressing, so no basic prefix — and no
+/// infrastructure node — is a device.
+///
 /// ```compile_fail,E0308
 /// use selo_core::{ControllerAid, DeviceNodeAid};
 /// fn requires_controller(_: &ControllerAid) {}
@@ -202,23 +230,27 @@ pub struct ControllerAid(Identifier<'static>);
 pub struct DeviceNodeAid(Identifier<'static>);
 
 macro_rules! identifier_role {
-    ($role:ident) => {
+    ($role:ident, $admissible:path, $refusal:literal) => {
         impl $role {
-            /// Brand `identifier` with this role.
-            #[must_use]
-            pub const fn new(identifier: Identifier<'static>) -> Self {
-                Self(identifier)
+            /// Admit `identifier` into this role.
+            ///
+            /// # Errors
+            #[doc = $refusal]
+            pub fn new(identifier: Identifier<'static>) -> Result<Self, RoleIdentifierError> {
+                $admissible(&identifier)?;
+                Ok(Self(identifier))
             }
 
             /// Parse canonical qualified Base64 text.
             ///
             /// # Errors
             /// Returns [`RoleIdentifierError::Malformed`] if `qb64` is not a
-            /// canonical basic prefix or self-addressing identifier.
+            /// canonical basic prefix or self-addressing identifier, or the
+            /// error [`Self::new`] returns for an identifier the role refuses.
             pub fn parse(qb64: &str) -> Result<Self, RoleIdentifierError> {
                 parse_identifier_qb64(qb64)
-                    .map(Self)
                     .ok_or(RoleIdentifierError::Malformed)
+                    .and_then(Self::new)
             }
 
             /// Borrow the underlying KERI identifier.
@@ -238,8 +270,84 @@ macro_rules! identifier_role {
     };
 }
 
-identifier_role!(ControllerAid);
-identifier_role!(DeviceNodeAid);
+identifier_role!(
+    ControllerAid,
+    transferable_controller,
+    "Returns [`RoleIdentifierError::NonTransferableController`] for a non-transferable basic prefix."
+);
+identifier_role!(
+    DeviceNodeAid,
+    self_addressing_device,
+    "Returns [`RoleIdentifierError::DeviceNotSelfAddressing`] for a basic prefix."
+);
+
+/// Identifier a sealed envelope names as its sender.
+///
+/// Any identifier can send: a controller or a delegated device proves the
+/// claim against its verified key event log, an infrastructure node against
+/// its own public key. Naming a sender is a claim, never authority.
+///
+/// ```compile_fail,E0308
+/// use selo_core::{DeviceNodeAid, SenderAid};
+/// fn requires_recipient(_: &DeviceNodeAid) {}
+/// fn misuse(sender: &SenderAid) {
+///     requires_recipient(sender);
+/// }
+/// ```
+#[derive(Clone, Debug, Eq, PartialEq)]
+#[repr(transparent)]
+pub struct SenderAid(Identifier<'static>);
+
+impl SenderAid {
+    /// Brand `identifier` as an envelope sender.
+    #[must_use]
+    pub const fn new(identifier: Identifier<'static>) -> Self {
+        Self(identifier)
+    }
+
+    /// Parse canonical qualified Base64 text.
+    ///
+    /// # Errors
+    /// Returns [`RoleIdentifierError::Malformed`] if `qb64` is not a canonical
+    /// basic prefix or self-addressing identifier.
+    pub fn parse(qb64: &str) -> Result<Self, RoleIdentifierError> {
+        parse_identifier_qb64(qb64)
+            .map(Self)
+            .ok_or(RoleIdentifierError::Malformed)
+    }
+
+    /// Borrow the underlying KERI identifier.
+    #[must_use]
+    pub const fn as_identifier(&self) -> &Identifier<'static> {
+        &self.0
+    }
+
+    /// Canonical qualified Base64 text.
+    #[must_use]
+    pub fn to_qb64(&self) -> String {
+        identifier_qb64(&self.0)
+    }
+}
+
+canonical_text_role!(SenderAid, identifier_identity);
+
+impl From<ControllerAid> for SenderAid {
+    fn from(controller: ControllerAid) -> Self {
+        Self(controller.0)
+    }
+}
+
+impl From<DeviceNodeAid> for SenderAid {
+    fn from(device: DeviceNodeAid) -> Self {
+        Self(device.0)
+    }
+}
+
+impl From<InfraNodeAid> for SenderAid {
+    fn from(node: InfraNodeAid) -> Self {
+        Self(Identifier::Basic(node.0))
+    }
+}
 
 /// SAID of one key event.
 ///

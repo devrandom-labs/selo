@@ -3852,6 +3852,7 @@ version = "0.1.0"
 dependencies = [
  "aes-gcm",
  "argon2",
+ "base64 0.22.1",
  "bech32",
  "blake3",
  "bytes",

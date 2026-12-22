@@ -12,6 +12,7 @@ extern crate std;
 
 mod controller;
 mod custody;
+mod envelope_context;
 mod error;
 mod event_framing;
 mod frame;
@@ -20,7 +21,11 @@ mod pre_verified;
 mod recovery;
 mod relay_crypto;
 mod rotation;
+mod sealed_inner;
+mod sealed_wire;
 mod sole_signer;
+mod xwing_keyring;
+mod xwing_keys;
 
 use cesr::core::matter::builder::MatterBuilder;
 use cesr::core::matter::code::{DigestCode, VerKeyCode};
@@ -30,6 +35,7 @@ use serde::{Deserialize, Serialize};
 use subtle::ConstantTimeEq;
 
 pub use argon2::Error as Argon2Error;
+pub use base64::DecodeError as Base64DecodeError;
 pub use controller::{
     AnchoredInteraction, ControllerLedger, DelegatedInception, InceptedIdentity, InceptionConfig,
     NextKeyStrategy, RotationPlan, abandon_orphaned_rotation, abandon_rotation, delegate_incept,
@@ -41,16 +47,17 @@ pub use custody::{
     SoftwareCustody, SoftwareCustodyCheckpoint, SoftwareKeyPair, StageRotationOrder,
     StagedAbandonTarget, StagedKeyMaterial,
 };
+pub use envelope_context::EnvelopeContext;
 pub use error::{
     ControllerError, CustodyError, FrameValidationError, RecoveryError, RelayCryptoError,
-    RotationTransitionError, TeaserBoundError,
+    RotationTransitionError,
 };
-pub use frame::{BoundedTeaserBytes, CesrFrame, HIGH_ASSURANCE_MAX_FRAME_BYTES};
+pub use frame::{CesrFrame, HIGH_ASSURANCE_MAX_FRAME_BYTES};
 pub use hpke::HpkeError;
 pub use hpke::rand_core::{CryptoRng, Rng, TryCryptoRng, TryRng, UnwrapErr};
 pub use identifiers::{
     CommandSaid, ControllerAid, DelEvidenceSaid, DeviceNodeAid, EnvelopeSaid, EventSaid,
-    InfraNodeAid, RoleIdentifierError, SequenceNo, SequenceOverflowError,
+    InfraNodeAid, RoleIdentifierError, SenderAid, SequenceNo, SequenceOverflowError,
 };
 pub use pre_verified::{PreVerifiedEvent, PreVerifiedEventError};
 pub use recovery::{
@@ -66,13 +73,8 @@ pub use recovery::{
     open_recovery_kit, seal_recovery_kit,
 };
 pub use relay_crypto::{
-    DecryptionKeySlot, EnvelopeContext, HPKE_AEAD_TAG_BYTES, MAX_INNER_SIGNATURES,
-    MAX_PUSH_TEASER_WIRE_BYTES, MAX_RELAY_ENVELOPE_WIRE_BYTES, MIN_SEALED_WIRE_BYTES,
-    OpenedPushTeaser, OpenedRelayEnvelope, RetirePreviousOutcome, SealedPushTeaser,
-    SealedRelayEnvelope, SenderAuthority, SenderSigningSlot, XWING_ENCAPPED_KEY_BYTES,
-    XWING_KEY_ID_BYTES, XWING_PUBLIC_KEY_BYTES, XWingEncryptionKeyring, XWingKeyId, XWingKeyPair,
-    XWingKeyPurpose, XWingKeySlot, XWingPublicKey, envelope_signing_transcript, open_push_teaser,
-    open_relay, parse_non_transferable_basic_prefix, seal_push_teaser,
+    OpenedPushTeaser, OpenedRelayEnvelope, SenderAuthority, SenderSigningSlot,
+    envelope_signing_transcript, open_push_teaser, open_relay, seal_push_teaser,
     seal_push_teaser_with_signatures, seal_relay, seal_relay_with_signatures,
 };
 pub use rotation::{
@@ -80,7 +82,18 @@ pub use rotation::{
     PendingRotation, PrepareOutcome, RotationCommandId, RotationKind, RotationLedger,
     RotationPhase,
 };
+pub use sealed_inner::MAX_INNER_SIGNATURES;
+pub use sealed_wire::{
+    MAX_PUSH_TEASER_WIRE_BYTES, MIN_SEALED_WIRE_BYTES, SealedPushTeaser, SealedRelayEnvelope,
+};
 pub use secrecy::{ExposeSecret, SecretBox};
+pub use xwing_keyring::{
+    DecryptionKeySlot, RetirePreviousOutcome, XWingEncryptionKeyring, XWingKeySlot,
+};
+pub use xwing_keys::{
+    HPKE_AEAD_TAG_BYTES, XWING_ENCAPPED_KEY_BYTES, XWING_KEY_ID_BYTES, XWING_PUBLIC_KEY_BYTES,
+    XWingKeyId, XWingKeyPair, XWingKeyPurpose, XWingPublicKey,
+};
 pub use zeroize::Zeroizing;
 
 /// Maximum length in bytes of an opaque device-scoped [`PromotionTicket`].

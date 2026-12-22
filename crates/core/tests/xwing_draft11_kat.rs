@@ -7,12 +7,15 @@
 
 use core::convert::Infallible;
 
+use bytes::Bytes;
 use hpke::kem::XWingRejectNonContrib;
 use hpke::{Deserializable, Kem, Serializable};
 use selo_core::{
-    CommandSaid, EnvelopeContext, ExposeSecret, InceptionConfig, KeyAlgorithm, SecretSeed,
-    SenderAuthority, SenderSigningSlot, SoftwareCustody, TryCryptoRng, TryRng, WakeClass,
-    XWingEncryptionKeyring, XWingKeyPair, XWingKeyPurpose, incept, open_relay, seal_relay,
+    CommandSaid, DeviceNodeAid, EnvelopeContext, ExposeSecret, HpkeError, InceptionConfig,
+    KeyAlgorithm, RelayCryptoError, SealedRelayEnvelope, SecretSeed, SenderAid, SenderAuthority,
+    SenderSigningSlot, SoftwareCustody, TryCryptoRng, TryRng, WakeClass, XWING_KEY_ID_BYTES,
+    XWingEncryptionKeyring, XWingKeyPair, XWingKeyPurpose, incept, open_push_teaser, open_relay,
+    seal_push_teaser, seal_relay,
 };
 use selo_verify::{VerificationPolicy, VerifiedKel, Verifier};
 use serde::Deserialize;
@@ -154,13 +157,39 @@ fn incept_sender(tag: &[u8]) -> Result<Sender, Box<dyn core::error::Error>> {
     Ok(Sender { custody, kel })
 }
 
-fn draft11_key_pair(answer: &KnownAnswer) -> Result<XWingKeyPair, Box<dyn core::error::Error>> {
+fn draft11_key_pair(
+    answer: &KnownAnswer,
+    purpose: XWingKeyPurpose,
+) -> Result<XWingKeyPair, Box<dyn core::error::Error>> {
     let mut seed = answer.seed;
     Ok(XWingKeyPair::from_xwing_seed(
-        XWingKeyPurpose::RelayEnvelope,
+        purpose,
         SecretSeed::from_bytes(&mut seed)?,
     ))
 }
+
+/// Context in which `sender` seals to the device `recipient` stands in for.
+fn kat_context(
+    sender: &Sender,
+    recipient: &Sender,
+) -> Result<EnvelopeContext, Box<dyn core::error::Error>> {
+    let sender_aid = SenderAid::new(sender.kel.state().prefix().clone().into_static());
+    let recipient_node = DeviceNodeAid::new(recipient.kel.state().prefix().clone().into_static())?;
+    let command_said = CommandSaid::derive(&sender_aid, &recipient_node, b"cmd:xwing-kat")?;
+    Ok(EnvelopeContext::new(
+        sender_aid,
+        recipient_node,
+        command_said,
+        WakeClass::UserActionRequired,
+    ))
+}
+
+/// Byte offsets inside the 1,120-byte ciphertext `ct_M (1,088) || ct_X (32)`
+/// and the bit flipped there: both ends of the ML-KEM part and both ends of
+/// the X25519 part. The last flips the bit RFC 7748 masks out of the
+/// u-coordinate, which only the combiner's hash over `ct_X` still binds.
+const CIPHERTEXT_BIT_FLIPS: [(usize, u8); 4] =
+    [(0, 0x01), (1_087, 0x80), (1_088, 0x01), (1_119, 0x80)];
 
 #[test]
 fn corpus_holds_the_shared_secrets_printed_in_the_draft() -> TestOutcome {
@@ -179,7 +208,7 @@ fn corpus_holds_the_shared_secrets_printed_in_the_draft() -> TestOutcome {
 #[test]
 fn key_pair_from_a_draft11_seed_publishes_the_draft11_encapsulation_key() -> TestOutcome {
     for answer in known_answers()? {
-        let key_pair = draft11_key_pair(&answer)?;
+        let key_pair = draft11_key_pair(&answer, XWingKeyPurpose::RelayEnvelope)?;
         assert_eq!(
             key_pair.public_key().as_bytes().as_slice(),
             answer.encapsulation_key.as_slice()
@@ -225,22 +254,39 @@ fn decapsulation_recovers_the_draft11_shared_secret() -> TestOutcome {
 }
 
 #[test]
+fn one_flipped_ciphertext_bit_never_decapsulates_to_the_draft11_shared_secret() -> TestOutcome {
+    for answer in known_answers()? {
+        let decapsulation_key =
+            <XWingRejectNonContrib as Kem>::PrivateKey::from_bytes(&answer.decapsulation_key)?;
+        for (offset, bit) in CIPHERTEXT_BIT_FLIPS {
+            let mut flipped = answer.ciphertext.clone();
+            flipped[offset] ^= bit;
+            let ciphertext = <XWingRejectNonContrib as Kem>::EncappedKey::from_bytes(&flipped)?;
+
+            // ML-KEM rejects implicitly: decapsulation succeeds with an unrelated secret.
+            let shared_secret =
+                XWingRejectNonContrib::decap(&decapsulation_key, None, &ciphertext)?;
+
+            assert_ne!(
+                shared_secret.0.as_slice(),
+                answer.shared_secret.as_slice(),
+                "bit {bit:#04x} of ciphertext byte {offset}"
+            );
+        }
+    }
+    Ok(())
+}
+
+#[test]
 fn sealed_relay_envelope_carries_the_draft11_ciphertext_and_opens() -> TestOutcome {
     let sender = incept_sender(b"xwing-kat-sender")?;
     let recipient = incept_sender(b"xwing-kat-recipient")?;
-    let sender_aid = sender.kel.state().prefix().clone().into_static();
-    let recipient_aid = recipient.kel.state().prefix().clone().into_static();
-    let command_id = CommandSaid::derive(&sender_aid, &recipient_aid, b"cmd:xwing-kat")?;
-    let context = EnvelopeContext::new(
-        sender_aid,
-        recipient_aid,
-        command_id,
-        WakeClass::UserActionRequired,
-    );
+    let context = kat_context(&sender, &recipient)?;
     let slot = SenderSigningSlot::from_verified_kel(&sender.custody, &sender.kel)?;
 
     for answer in known_answers()? {
-        let keyring = XWingEncryptionKeyring::new(draft11_key_pair(&answer)?);
+        let keyring =
+            XWingEncryptionKeyring::new(draft11_key_pair(&answer, XWingKeyPurpose::RelayEnvelope)?);
         let mut randomness = ReplayedRandomness::new(&answer.encapsulation_randomness);
         let sealed = seal_relay(
             &context,
@@ -249,10 +295,7 @@ fn sealed_relay_envelope_carries_the_draft11_ciphertext_and_opens() -> TestOutco
             b"draft-11 payload",
             &mut randomness,
         )?;
-        assert_eq!(
-            sealed.encapped_key_bytes().as_slice(),
-            answer.ciphertext.as_slice()
-        );
+        assert_eq!(sealed.encapped_key_bytes(), answer.ciphertext.as_slice());
         assert_eq!(randomness.unread, b"");
         assert_eq!(randomness.draw, Draw::WithinTranscript);
 
@@ -263,6 +306,111 @@ fn sealed_relay_envelope_carries_the_draft11_ciphertext_and_opens() -> TestOutco
             &sealed,
         )?;
         assert_eq!(opened.plaintext(), b"draft-11 payload");
+    }
+    Ok(())
+}
+
+#[test]
+fn sealed_relay_envelope_with_one_flipped_ciphertext_bit_does_not_open() -> TestOutcome {
+    let sender = incept_sender(b"xwing-kat-sender")?;
+    let recipient = incept_sender(b"xwing-kat-recipient")?;
+    let context = kat_context(&sender, &recipient)?;
+    let slot = SenderSigningSlot::from_verified_kel(&sender.custody, &sender.kel)?;
+    // The encapsulated key follows the version, purpose, and key identifier bytes.
+    let encapsulated_key_start = 2 + XWING_KEY_ID_BYTES;
+
+    for answer in known_answers()? {
+        let keyring =
+            XWingEncryptionKeyring::new(draft11_key_pair(&answer, XWingKeyPurpose::RelayEnvelope)?);
+        let mut randomness = ReplayedRandomness::new(&answer.encapsulation_randomness);
+        let sealed = seal_relay(
+            &context,
+            keyring.active_public_key(),
+            &slot,
+            b"draft-11 payload",
+            &mut randomness,
+        )?;
+
+        for (offset, bit) in CIPHERTEXT_BIT_FLIPS {
+            let mut wire = sealed.as_bytes().to_vec();
+            wire[encapsulated_key_start + offset] ^= bit;
+            let tampered = SealedRelayEnvelope::from_bytes(Bytes::from(wire))?;
+            assert_ne!(tampered.encapped_key_bytes(), answer.ciphertext.as_slice());
+
+            let outcome = open_relay(
+                &context,
+                &keyring,
+                SenderAuthority::from(&sender.kel),
+                &tampered,
+            );
+
+            assert!(
+                matches!(
+                    outcome,
+                    Err(RelayCryptoError::HpkeOpen {
+                        source: HpkeError::OpenError
+                    })
+                ),
+                "bit {bit:#04x} of ciphertext byte {offset}: {outcome:?}"
+            );
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn sealed_push_teaser_carries_the_draft11_ciphertext_and_opens() -> TestOutcome {
+    let sender = incept_sender(b"xwing-kat-sender")?;
+    let recipient = incept_sender(b"xwing-kat-recipient")?;
+    let context = kat_context(&sender, &recipient)?;
+    let slot = SenderSigningSlot::from_verified_kel(&sender.custody, &sender.kel)?;
+
+    for answer in known_answers()? {
+        let push_keyring =
+            XWingEncryptionKeyring::new(draft11_key_pair(&answer, XWingKeyPurpose::PushTeaser)?);
+        assert_eq!(
+            push_keyring.active_public_key().as_bytes().as_slice(),
+            answer.encapsulation_key.as_slice()
+        );
+        let mut randomness = ReplayedRandomness::new(&answer.encapsulation_randomness);
+        let teaser = seal_push_teaser(
+            &context,
+            push_keyring.active_public_key(),
+            &slot,
+            b"draft-11 teaser",
+            &mut randomness,
+        )?;
+        assert_eq!(teaser.encapped_key_bytes(), answer.ciphertext.as_slice());
+        assert_eq!(randomness.unread, b"");
+        assert_eq!(randomness.draw, Draw::WithinTranscript);
+
+        let opened = open_push_teaser(
+            &context,
+            &push_keyring,
+            SenderAuthority::from(&sender.kel),
+            &teaser,
+        )?;
+        assert_eq!(opened.plaintext(), b"draft-11 teaser");
+
+        // The same draft-11 key bound to the relay purpose refuses the teaser.
+        let relay_keyring =
+            XWingEncryptionKeyring::new(draft11_key_pair(&answer, XWingKeyPurpose::RelayEnvelope)?);
+        let cross_purpose = open_push_teaser(
+            &context,
+            &relay_keyring,
+            SenderAuthority::from(&sender.kel),
+            &teaser,
+        );
+        assert!(
+            matches!(
+                cross_purpose,
+                Err(RelayCryptoError::KeyPurposeMismatch {
+                    expected: XWingKeyPurpose::PushTeaser,
+                    actual: XWingKeyPurpose::RelayEnvelope
+                })
+            ),
+            "{cross_purpose:?}"
+        );
     }
     Ok(())
 }
