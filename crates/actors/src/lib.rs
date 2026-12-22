@@ -8,6 +8,7 @@
 
 mod escrow_store;
 mod in_memory_table;
+mod kel_entity;
 mod receipt_store;
 mod relay_queue;
 mod store_fault;
@@ -18,7 +19,10 @@ pub use escrow_store::{
     EscrowStore, EscrowTableCall, EvictExpired, InMemoryEscrowStore, InMemoryEscrowTable,
     ParkEvent, ParkedEvent, ParkedEvents, ReadParked, ReleaseParked,
 };
-
+pub use kel_entity::{
+    CommittedKelRecord, KelAggregateId, KelAggregateState, KelEntity, KelEventLimit,
+    KelLedgerEvent, KelLogHealth, KelRejection, SubmitKelEvent, WitnessAdmissionPolicy,
+};
 pub use receipt_store::{
     InMemoryReceiptStore, InMemoryReceiptTable, PlaceReceipt, ReadReceipt, ReadReceiptRange,
     ReceiptCoordinate, ReceiptLookup, ReceiptPlacement, ReceiptPlacementRefusal, ReceiptRange,

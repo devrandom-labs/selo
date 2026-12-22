@@ -9,13 +9,22 @@ repository.workspace = true
 description = "Pure Bombay actors, durable KEL aggregates and backend-neutral storage contracts for the Selo network roles"
 
 [dependencies]
+selo-verify = { workspace = true, features = ["std"] }
 selo-core = { workspace = true, features = ["std"] }
 selo-bombay = { workspace = true }
 bombay = { workspace = true, features = ["durable", "remote"] }
+keri = { workspace = true, features = ["std"] }
+keri-codec = { workspace = true, features = ["alloc"] }
+keri-events = { workspace = true, features = ["std"] }
+mnesis = { workspace = true, features = ["derive"] }
+serde = { workspace = true, features = ["std"] }
 thiserror = { workspace = true, features = ["std"] }
 
 [dev-dependencies]
 selo-store-conformance = { workspace = true }
+bytes = { workspace = true }
+cesr = { workspace = true, features = ["core", "crypto", "std"] }
+cesr-stream = { workspace = true, features = ["std"] }
 tokio = { workspace = true, features = ["macros", "rt-multi-thread", "time"] }
 
 [lints]
