@@ -21,24 +21,28 @@ repository = "https://github.com/devrandom-labs/selo"
 
 [workspace.dependencies]
 # Pure sans-IO CESR & KERI foundation (MIT OR Apache-2.0)
-cesr = { package = "cesr-rs", version = "0.12.0", default-features = false }
-cesr-stream = { version = "0.7.0", default-features = false }
-keri-events = { version = "0.6.0", default-features = false }
-keri-codec = { version = "0.10.0", default-features = false }
-keri = { package = "keri-rs", version = "0.1.0", default-features = false }
+cesr = { package = "cesr-rs", version = "0.13.0", default-features = false }
+cesr-stream = { version = "0.8.0", default-features = false }
+keri-events = { version = "0.7.0", default-features = false }
+keri-codec = { version = "0.11.0", default-features = false }
+keri = { package = "keri-rs", version = "0.2.0", default-features = false }
 
 # Event-sourcing & storage (MIT OR Apache-2.0)
-mnesis = { version = "0.7.0", default-features = false, features = ["std"] }
-mnesis-store = { version = "0.7.0", default-features = false, features = ["std"] }
-mnesis-inmemory = "0.7.0"
-mnesis-fjall = "0.7.0"
-mnesis-postgres = "0.7.0"
+mnesis = { version = "0.8.0", default-features = false, features = ["std"] }
+mnesis-store = { version = "0.8.0", default-features = false, features = ["std"] }
+mnesis-inmemory = "0.8.0"
+mnesis-fjall = "0.8.0"
+mnesis-postgres = "0.8.0"
 
 # Actor & mTLS Zenoh mesh runtime (AGPL-3.0-only)
-bombay = { package = "bombay-rs", version = "0.16.0" }
+bombay = { package = "bombay-rs", version = "0.20.0" }
 
 # Core utilities
+bytes = { version = "1.12", default-features = false }
+ciborium = { version = "0.2.2", default-features = false }
 serde = { version = "1", default-features = false, features = ["derive", "alloc"] }
+serde_bytes = { version = "0.11.19", default-features = false, features = ["alloc"] }
+smallvec = { version = "1.16.2", default-features = false }
 serde_json = "1"
 thiserror = { version = "2", default-features = false }
 
@@ -68,3 +72,16 @@ panic = "deny"
 todo = "deny"
 unimplemented = "deny"
 dbg_macro = "deny"
+
+# SLH-DSA (FIPS 205) signing is hundreds of thousands of SHAKE calls; built
+# unoptimized, one SLH-DSA-SHAKE-256s signature takes minutes. Only the
+# hash-bound dependencies are optimized in dev/test builds — workspace crates
+# keep their debug assertions and overflow checks.
+[profile.dev.package.fips205]
+opt-level = 3
+
+[profile.dev.package.sha3]
+opt-level = 3
+
+[profile.dev.package.keccak]
+opt-level = 3

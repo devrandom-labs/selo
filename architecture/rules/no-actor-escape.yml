@@ -6,7 +6,11 @@ note: |-
   Source: AGENTS.md, Pure Bombay Actor Law & Zero Escape.
   Fix: Use `#[bombay::actor]` / `#[bombay::actor(remote)]` (`CallContext`, `ReplyHandle`), `Entities<A>`, `KeyedPool`, `FifoPool`, `DynamicSupervisor`, `Topic`, `MnesisReminders`, and `Service<Op, U>`. If `bombay-rs` lacks a primitive, file an `upstream-request` in `devrandom-labs/bombay` and block on it.
 files:
+  - crates/bombay/src/**/*.rs
+  - crates/actors/src/**/*.rs
   - crates/node/src/**/*.rs
+  - crates/push/src/**/*.rs
+  - crates/gateway/src/**/*.rs
 utils:
   cfg-test-attr:
     kind: attribute_item

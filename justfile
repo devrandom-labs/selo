@@ -5,6 +5,7 @@ local-gate:
     bash architecture/step.sh
     cargo fmt --all -- --check
     cargo check --locked -p selo-verify -p selo-core --no-default-features
+    cargo build --locked -p selo-verify -p selo-core --no-default-features --target wasm32-unknown-unknown
     cargo test --locked --workspace --all-targets
     cargo clippy --locked --workspace --all-targets -- -D warnings
     RUSTDOCFLAGS="-D warnings" cargo doc --locked --workspace --no-deps
