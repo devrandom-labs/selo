@@ -4,6 +4,8 @@
 //! Uses explicit `#[source]` fields (zero `#[from]` sprawl) to preserve every
 //! authoritative upstream failure cleanly.
 
+use alloc::boxed::Box;
+
 use cesr::core::indexer::error::IndexerValidationError;
 use cesr::core::matter::error::MatterBuildError;
 use cesr::crypto::DigestError;
@@ -31,12 +33,15 @@ pub enum FrameValidationError {
     /// Trailing bytes remained after parsing one KERI event message.
     #[error("CESR frame must contain exactly one event message with no trailing bytes")]
     TrailingBytes,
-    /// Canonical JSON or CESR attachment decoding failed.
-    #[error("canonical CESR event parsing failed: {source}")]
+    /// The frame is one key event message under neither CESR code table.
+    #[error(
+        "frame is not one key event message in CESR genus 1.00 ({genus_1}) or 2.00 ({genus_2})"
+    )]
     Wire {
-        /// Underlying wire parse failure.
-        #[source]
-        source: EventMessageError,
+        /// Why the frame does not read under the genus 1.00 code table.
+        genus_1: Box<EventMessageError>,
+        /// Why the frame does not read under the genus 2.00 code table.
+        genus_2: Box<EventMessageError>,
     },
     /// Parsed event was not a rotation (`rot` or `drt`).
     #[error("pending rotation frame must contain a rot or drt event")]
