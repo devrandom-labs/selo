@@ -3,6 +3,7 @@
 
 mod admission;
 mod aggregate_id;
+mod contest;
 mod decision;
 mod event_frame;
 mod ledger;
@@ -14,7 +15,7 @@ use selo_core::{CesrFrame, ControllerAid, InfraNodeAid};
 
 pub use admission::{KelEventLimit, WitnessAdmissionPolicy};
 pub use aggregate_id::KelAggregateId;
-pub use ledger::{CommittedKelRecord, KelLedgerEvent};
+pub use ledger::{CommittedKelRecord, KelLedgerEvent, SupersededKelTransition};
 pub use log_state::{KelAggregateState, KelLogHealth};
 pub use rejection::KelRejection;
 

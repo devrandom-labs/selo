@@ -1,8 +1,8 @@
 //! Why a key event log refused a submitted event.
 
-use keri::Rejection;
+use keri::{EvidenceError, Rejection};
 use selo_bombay::EscrowCause;
-use selo_core::{ControllerAid, PreVerifiedEventError};
+use selo_core::{ControllerAid, EventSaid, PreVerifiedEventError, SequenceNo};
 use selo_verify::VerifyError;
 
 use super::admission::KelEventLimit;
@@ -36,6 +36,31 @@ pub enum KelRejection {
         /// The validation failure the missing evidence would cure.
         #[source]
         awaited: Rejection,
+    },
+    /// The controller signed a different event at a sequence number the log already holds,
+    /// and no recovery rule orders the two.
+    #[error("a different signed event is already committed at sequence number {}", .sn.value())]
+    Duplicity {
+        /// The contested sequence number.
+        sn: SequenceNo,
+        /// SAID of the event committed there.
+        recorded: EventSaid,
+    },
+    /// An event contesting a committed sequence number does not carry the controller's
+    /// signatures, so it convicts nobody.
+    #[error("contesting event is not authenticated by the controller: {0}")]
+    Unauthenticated(#[source] VerifyError),
+    /// The contesting event and the committed log are not evidence of one contest.
+    #[error("contest cannot be judged: {0}")]
+    Contest(#[source] EvidenceError),
+    /// A committed record no longer parses as the event it was committed as.
+    #[error("committed record at sequence number {} is unreadable: {fault}", .sn.value())]
+    RecordedFrame {
+        /// Sequence number of the unreadable record.
+        sn: SequenceNo,
+        /// Why its frame does not parse.
+        #[source]
+        fault: VerifyError,
     },
     /// The witness set governing the event does not name this witness, and this witness
     /// commits only events that do.

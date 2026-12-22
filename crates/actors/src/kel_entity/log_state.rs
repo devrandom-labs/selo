@@ -9,7 +9,7 @@ use mnesis::AggregateState;
 use selo_core::{ControllerAid, EventSaid, InfraNodeAid, RoleIdentifierError, SequenceNo};
 
 use super::event_frame::parse_key_event;
-use super::ledger::{CommittedKelRecord, KelLedgerEvent};
+use super::ledger::{CommittedKelRecord, KelLedgerEvent, SupersededKelTransition};
 
 /// Whether a log's durable events replayed into a consistent key event log.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -44,23 +44,50 @@ impl KelLog {
         if self.health == KelLogHealth::Corrupted {
             return;
         }
-        let Some(event) = self.extending_event(record) else {
+        match extending_event(self.key_state.as_ref(), self.records.len(), record) {
+            Some(event) => self.push(record, event.event()),
+            None => self.health = KelLogHealth::Corrupted,
+        }
+    }
+
+    /// Replace the committed events from `transition.from_sn` on with its rotation, or mark
+    /// the log corrupted and leave its events untouched when the transition does not apply.
+    fn supersede(&mut self, transition: &SupersededKelTransition) {
+        if self.health == KelLogHealth::Corrupted {
+            return;
+        }
+        let Some(kept) = self.kept_before(transition) else {
             self.health = KelLogHealth::Corrupted;
             return;
         };
-        // Replay trusts the decision that committed the event: signatures were verified then.
-        let next = match (self.key_state.take(), event.event()) {
-            (None, KeriEvent::Inception(icp)) => KeyStateSnapshot::genesis(icp),
-            (None, KeriEvent::DelegatedInception(dip)) => {
-                KeyStateSnapshot::genesis(dip.inception()).advance(event.event())
-            }
-            (Some(prior), successor) => prior.advance(successor),
-            (None, _) => {
-                self.health = KelLogHealth::Corrupted;
-                return;
-            }
+        let rewound = self.records.get(..kept).and_then(key_state_of);
+        let replacement = rewound
+            .as_ref()
+            .and_then(|state| extending_event(Some(state), kept, &transition.replacement));
+        let Some(replacement) = replacement else {
+            self.health = KelLogHealth::Corrupted;
+            return;
         };
-        if is_establishment(event.event()) {
+        self.records.truncate(kept);
+        self.governing.retain(|set| set.since < transition.from_sn);
+        self.key_state = rewound;
+        self.push(&transition.replacement, replacement.event());
+    }
+
+    /// How many leading events `transition` keeps, when it supersedes a committed event.
+    fn kept_before(&self, transition: &SupersededKelTransition) -> Option<usize> {
+        usize::try_from(transition.from_sn.value())
+            .ok()
+            .filter(|kept| *kept < self.records.len())
+    }
+
+    /// Record `record`, whose `event` was checked to extend the log.
+    fn push(&mut self, record: &CommittedKelRecord, event: &KeriEvent<'_>) {
+        let Some(next) = folded(self.key_state.take(), event) else {
+            self.health = KelLogHealth::Corrupted;
+            return;
+        };
+        if is_establishment(event) {
             self.governing.push(GoverningWitnesses {
                 since: record.sn,
                 witnesses: next
@@ -74,28 +101,57 @@ impl KelLog {
         self.records.push(record.clone());
         self.key_state = Some(next);
     }
+}
 
-    /// The parsed event of `record`, when `record` is the next event of this log.
-    fn extending_event(&self, record: &CommittedKelRecord) -> Option<ParsedCesrFrame> {
-        let next_sn = u128::try_from(self.records.len()).ok()?;
+/// The parsed event of `record`, when `record` is the next event after `held` events that
+/// established `key_state`.
+fn extending_event(
+    key_state: Option<&KeyStateSnapshot>,
+    held: usize,
+    record: &CommittedKelRecord,
+) -> Option<ParsedCesrFrame> {
+    let next_sn = u128::try_from(held).ok()?;
+    let event = parse_key_event(&record.frame).ok()?;
+    let extends = record.sn.value() == next_sn
+        && SequenceNo::from(event.sequence_no()) == record.sn
+        && EventSaid::new(event.event_said().clone()) == record.event_said
+        && continues(key_state, event.event());
+    extends.then_some(event)
+}
+
+/// Whether `event` is of a kind and identifier that can follow the log behind `key_state`.
+fn continues(key_state: Option<&KeyStateSnapshot>, event: &KeriEvent<'_>) -> bool {
+    let incepts = matches!(
+        event,
+        KeriEvent::Inception(_) | KeriEvent::DelegatedInception(_)
+    );
+    key_state.map_or(incepts, |state| {
+        !incepts && state.view().prefix() == event.prefix()
+    })
+}
+
+/// The key state after `event`, folded without verifying it: the decision that committed
+/// the event verified its signatures.
+fn folded(prior: Option<KeyStateSnapshot>, event: &KeriEvent<'_>) -> Option<KeyStateSnapshot> {
+    match (prior, event) {
+        (None, KeriEvent::Inception(icp)) => Some(KeyStateSnapshot::genesis(icp)),
+        (None, KeriEvent::DelegatedInception(dip)) => {
+            Some(KeyStateSnapshot::genesis(dip.inception()).advance(event))
+        }
+        (
+            None,
+            KeriEvent::Rotation(_) | KeriEvent::DelegatedRotation(_) | KeriEvent::Interaction(_),
+        ) => None,
+        (Some(prior), successor) => Some(prior.advance(successor)),
+    }
+}
+
+/// The key state `records` establish, when they are committed records in sequence.
+fn key_state_of(records: &[CommittedKelRecord]) -> Option<KeyStateSnapshot> {
+    records.iter().try_fold(None, |prior, record| {
         let event = parse_key_event(&record.frame).ok()?;
-        let extends = record.sn.value() == next_sn
-            && SequenceNo::from(event.sequence_no()) == record.sn
-            && EventSaid::new(event.event_said().clone()) == record.event_said
-            && self.continues_with(event.event());
-        extends.then_some(event)
-    }
-
-    /// Whether `event` is of a kind and identifier that can follow the committed log.
-    fn continues_with(&self, event: &KeriEvent<'_>) -> bool {
-        let incepts = matches!(
-            event,
-            KeriEvent::Inception(_) | KeriEvent::DelegatedInception(_)
-        );
-        self.key_state.as_ref().map_or(incepts, |state| {
-            !incepts && state.view().prefix() == event.prefix()
-        })
-    }
+        folded(prior, event.event()).map(Some)
+    })?
 }
 
 const fn is_establishment(event: &KeriEvent<'_>) -> bool {
@@ -132,6 +188,7 @@ impl AggregateState for KelAggregateState {
         let log = Arc::make_mut(&mut self.log);
         match event {
             KelLedgerEvent::EventCommitted(record) => log.commit(record),
+            KelLedgerEvent::EventSuperseded(transition) => log.supersede(transition),
         }
         self
     }
@@ -191,6 +248,13 @@ impl KelAggregateState {
             .iter()
             .position(|member| member == witness.as_basic_prefix())
             .and_then(|place| u32::try_from(place).ok())
+    }
+
+    /// The key state the events committed before `sn` establish, when `sn` is a committed
+    /// position past the inception.
+    pub(super) fn key_state_before(&self, sn: SequenceNo) -> Option<KeyStateSnapshot> {
+        let earlier = usize::try_from(sn.value()).ok()?;
+        self.log.records.get(..earlier).and_then(key_state_of)
     }
 
     /// The delegator of this identifier, when its inception was delegated.

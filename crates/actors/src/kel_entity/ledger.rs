@@ -16,9 +16,21 @@ pub struct CommittedKelRecord {
     pub frame: CesrFrame,
 }
 
+/// A recovery rotation replacing every committed event from its sequence number on.
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SupersededKelTransition {
+    /// First sequence number whose committed event is superseded.
+    pub from_sn: SequenceNo,
+    /// The rotation now committed at `from_sn`.
+    pub replacement: CommittedKelRecord,
+}
+
 /// What a key event log durably records.
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize, DomainEvent)]
 pub enum KelLedgerEvent {
     /// The next event in sequence was committed.
     EventCommitted(CommittedKelRecord),
+    /// A recovery rotation superseded the committed events from its sequence number on.
+    EventSuperseded(SupersededKelTransition),
 }
