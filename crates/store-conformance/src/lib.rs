@@ -2,11 +2,13 @@
 //!
 //! A law is one async function over a store contract of `selo-actors`. It runs the
 //! operations of one scenario on a fresh store and asserts the exact outcome of each. A
-//! backend proves itself by handing every law a fresh store: [`receipt_store_laws!`] and
-//! [`escrow_store_laws!`] stamp one test per law from a [`StoreFixture`].
+//! backend proves itself by handing every law a fresh store: [`receipt_store_laws!`],
+//! [`escrow_store_laws!`] and [`relay_queue_laws!`] stamp one test per law from a
+//! [`StoreFixture`].
 
 pub mod escrow_store_laws;
 pub mod receipt_store_laws;
+pub mod relay_queue_laws;
 mod samples;
 mod settlement;
 
@@ -14,7 +16,8 @@ use std::error::Error;
 use std::future::Future;
 
 pub use escrow_store_laws::escrow_law_limits;
-pub use samples::{controller, event_said, frame};
+pub use relay_queue_laws::relay_law_budgets;
+pub use samples::{controller, device, event_said, frame, mailbox_envelope};
 pub use settlement::{ConformanceError, Refused, completed, rejected};
 
 /// A fresh, empty store and whatever keeps it running.
@@ -88,6 +91,30 @@ macro_rules! escrow_store_laws {
             eviction_removes_exactly_the_events_parked_for_their_time_to_live,
             one_eviction_counts_every_expired_event_of_every_controller,
             replayed_parking_keeps_the_first_parked_time,
+        }
+    };
+}
+
+/// Stamp one `#[tokio::test]` for each law of a relay queue, each on the fresh
+/// [`StoreFixture`] the future `$fresh` resolves to.
+///
+/// The queue must be built with [`relay_law_budgets`].
+#[macro_export]
+macro_rules! relay_queue_laws {
+    ($fresh:expr) => {
+        $crate::law_tests! {
+            relay_queue_laws, $fresh;
+            queued_envelope_is_fetched_whole_at_the_first_position,
+            positions_rise_and_are_never_given_twice,
+            replayed_envelope_keeps_its_position_and_spends_no_budget,
+            owner_slice_holds_its_budget_and_no_more,
+            external_slice_holds_its_budget_and_leaves_the_owner_slice_open,
+            acknowledged_envelopes_are_gone_and_return_their_budget,
+            replayed_acknowledgement_deletes_nothing_more,
+            acknowledged_envelope_queues_anew_when_sent_again,
+            fetch_pages_after_its_cursor_in_ascending_position_order,
+            fetch_holds_no_more_than_one_reply_carries,
+            mailboxes_of_two_devices_share_nothing,
         }
     };
 }

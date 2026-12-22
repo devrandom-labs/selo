@@ -5,8 +5,10 @@ use std::fmt::Debug;
 use bombay::actors::external::{Outcome, Service};
 use bombay::behavior::OwnedItem;
 use selo_actors::StoreFault;
-use selo_bombay::WireBoundError;
-use selo_core::{FrameValidationError, RoleIdentifierError};
+use std::convert::Infallible;
+
+use selo_bombay::{MailboxBatchError, WireBoundError};
+use selo_core::{FrameValidationError, RelayCryptoError, RoleIdentifierError};
 
 /// A store broke a law, or a law could not build its scenario.
 #[derive(Debug, thiserror::Error)]
@@ -44,6 +46,15 @@ pub enum ConformanceError {
     /// A sample quota is zero.
     #[error("a sample quota is zero")]
     SampleQuota,
+    /// A sample mailbox position is zero.
+    #[error("a sample mailbox position is zero")]
+    SamplePosition,
+    /// A sample sealed envelope was refused.
+    #[error("a sample sealed envelope was refused")]
+    SampleEnvelope(#[from] RelayCryptoError<Infallible>),
+    /// A sample mailbox batch is not one a relay may send.
+    #[error("a sample mailbox batch is not one a relay may send")]
+    SampleBatch(#[from] MailboxBatchError),
 }
 
 /// A rejected operation: the operation handed back, and why it was rejected.

@@ -9,6 +9,7 @@
 mod escrow_store;
 mod in_memory_table;
 mod receipt_store;
+mod relay_queue;
 mod store_fault;
 mod store_instant;
 
@@ -23,6 +24,10 @@ pub use receipt_store::{
     ReceiptCoordinate, ReceiptLookup, ReceiptPlacement, ReceiptPlacementRefusal, ReceiptRange,
     ReceiptStore, ReceiptSupersession, ReceiptSupersessionRefusal, ReceiptTableCall,
     RecordedReceipt, SupersedeReceipt,
+};
+pub use relay_queue::{
+    AckEnvelopes, EnqueueEnvelope, FetchEnvelopes, InMemoryRelayQueue, InMemoryRelayTable,
+    MailboxBudgets, MailboxSlice, RelayEnqueueRefusal, RelayQueue, RelayTableCall,
 };
 pub use store_fault::StoreFault;
 pub use store_instant::StoreInstant;
