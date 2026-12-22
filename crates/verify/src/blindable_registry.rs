@@ -53,6 +53,7 @@ pub(crate) fn incept(
     registry_event: &[u8],
     issuer: &VerifiedKel,
 ) -> Result<BlindableRegistryState, VerifyError> {
+    issuer.require_witness_floor(policy)?;
     let event = parse_registry_event(policy, registry_event)?;
     BlindableRegistryState::incept(&event, sealing_event(issuer, &event))
         .map_err(|source| VerifyError::BlindableRegistry(Box::new(source)))
@@ -64,6 +65,7 @@ pub(crate) fn advance(
     registry_event: &[u8],
     issuer: &VerifiedKel,
 ) -> Result<BlindableRegistryState, VerifyError> {
+    issuer.require_witness_floor(policy)?;
     let event = parse_registry_event(policy, registry_event)?;
     registry
         .ingest(&event, sealing_event(issuer, &event))

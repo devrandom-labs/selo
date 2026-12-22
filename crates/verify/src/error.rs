@@ -2,6 +2,8 @@
 
 use alloc::boxed::Box;
 
+use cesr::core::indexer::error::IndexerValidationError;
+use cesr::core::matter::code::SignatureCode;
 use cesr::crypto::VerificationError;
 use keri::{
     BlindableRegistryRejection, DiscoveryError, EvidenceError, ExchangeError, KramError,
@@ -27,6 +29,28 @@ pub enum RequestFramingError {
     /// The attached signer group names an identifier other than the sender.
     #[error("request signer group names an identifier other than the sender")]
     SignerIsNotSender,
+    /// The attached signer group names an establishment event other than the
+    /// last one of the supplied sender state, whose keys the signatures are
+    /// judged against.
+    #[error(
+        "request signer group names an establishment event other than the sender's current one"
+    )]
+    SignerStateMismatch,
+}
+
+/// A verified witness receipt couple that cannot be counted at its witness
+/// position as an indexed witness signature.
+#[derive(Debug, thiserror::Error)]
+pub enum WitnessCoupleError {
+    /// The couple's signature code has no indexed-signature counterpart.
+    #[error("witness receipt couple signature code {code:?} has no indexed form")]
+    UnindexedSignatureCode {
+        /// Signature code of the couple.
+        code: SignatureCode,
+    },
+    /// The signature does not form an indexed signature at the witness position.
+    #[error(transparent)]
+    Indexing(#[from] IndexerValidationError),
 }
 
 /// Failure returned when verifying untrusted KERI CESR bytes.
@@ -146,6 +170,9 @@ pub enum VerifyError {
     /// Non-transferable receipt couple signature failed cryptographic verification.
     #[error("non-transferable receipt couple signature verification failed: {0}")]
     CoupleSignature(#[source] VerificationError),
+    /// A verified witness receipt couple could not be counted at its witness position.
+    #[error(transparent)]
+    WitnessCouple(#[from] WitnessCoupleError),
     /// Stream did not begin with a valid inception (`icp` or `dip`) event.
     #[error("KEL stream must start with an inception event")]
     MissingInception,

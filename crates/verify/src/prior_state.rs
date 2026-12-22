@@ -19,7 +19,9 @@ use keri_events::{Identifier, InteractionEvent, KeriEvent, RotationEvent, Said, 
 
 use crate::VerificationPolicy;
 use crate::error::VerifyError;
-use crate::kel::{EventCoordinate, SignatureBudget, check_sequential_sn};
+use crate::event_coordinate::EventCoordinate;
+use crate::kel::check_sequential_sn;
+use crate::signature_budget::SignatureBudget;
 
 /// One owned event frame whose controller signatures verified against the
 /// accepted key state immediately preceding it.
@@ -89,8 +91,9 @@ pub enum SameSnFrameVerdict {
         /// Why the second frame failed.
         second: Rejection,
     },
-    /// Both frames are authenticated delegated rotations whose order depends on
-    /// delegator anchors; judge with `Verifier::verify_same_sn_contest`.
+    /// Both frames are authenticated and a delegated rotation is among them.
+    /// Whether it stands depends on delegator anchors this judgment does not
+    /// hold; judge with `Verifier::verify_same_sn_contest`.
     DelegationEvidenceRequired,
 }
 
@@ -252,15 +255,13 @@ fn judge_authenticated_pair(
     };
     let verdict = match contest_standing(prior, first.frame.event(), second.frame.event())? {
         ContestStanding::Same => SameSnFrameVerdict::Consistent,
-        ContestStanding::Supersedes => SameSnFrameVerdict::Supersedes {
-            superseding: ServedFrameSlot::Second,
-        },
+        ContestStanding::Supersedes => superseding_verdict(prior, second, ServedFrameSlot::Second),
         ContestStanding::NeedsDelegationEvidence => SameSnFrameVerdict::DelegationEvidenceRequired,
         ContestStanding::Conflicts => {
             match contest_standing(prior, second.frame.event(), first.frame.event())? {
-                ContestStanding::Supersedes => SameSnFrameVerdict::Supersedes {
-                    superseding: ServedFrameSlot::First,
-                },
+                ContestStanding::Supersedes => {
+                    superseding_verdict(prior, first, ServedFrameSlot::First)
+                }
                 ContestStanding::NeedsDelegationEvidence => {
                     SameSnFrameVerdict::DelegationEvidenceRequired
                 }
@@ -269,6 +270,25 @@ fn judge_authenticated_pair(
         }
     };
     Ok(verdict)
+}
+
+/// Verdict for `winner`, served in `slot`, superseding the other frame.
+///
+/// A delegated rotation is authoritative only once its delegator seals it, and
+/// `prior` holds no delegator log. On a delegated state such a rotation is
+/// therefore never named the superseding frame here.
+fn superseding_verdict(
+    prior: &KeyStateSnapshot,
+    winner: &ControllerAuthenticatedFrame,
+    slot: ServedFrameSlot,
+) -> SameSnFrameVerdict {
+    let unanchored_delegated_rotation = prior.view().delegator().is_some()
+        && matches!(winner.frame.event(), KeriEvent::DelegatedRotation(_));
+    if unanchored_delegated_rotation {
+        SameSnFrameVerdict::DelegationEvidenceRequired
+    } else {
+        SameSnFrameVerdict::Supersedes { superseding: slot }
+    }
 }
 
 /// Record `recorded` on `prior`, then judge `incoming` contesting it.

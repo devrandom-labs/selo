@@ -816,3 +816,101 @@ fn miri_exercised_delegation_receipt_and_envelope_smoke() -> TestOutcome {
     assert_eq!(verified_env.verified_signature_count(), 1);
     Ok(())
 }
+
+/// One detached `rct` for the fixture's inception carrying one `-C` couple per signer.
+fn couple_receipt(
+    fx: &TwoWitnessFixture,
+    signers: &[(&BasicPrefix<'static>, &KeyPair<Ed25519>)],
+) -> Result<Vec<u8>, Box<dyn std::error::Error>> {
+    let couples = signers
+        .iter()
+        .map(|(prefix, key)| Ok((prefix.as_matter().clone(), key.sign(fx.icp.as_bytes())?)))
+        .collect::<Result<Vec<_>, Box<dyn std::error::Error>>>()?;
+    let body = Receipt::new(fx.aid.clone(), Number::new(0), fx.icp.said().clone()).serialize()?;
+    Ok(body.frame_v1(
+        None,
+        None,
+        Some(&NonTransReceiptCouples::from_couples(&couples)?),
+    )?)
+}
+
+#[test]
+#[cfg_attr(miri, ignore)]
+fn witness_couples_in_a_stream_count_toward_the_witness_threshold() -> TestOutcome {
+    let verifier = Verifier::new(VerificationPolicy::standard().min_witnesses(2));
+    let fx = build_two_witness_kel()?;
+    let one_wig = sign_event(&fx.icp, &[(0, &fx.k0.pair)], &[(0, &fx.w0_key)])?;
+    let no_wig = sign_event(&fx.icp, &[(0, &fx.k0.pair)], &[])?;
+
+    let under_receipted = verifier.verify_kel_stream(&one_wig);
+    assert!(
+        matches!(
+            under_receipted,
+            Err(VerifyError::Rejected(
+                Rejection::InsufficientWitnessReceipts {
+                    valid: 1,
+                    required: 2
+                }
+            ))
+        ),
+        "{under_receipted:?}"
+    );
+
+    let wig_and_couple = [
+        one_wig.clone(),
+        couple_receipt(&fx, &[(&fx.w1_prefix, &fx.w1_key)])?,
+    ]
+    .concat();
+    let kel = verifier.verify_kel_stream(&wig_and_couple)?;
+    let indices: Vec<u32> = kel.events()[0]
+        .verified_witness_indices()
+        .iter()
+        .map(|index| index.value())
+        .collect();
+    assert_eq!(indices, [0, 1]);
+    assert_eq!(kel.min_verified_toad(), 2);
+
+    let couples_only = [
+        no_wig,
+        couple_receipt(
+            &fx,
+            &[(&fx.w0_prefix, &fx.w0_key), (&fx.w1_prefix, &fx.w1_key)],
+        )?,
+    ]
+    .concat();
+    assert_eq!(
+        verifier.verify_kel_stream(&couples_only)?.events()[0].verified_witness_count(),
+        2
+    );
+    Ok(())
+}
+
+#[test]
+#[cfg_attr(miri, ignore)]
+fn stream_couple_counts_once_per_witness_and_never_for_a_non_witness() -> TestOutcome {
+    let verifier = Verifier::new(VerificationPolicy::standard().min_witnesses(2));
+    let fx = build_two_witness_kel()?;
+    let watcher = gen_witness()?;
+    let one_wig = sign_event(&fx.icp, &[(0, &fx.k0.pair)], &[(0, &fx.w0_key)])?;
+
+    for receiptor in [
+        (&fx.w0_prefix, &fx.w0_key),
+        (&watcher.prefix, &watcher.pair),
+    ] {
+        let wire = [one_wig.clone(), couple_receipt(&fx, &[receiptor])?].concat();
+        let outcome = verifier.verify_kel_stream(&wire);
+        assert!(
+            matches!(
+                outcome,
+                Err(VerifyError::Rejected(
+                    Rejection::InsufficientWitnessReceipts {
+                        valid: 1,
+                        required: 2
+                    }
+                ))
+            ),
+            "{outcome:?}"
+        );
+    }
+    Ok(())
+}

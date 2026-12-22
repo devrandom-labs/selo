@@ -3,32 +3,30 @@
 
 use alloc::collections::{BTreeMap, BTreeSet};
 use alloc::vec::Vec;
-use cesr::core::matter::code::CesrCode;
-use cesr::core::primitives::{Number, Siger};
+use cesr::core::primitives::Siger;
 use core::cmp::Ordering;
 use keri::{
-    AnchoredDelegation, Authority, Commitment, DelegationError, DelegationEvidence, Establishment,
-    EvidenceError, KeyState, KeyStateSnapshot, ReceiptedEvent, ReceiptorEstablishment, Rejection,
-    SameSnVerdict, Signed, StructuralError, WitnessIndex, WitnessSetError, Witnessing,
+    AnchoredDelegation, DelegationError, DelegationEvidence, EvidenceError, KeyState,
+    KeyStateSnapshot, ReceiptedEvent, ReceiptorEstablishment, Rejection, SameSnVerdict, Signed,
+    StructuralError, WitnessIndex, Witnessing,
 };
-use keri_codec::{EventMessage, Message, ReceiptMessage};
-use keri_events::member_set::MemberSet;
-use keri_events::{
-    BasicPrefix, Identifier, KeriEvent, MessageType, Receipt, RotationEvent, Said, Seal, Toad,
-};
+use keri_codec::ReceiptMessage;
+use keri_events::{BasicPrefix, Identifier, KeriEvent, Seal, Toad};
 
 use crate::VerificationPolicy;
 use crate::delegation::{
     anchor_coordinate_of, build_verified_contest_chain, check_delegator_policy, find_active_anchor,
 };
 use crate::error::VerifyError;
-use crate::receipt::{
-    WitnessThresholdVerdict, check_witness_thresholds, collect_verified_inline_witnesses,
-    verify_stream_detached_receipts,
+use crate::event_authentication::{authenticate_conflict_candidate, verify_non_adjacent_duplicate};
+use crate::event_coordinate::EventCoordinate;
+use crate::governing_witnesses::{
+    GoverningWitnesses, combine_wigs, receipted_from_pending, resolve_governing_witnesses,
+    verify_attached_receipts, verify_event_witness_thresholds,
 };
-use crate::stream_bounds::{
-    bounded_signature_count, check_frame_size, check_stream_size, increment_frame_count,
-};
+use crate::kel_stream::{ParsedKelStream, PendingEvent, parse_single_aid_stream};
+use crate::receipt::collect_verified_inline_witnesses;
+use crate::signature_budget::SignatureBudget;
 
 /// Pure, heap-free sequence-number monotonicity check shared across verification and Kani proofs.
 ///
@@ -48,108 +46,6 @@ pub(crate) const fn check_sequential_sn(prior_sn: u128, next_sn: u128) -> Result
         });
     }
     Ok(expected)
-}
-
-/// Canonical non-malleable KERI event identity `(aid, sn, event_said)`.
-///
-/// Used as the sole key for event coalescence, receipt binding, and delegation anchor
-/// references (never raw signature bytes, honoring the ECDSA P-256 malleability law).
-#[derive(Clone, Debug, Eq)]
-pub struct EventCoordinate {
-    aid: Identifier<'static>,
-    sn: Number,
-    said: Said<'static>,
-}
-
-impl PartialEq for EventCoordinate {
-    fn eq(&self, other: &Self) -> bool {
-        self.cmp(other) == Ordering::Equal
-    }
-}
-
-impl EventCoordinate {
-    /// Extract the canonical coordinate of a parsed KERI event.
-    #[must_use]
-    pub fn from_event(event: &KeriEvent<'_>) -> Self {
-        Self {
-            aid: event.prefix().clone().into_static(),
-            sn: event.sn(),
-            said: event.said().clone().into_static(),
-        }
-    }
-
-    /// Extract the canonical target coordinate named by a receipt body.
-    #[must_use]
-    pub fn from_receipt(receipt: &Receipt<'_>) -> Self {
-        Self {
-            aid: receipt.prefix().clone().into_static(),
-            sn: receipt.sn(),
-            said: receipt.said().clone().into_static(),
-        }
-    }
-
-    pub(crate) fn from_seal(aid: &Identifier<'_>, sn: Number, said: &Said<'_>) -> Self {
-        Self {
-            aid: aid.clone().into_static(),
-            sn,
-            said: said.clone().into_static(),
-        }
-    }
-
-    /// Identifier prefix (`i`).
-    #[must_use]
-    pub const fn aid(&self) -> &Identifier<'static> {
-        &self.aid
-    }
-
-    /// Sequence number (`s`).
-    #[must_use]
-    pub const fn sn(&self) -> Number {
-        self.sn
-    }
-
-    /// Canonical event SAID (`d`).
-    #[must_use]
-    pub const fn said(&self) -> &Said<'static> {
-        &self.said
-    }
-}
-
-impl Ord for EventCoordinate {
-    fn cmp(&self, other: &Self) -> Ordering {
-        cmp_identifier(&self.aid, &other.aid)
-            .then_with(|| self.sn.value().cmp(&other.sn.value()))
-            .then_with(|| cmp_said(&self.said, &other.said))
-    }
-}
-
-impl PartialOrd for EventCoordinate {
-    fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
-        Some(self.cmp(other))
-    }
-}
-
-/// Zero-allocation deterministic comparison for KERI identifiers, consistent with `Eq`.
-pub(crate) fn cmp_identifier(lhs: &Identifier<'_>, rhs: &Identifier<'_>) -> Ordering {
-    match (lhs, rhs) {
-        (Identifier::Basic(a), Identifier::Basic(b)) => a
-            .as_matter()
-            .code()
-            .as_str()
-            .cmp(b.as_matter().code().as_str())
-            .then_with(|| a.as_matter().raw().cmp(b.as_matter().raw())),
-        (Identifier::SelfAddressing(a), Identifier::SelfAddressing(b)) => cmp_said(a, b),
-        (Identifier::Basic(_), Identifier::SelfAddressing(_)) => Ordering::Less,
-        (Identifier::SelfAddressing(_), Identifier::Basic(_)) => Ordering::Greater,
-    }
-}
-
-fn cmp_said(lhs: &Said<'_>, rhs: &Said<'_>) -> Ordering {
-    lhs.as_matter()
-        .code()
-        .as_str()
-        .cmp(rhs.as_matter().code().as_str())
-        .then_with(|| lhs.as_matter().raw().cmp(rhs.as_matter().raw()))
 }
 
 /// Cryptographically verified KERI event accepted into a [`VerifiedKel`].
@@ -325,6 +221,22 @@ impl VerifiedKel {
         self.min_verified_toad
     }
 
+    /// Refuse this log as evidence under `policy` when its weakest verified
+    /// witness threshold is below the policy floor.
+    ///
+    /// A log is verified under the policy of the verifier that produced it,
+    /// which may be laxer than the policy now consuming it.
+    pub(crate) const fn require_witness_floor(
+        &self,
+        policy: VerificationPolicy,
+    ) -> Result<(), VerifyError> {
+        if self.min_verified_toad < policy.min_witness_count() {
+            Err(VerifyError::InsufficientWitnessPolicy)
+        } else {
+            Ok(())
+        }
+    }
+
     /// Look up the first-seen active event index anchoring `coord` in $O(\log N)$.
     pub(crate) fn active_anchor_event_index(&self, coord: &EventCoordinate) -> Option<usize> {
         self.anchor_index.get(coord).copied()
@@ -349,97 +261,13 @@ impl VerifiedKel {
     }
 }
 
-/// Owned `'static` verdict for an authenticated same-sn contest judgment.
-///
-/// Mirrors [`keri::SameSnVerdict`], except [`crate::Verifier::verify_same_sn_contest`]
-/// returns `Supersedes` only after full cryptographic `ingest`/`ingest_delegated`
-/// validation on the rewound snapshot and returns `Duplicitous` only after historical
-/// controller-signature authentication succeeds.
-#[derive(Clone, Debug, Eq, PartialEq)]
-pub enum RecoveryVerdict {
-    /// Identical `(aid, sn, said)` event whose attached signatures verified cleanly.
-    Duplicate,
-    /// Authenticated recovery event that supersedes the recorded event at `sn`.
-    Supersedes,
-    /// Authenticated conflicting event at `sn` where no recovery rule applies.
-    Duplicitous {
-        /// SAID of the already-accepted event at `sn`.
-        recorded_said: Said<'static>,
-    },
-    /// Delegated recovery challenger lost a Rule B2 tie against the incumbent.
-    Yields,
-    /// Delegated recovery contest lacked deeper ancestor chain evidence (Rule C).
-    Undecided,
-}
-
-/// Cumulative cryptographic verification budget exceeded during verification.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub(crate) struct SignatureBudgetExceeded {
-    pub(crate) limit: usize,
-}
-
-impl From<SignatureBudgetExceeded> for VerifyError {
-    fn from(err: SignatureBudgetExceeded) -> Self {
-        Self::SignatureVerificationLimitExceeded { limit: err.limit }
-    }
-}
-
-/// Cumulative cryptographic verification budget enforced per verification call.
-#[derive(Clone, Copy, Debug)]
-pub(crate) struct SignatureBudget {
-    remaining: usize,
-    limit: usize,
-}
-
-impl SignatureBudget {
-    pub(crate) const fn new(limit: usize) -> Self {
-        Self {
-            remaining: limit,
-            limit,
-        }
-    }
-
-    pub(crate) const fn consume(&mut self, count: usize) -> Result<(), SignatureBudgetExceeded> {
-        let Some(next) = self.remaining.checked_sub(count) else {
-            return Err(SignatureBudgetExceeded { limit: self.limit });
-        };
-        self.remaining = next;
-        Ok(())
-    }
-}
-
-/// Coalesced logical KEL event parsed in Pass 1 before stateful folding.
-pub(crate) struct PendingEvent<'a> {
-    pub(crate) coordinate: EventCoordinate,
-    pub(crate) event: KeriEvent<'static>,
-    pub(crate) body_bytes: Vec<u8>,
-    pub(crate) sigs: Vec<Siger<'a>>,
-    pub(crate) wigs: Vec<Siger<'a>>,
-}
-
-/// Parsed single-AID KEL stream ready for Pass 2 sequential validation.
-pub(crate) struct ParsedKelStream<'a> {
-    pub(crate) events: Vec<PendingEvent<'a>>,
-    pub(crate) receipts: BTreeMap<EventCoordinate, Vec<ReceiptMessage<'a>>>,
-}
-
-/// Governing witness set and TOAD resolved for a candidate event.
-struct GoverningWitnesses {
-    witnesses: Vec<BasicPrefix<'static>>,
-    toad: Toad,
-}
-
 /// Verify one standalone (or delegated) KEL stream under `policy`.
 pub(crate) fn verify_single_kel_stream(
     policy: VerificationPolicy,
     stream: &[u8],
     delegator: Option<&VerifiedKel>,
 ) -> Result<VerifiedKel, VerifyError> {
-    if let Some(del_kel) = delegator
-        && del_kel.min_verified_toad() < policy.min_witness_count()
-    {
-        return Err(VerifyError::InsufficientWitnessPolicy);
-    }
+    delegator.map_or(Ok(()), |del_kel| del_kel.require_witness_floor(policy))?;
     let parsed = parse_single_aid_stream(policy, stream)?;
     let mut budget = SignatureBudget::new(policy.max_signature_verification_count());
     fold_parsed_stream(policy, &parsed, delegator, &mut budget)
@@ -452,148 +280,8 @@ pub(crate) fn verify_parsed_single_aid(
     delegator: Option<&VerifiedKel>,
     budget: &mut SignatureBudget,
 ) -> Result<VerifiedKel, VerifyError> {
-    if let Some(del_kel) = delegator
-        && del_kel.min_verified_toad() < policy.min_witness_count()
-    {
-        return Err(VerifyError::InsufficientWitnessPolicy);
-    }
+    delegator.map_or(Ok(()), |del_kel| del_kel.require_witness_floor(policy))?;
     fold_parsed_stream(policy, parsed, delegator, budget)
-}
-
-/// Pass 1: parse a single-AID CESR stream into bounded coalesced events + grouped detached receipts.
-fn parse_single_aid_stream<'a>(
-    policy: VerificationPolicy,
-    stream: &'a [u8],
-) -> Result<ParsedKelStream<'a>, VerifyError> {
-    check_stream_size(policy, stream)?;
-    let mut remaining = stream;
-    let mut raw_frames = 0usize;
-    let mut stream_aid: Option<Identifier<'static>> = None;
-    let mut events: Vec<PendingEvent<'a>> = Vec::new();
-    let mut receipts: BTreeMap<EventCoordinate, Vec<ReceiptMessage<'a>>> = BTreeMap::new();
-    let mut receipt_endorsements: BTreeMap<EventCoordinate, usize> = BTreeMap::new();
-
-    while !remaining.is_empty() {
-        raw_frames = increment_frame_count(raw_frames, policy.max_stream_frame_count())?;
-        let (message, rest) =
-            Message::parse_with_genus(remaining, policy.frame_limits(), policy.genus())
-                .map_err(VerifyError::Message)?;
-        remaining = rest;
-        match message {
-            Message::Event(ev) => {
-                push_or_coalesce_event(policy, &mut stream_aid, &mut events, &ev)?;
-            }
-            Message::Receipt(rct) => {
-                push_detached_receipt(policy, &mut receipts, &mut receipt_endorsements, *rct)?;
-            }
-            Message::Tel(tel) => {
-                return Err(VerifyError::UnexpectedMessageKind {
-                    kind: tel.event().message_type(),
-                });
-            }
-            Message::Exn(_) => {
-                return Err(VerifyError::UnexpectedMessageKind {
-                    kind: MessageType::Exn,
-                });
-            }
-            Message::Routed(routed) => {
-                return Err(VerifyError::UnexpectedMessageKind {
-                    kind: routed.routed().kind(),
-                });
-            }
-        }
-    }
-
-    ensure_no_orphan_receipts(&events, &receipts)?;
-    Ok(ParsedKelStream { events, receipts })
-}
-
-pub(crate) fn push_or_coalesce_event<'a>(
-    policy: VerificationPolicy,
-    stream_aid: &mut Option<Identifier<'static>>,
-    events: &mut Vec<PendingEvent<'a>>,
-    ev: &EventMessage<'a>,
-) -> Result<(), VerifyError> {
-    let coord = EventCoordinate::from_event(ev.event());
-    if let Some(expected_aid) = stream_aid.as_ref() {
-        if coord.aid() != expected_aid {
-            return Err(VerifyError::Rejected(Rejection::Structural(
-                StructuralError::IdentifierMismatch,
-            )));
-        }
-    } else {
-        *stream_aid = Some(coord.aid().clone());
-    }
-
-    let max_sigs = usize::from(policy.frame_limits().work.max_signatures);
-    if let Some(last) = events.last_mut()
-        && last.coordinate == coord
-    {
-        if last.body_bytes != ev.body() {
-            return Err(VerifyError::ConflictingEventBody);
-        }
-        bounded_signature_count(&[last.sigs.len(), ev.sigs().len()], max_sigs)?;
-        bounded_signature_count(&[last.wigs.len(), ev.wigs().len()], max_sigs)?;
-        last.sigs.extend(ev.sigs().iter().cloned());
-        last.wigs.extend(ev.wigs().iter().cloned());
-        return Ok(());
-    }
-
-    if events.len() >= policy.max_stream_event_count() {
-        return Err(VerifyError::EventLimitExceeded {
-            limit: policy.max_stream_event_count(),
-        });
-    }
-    debug_assert!(
-        ev.sigs().len() <= max_sigs && ev.wigs().len() <= max_sigs,
-        "Message::parse must enforce per-frame max_signatures before coalescing"
-    );
-    events.push(PendingEvent {
-        coordinate: coord,
-        event: ev.event().clone().into_static(),
-        body_bytes: ev.body().to_vec(),
-        sigs: ev.sigs().to_vec(),
-        wigs: ev.wigs().to_vec(),
-    });
-    Ok(())
-}
-
-pub(crate) fn push_detached_receipt<'a>(
-    policy: VerificationPolicy,
-    receipts: &mut BTreeMap<EventCoordinate, Vec<ReceiptMessage<'a>>>,
-    counts: &mut BTreeMap<EventCoordinate, usize>,
-    rct: ReceiptMessage<'a>,
-) -> Result<(), VerifyError> {
-    let coord = EventCoordinate::from_receipt(rct.receipt());
-    let max_sigs = usize::from(policy.frame_limits().work.max_signatures);
-    let entry = counts.entry(coord.clone()).or_insert(0);
-    *entry = bounded_signature_count(
-        &[
-            *entry,
-            rct.wigs().len(),
-            rct.couples().len(),
-            rct.trans_receipts().len(),
-        ],
-        max_sigs,
-    )?;
-    receipts.entry(coord).or_default().push(rct);
-    Ok(())
-}
-
-pub(crate) fn ensure_no_orphan_receipts(
-    events: &[PendingEvent<'_>],
-    receipts: &BTreeMap<EventCoordinate, Vec<ReceiptMessage<'_>>>,
-) -> Result<(), VerifyError> {
-    if receipts.is_empty() {
-        return Ok(());
-    }
-    let known: BTreeSet<&EventCoordinate> = events.iter().map(|ev| &ev.coordinate).collect();
-    for coord in receipts.keys() {
-        if !known.contains(coord) {
-            return Err(VerifyError::OrphanReceipt);
-        }
-    }
-    Ok(())
 }
 
 /// Pass 2: validate genesis and fold all subsequent events (including $O(1)$ recovery).
@@ -946,12 +634,12 @@ fn apply_superseding_recovery<'a>(
 }
 
 /// Output of validating one non-genesis event onto a prior snapshot.
-struct ValidatedTransition {
+pub(crate) struct ValidatedTransition {
     next_snapshot: KeyStateSnapshot,
     event: VerifiedEvent,
 }
 
-fn validate_event_onto_snapshot<'a>(
+pub(crate) fn validate_event_onto_snapshot<'a>(
     policy: VerificationPolicy,
     prior_snapshot: &KeyStateSnapshot,
     pending: &PendingEvent<'a>,
@@ -1092,405 +780,20 @@ fn ingest_with_optional_delegator(
     Ok(KeyStateSnapshot::from(&next))
 }
 
-fn resolve_governing_witnesses(
-    prior_state: &KeyState<'_>,
-    event: &KeriEvent<'_>,
-) -> Result<GoverningWitnesses, VerifyError> {
-    match event {
-        KeriEvent::Interaction(_) => Ok(GoverningWitnesses {
-            witnesses: prior_state
-                .witnesses()
-                .iter()
-                .map(|w| w.clone().into_static())
-                .collect(),
-            toad: prior_state.witness_threshold(),
-        }),
-        KeriEvent::Rotation(rot) => resolve_rotation_witnesses(prior_state, rot),
-        KeriEvent::DelegatedRotation(drt) => {
-            resolve_rotation_witnesses(prior_state, drt.rotation())
-        }
-        KeriEvent::Inception(_) => Err(VerifyError::Rejected(Rejection::Structural(
-            StructuralError::DuplicateInception,
-        ))),
-        KeriEvent::DelegatedInception(_) => Err(VerifyError::Rejected(Rejection::Delegation(
-            DelegationError::EvidenceRequired,
-        ))),
-    }
-}
-
-fn resolve_rotation_witnesses(
-    prior_state: &KeyState<'_>,
-    rot: &RotationEvent<'_>,
-) -> Result<GoverningWitnesses, VerifyError> {
-    let removals = rot.witness_removals();
-    let additions = rot.witness_additions();
-    MemberSet::check_witness_deltas(removals, additions, "witness removals", "witness additions")
-        .map_err(|err| VerifyError::Rejected(Rejection::WitnessSet(WitnessSetError::from(err))))?;
-    for removal in removals {
-        if !prior_state.witnesses().contains(removal) {
-            return Err(VerifyError::Rejected(Rejection::WitnessSet(
-                WitnessSetError::RemovalNotCurrent,
-            )));
-        }
-    }
-    for addition in additions {
-        if prior_state.witnesses().contains(addition) {
-            return Err(VerifyError::Rejected(Rejection::WitnessSet(
-                WitnessSetError::AdditionAlreadyPresent,
-            )));
-        }
-    }
-    let mut resolved: Vec<BasicPrefix<'static>> = prior_state
-        .witnesses()
-        .iter()
-        .filter(|w| !removals.contains(w))
-        .map(|w| w.clone().into_static())
-        .collect();
-    resolved.extend(additions.iter().map(|w| w.clone().into_static()));
-    Ok(GoverningWitnesses {
-        witnesses: resolved,
-        toad: rot.witness_threshold(),
-    })
-}
-
-/// Fail closed if a non-adjacent duplicate carries altered bytes or invalid signatures/wigs.
-fn verify_non_adjacent_duplicate(
-    pending: &PendingEvent<'_>,
-    recorded: &VerifiedEvent,
-    kel: &VerifiedKel,
-    budget: &mut SignatureBudget,
-) -> Result<(), VerifyError> {
-    if pending.body_bytes != recorded.body_bytes() {
-        return Err(VerifyError::ConflictingEventBody);
-    }
-    if !pending.sigs.is_empty() {
-        budget.consume(pending.sigs.len())?;
-        authenticate_controller_sigs(kel, pending).map_err(VerifyError::Rejected)?;
-    }
-    if !pending.wigs.is_empty() {
-        let witnessing = recorded.witnessing();
-        for wig in &pending.wigs {
-            budget.consume(1)?;
-            witnessing
-                .receipt(&pending.body_bytes, wig)
-                .map_err(VerifyError::Receipt)?;
-        }
-    }
-    Ok(())
-}
-
-/// Authenticate a conflicting same-sn candidate before reporting `DuplicitousEvent`.
-///
-/// Unauthenticated or forged junk packets fail with [`VerifyError::UnauthenticatedConflict`],
-/// preserving authoritative-fact conservation (Law 3).
-fn authenticate_conflict_candidate(
-    kel: &VerifiedKel,
-    pending: &PendingEvent<'_>,
-    budget: &mut SignatureBudget,
-) -> Result<(), VerifyError> {
-    budget.consume(pending.sigs.len())?;
-    let sn = pending.coordinate.sn().value();
-    authenticate_controller_sigs(kel, pending)
-        .map_err(|cause| VerifyError::UnauthenticatedConflict { sn, cause })
-}
-
-fn authenticate_controller_sigs(
-    kel: &VerifiedKel,
-    pending: &PendingEvent<'_>,
-) -> Result<(), Rejection> {
-    match &pending.event {
-        KeriEvent::Inception(icp) => {
-            authenticate_genesis_candidate(icp, &pending.body_bytes, &pending.sigs)
-        }
-        KeriEvent::DelegatedInception(dip) => {
-            authenticate_genesis_candidate(dip.inception(), &pending.body_bytes, &pending.sigs)
-        }
-        KeriEvent::Interaction(_) => {
-            let prior_est = historical_establishment_before(kel, pending.coordinate.sn().value())
-                .ok_or(Rejection::Structural(StructuralError::NotInception))?;
-            establishment_authority(prior_est)
-                .ok_or(Rejection::Structural(StructuralError::NotInception))?
-                .verify(&pending.body_bytes, &pending.sigs)
-                .map(|_| ())
-        }
-        KeriEvent::Rotation(rot) => {
-            authenticate_rotation_candidate(kel, rot, &pending.body_bytes, &pending.sigs)
-        }
-        KeriEvent::DelegatedRotation(drt) => {
-            authenticate_rotation_candidate(kel, drt.rotation(), &pending.body_bytes, &pending.sigs)
-        }
-    }
-}
-
-fn authenticate_genesis_candidate(
-    icp: &keri_events::InceptionEvent<'_>,
-    body_bytes: &[u8],
-    sigs: &[Siger<'_>],
-) -> Result<(), Rejection> {
-    let sn = icp.sn().value();
-    if sn != 0 {
-        return Err(Rejection::Structural(StructuralError::NonZeroGenesisSn {
-            sn,
-        }));
-    }
-    icp.check_identity()?;
-    icp.authority().well_formed()?;
-    icp.authority().verify(body_bytes, sigs).map(|_| ())
-}
-
-fn authenticate_rotation_candidate(
-    kel: &VerifiedKel,
-    rot: &RotationEvent<'_>,
-    body_bytes: &[u8],
-    sigs: &[Siger<'_>],
-) -> Result<(), Rejection> {
-    let prior_est = historical_establishment_before(kel, rot.sn().value())
-        .ok_or(Rejection::Structural(StructuralError::NotInception))?;
-    rot.authority().well_formed()?;
-    let commitment = establishment_commitment(prior_est)?;
-    commitment.verify_opening(&rot.authority(), body_bytes, sigs)
-}
-
-/// Find the latest surviving establishment event strictly before `target_sn`.
-fn historical_establishment_before(
-    kel: &VerifiedKel,
-    target_sn: u128,
-) -> Option<&KeriEvent<'static>> {
-    let limit = usize::try_from(target_sn).ok()?;
-    let prefix = kel.events().get(..limit)?;
-    prefix
-        .iter()
-        .rev()
-        .map(VerifiedEvent::event)
-        .find(|ev| classify_event(ev) == EventCategory::Establishment)
-}
-
-pub(crate) fn establishment_authority<'a>(event: &'a KeriEvent<'a>) -> Option<Authority<'a>> {
-    match event {
-        KeriEvent::Inception(icp) => Some(icp.authority()),
-        KeriEvent::DelegatedInception(dip) => Some(dip.inception().authority()),
-        KeriEvent::Rotation(rot) => Some(rot.authority()),
-        KeriEvent::DelegatedRotation(drt) => Some(drt.rotation().authority()),
-        KeriEvent::Interaction(_) => None,
-    }
-}
-
-fn establishment_commitment<'a>(event: &'a KeriEvent<'a>) -> Result<Commitment<'a>, Rejection> {
-    match event {
-        KeriEvent::Inception(icp) => Ok(Commitment::new(icp.next_keys(), icp.next_threshold())),
-        KeriEvent::DelegatedInception(dip) => Ok(Commitment::new(
-            dip.inception().next_keys(),
-            dip.inception().next_threshold(),
-        )),
-        KeriEvent::Rotation(rot) => Ok(Commitment::new(rot.next_keys(), rot.next_threshold())),
-        KeriEvent::DelegatedRotation(drt) => Ok(Commitment::new(
-            drt.rotation().next_keys(),
-            drt.rotation().next_threshold(),
-        )),
-        KeriEvent::Interaction(_) => Err(Rejection::Structural(StructuralError::NotInception)),
-    }
-}
-
-fn check_contest_policy(
-    policy: VerificationPolicy,
-    kel: &VerifiedKel,
-    delegator_chain: &[&VerifiedKel],
-) -> Result<(), VerifyError> {
-    if delegator_chain.len() > policy.max_delegation_depth_limit() {
-        return Err(VerifyError::DelegationDepthExceeded {
-            limit: policy.max_delegation_depth_limit(),
-        });
-    }
-    if kel.min_verified_toad() < policy.min_witness_count() {
-        return Err(VerifyError::InsufficientWitnessPolicy);
-    }
-    for delegator in delegator_chain {
-        if delegator.min_verified_toad() < policy.min_witness_count() {
-            return Err(VerifyError::InsufficientWitnessPolicy);
-        }
-    }
-    Ok(())
-}
-
-/// Verify an authenticated single-frame same-sn contest against `kel` and verified
-/// ancestor delegator KELs (Rules A/B1/B2/B3/C).
-pub(crate) fn verify_same_sn_contest_frame(
-    policy: VerificationPolicy,
-    kel: &VerifiedKel,
-    candidate_frame: &[u8],
-    delegator_chain: &[&VerifiedKel],
-) -> Result<RecoveryVerdict, VerifyError> {
-    check_contest_policy(policy, kel, delegator_chain)?;
-
-    let candidate_msg = parse_single_event_frame(candidate_frame, policy)?;
-    let pending = PendingEvent {
-        coordinate: EventCoordinate::from_event(candidate_msg.event()),
-        event: candidate_msg.event().clone().into_static(),
-        body_bytes: candidate_msg.body().to_vec(),
-        sigs: candidate_msg.sigs().to_vec(),
-        wigs: candidate_msg.wigs().to_vec(),
-    };
-
-    let target_sn = pending.coordinate.sn().value();
-    let state = kel.state();
-    if pending.event.prefix() != state.prefix() {
-        return Err(VerifyError::ContestEvidence(
-            EvidenceError::IncomingIdentifierMismatch,
-        ));
-    }
-    let state_sn = state.sn().value();
-    if target_sn > state_sn {
-        return Err(VerifyError::ContestEvidence(
-            EvidenceError::IncomingNotStale {
-                incoming_sn: target_sn,
-                state_sn,
-            },
-        ));
-    }
-    let recorded = kel.event_at(target_sn).ok_or(VerifyError::ContestEvidence(
-        EvidenceError::IncomingNotStale {
-            incoming_sn: target_sn,
-            state_sn,
-        },
-    ))?;
-
-    let mut budget = SignatureBudget::new(policy.max_signature_verification_count());
-    if pending.coordinate == *recorded.coordinate() {
-        verify_non_adjacent_duplicate(&pending, recorded, kel, &mut budget)?;
-        return Ok(RecoveryVerdict::Duplicate);
-    }
-
-    let last_est_sn = state.last_establishment().sn.value();
-    let contests = if matches!(pending.event, KeriEvent::DelegatedRotation(_))
-        && matches!(recorded.event(), KeriEvent::DelegatedRotation(_))
-        && target_sn >= last_est_sn
-    {
-        build_verified_contest_chain(recorded, &pending.event, state.delegator(), delegator_chain)?
-    } else {
-        Vec::new()
-    };
-
-    let verdict = state
-        .judge_same_sn(&pending.event, recorded.event(), &contests)
-        .map_err(VerifyError::ContestEvidence)?;
-
-    match verdict {
-        SameSnVerdict::Duplicate => {
-            verify_non_adjacent_duplicate(&pending, recorded, kel, &mut budget)?;
-            Ok(RecoveryVerdict::Duplicate)
-        }
-        SameSnVerdict::Supersedes => {
-            let rewound =
-                kel.rewind_snapshot_before(target_sn)
-                    .ok_or(VerifyError::ContestEvidence(
-                        EvidenceError::IncomingNotStale {
-                            incoming_sn: target_sn,
-                            state_sn,
-                        },
-                    ))?;
-            let direct_delegator = delegator_chain.first().copied();
-            let _validated = validate_event_onto_snapshot(
-                policy,
-                &rewound,
-                &pending,
-                None,
-                direct_delegator,
-                &mut budget,
-            )?;
-            Ok(RecoveryVerdict::Supersedes)
-        }
-        SameSnVerdict::Duplicitous {
-            recorded: recorded_said,
-        } => {
-            let recorded_owned = recorded_said.clone().into_static();
-            authenticate_conflict_candidate(kel, &pending, &mut budget)?;
-            Ok(RecoveryVerdict::Duplicitous {
-                recorded_said: recorded_owned,
-            })
-        }
-        SameSnVerdict::Yields => {
-            authenticate_conflict_candidate(kel, &pending, &mut budget)?;
-            Ok(RecoveryVerdict::Yields)
-        }
-        SameSnVerdict::Undecided => {
-            authenticate_conflict_candidate(kel, &pending, &mut budget)?;
-            Ok(RecoveryVerdict::Undecided)
-        }
-    }
-}
-
-fn parse_single_event_frame(
-    frame: &[u8],
-    policy: VerificationPolicy,
-) -> Result<EventMessage<'_>, VerifyError> {
-    check_frame_size(policy, frame)?;
-    let (message, rest) =
-        EventMessage::parse_with_genus(frame, policy.frame_limits(), policy.genus())
-            .map_err(VerifyError::EventWire)?;
-    if !rest.is_empty() {
-        return Err(VerifyError::TrailingBytes);
-    }
-    Ok(message)
-}
-
-fn verify_attached_receipts<'a>(
-    receipted: &ReceiptedEvent<'_>,
-    witnessing: &Witnessing<'_>,
-    detached: Option<&'a Vec<ReceiptMessage<'a>>>,
-    verified_witnesses: &mut BTreeSet<WitnessIndex>,
-    budget: &mut SignatureBudget,
-) -> Result<Vec<Siger<'a>>, VerifyError> {
-    let Some(receipts) = detached else {
-        return Ok(Vec::new());
-    };
-    verify_stream_detached_receipts(receipted, witnessing, receipts, verified_witnesses, budget)
-}
-
-fn combine_wigs<'a>(inline: &[Siger<'a>], detached: &[Siger<'a>]) -> Vec<Siger<'a>> {
-    [inline, detached].concat()
-}
-
-fn receipted_from_pending<'a>(pending: &'a PendingEvent<'_>) -> ReceiptedEvent<'a> {
-    ReceiptedEvent {
-        prefix: pending.event.prefix(),
-        sn: pending.event.sn(),
-        said: pending.event.said(),
-        signed_bytes: &pending.body_bytes,
-    }
-}
-
 /// Structural category of a KERI event inside a KEL.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-enum EventCategory {
+pub(crate) enum EventCategory {
     Establishment,
     Interaction,
 }
 
-const fn classify_event(event: &KeriEvent<'_>) -> EventCategory {
+pub(crate) const fn classify_event(event: &KeriEvent<'_>) -> EventCategory {
     match event {
         KeriEvent::Inception(_)
         | KeriEvent::DelegatedInception(_)
         | KeriEvent::Rotation(_)
         | KeriEvent::DelegatedRotation(_) => EventCategory::Establishment,
         KeriEvent::Interaction(_) => EventCategory::Interaction,
-    }
-}
-
-fn verify_event_witness_thresholds(
-    distinct_verified: usize,
-    governing_toad: u32,
-    policy: VerificationPolicy,
-) -> Result<(), VerifyError> {
-    match check_witness_thresholds(
-        distinct_verified,
-        governing_toad,
-        policy.min_witness_count(),
-    ) {
-        WitnessThresholdVerdict::Satisfied => Ok(()),
-        WitnessThresholdVerdict::BelowGoverningToad { valid, required } => Err(
-            VerifyError::Rejected(Rejection::InsufficientWitnessReceipts { valid, required }),
-        ),
-        WitnessThresholdVerdict::BelowPolicyMinimum => Err(VerifyError::InsufficientWitnessPolicy),
     }
 }
 
@@ -1511,10 +814,7 @@ fn index_event_anchors(
 mod kani_proofs {
     use keri::{Rejection, StructuralError};
 
-    use super::{
-        FrameLimitExceeded, SignatureBudget, SignatureBudgetExceeded, check_sequential_sn,
-        increment_frame_count,
-    };
+    use super::check_sequential_sn;
 
     #[kani::proof]
     fn proof_check_sequential_sn_monotonicity_and_overflow() {
@@ -1547,54 +847,6 @@ mod kani_proofs {
             && next_sn == expected
         {
             assert!(matches!(check_sequential_sn(prior_sn, next_sn), Ok(v) if v == expected));
-        }
-    }
-
-    #[kani::proof]
-    fn proof_signature_budget_conservation_and_atomicity() {
-        let limit: usize = kani::any();
-        let first: usize = kani::any();
-        let second: usize = kani::any();
-
-        let mut budget = SignatureBudget::new(limit);
-        let first_res = budget.consume(first);
-        if first <= limit {
-            assert_eq!(first_res, Ok(()));
-            assert_eq!(budget.remaining, limit - first);
-
-            let before_second = budget.remaining;
-            let second_res = budget.consume(second);
-            if first
-                .checked_add(second)
-                .is_some_and(|total| total <= limit)
-            {
-                assert_eq!(second_res, Ok(()));
-                assert_eq!(budget.remaining, limit - first - second);
-            } else {
-                assert_eq!(second_res, Err(SignatureBudgetExceeded { limit }));
-                assert_eq!(budget.remaining, before_second);
-            }
-        } else {
-            assert_eq!(first_res, Err(SignatureBudgetExceeded { limit }));
-            assert_eq!(budget.remaining, limit);
-        }
-    }
-
-    #[kani::proof]
-    fn proof_increment_frame_count_strict_bound() {
-        let raw_frames: usize = kani::any();
-        let limit: usize = kani::any();
-
-        match increment_frame_count(raw_frames, limit) {
-            Ok(next) => {
-                assert!(raw_frames < limit);
-                assert_eq!(next, raw_frames + 1);
-                assert!(next <= limit);
-            }
-            Err(FrameLimitExceeded { limit: reported }) => {
-                assert!(raw_frames >= limit);
-                assert_eq!(reported, limit);
-            }
         }
     }
 }

@@ -7,7 +7,8 @@ use keri::{DelegationContest, DelegationError, Rejection};
 use keri_events::{ConfigTrait, Identifier, KeriEvent, Said, Seal};
 
 use crate::error::VerifyError;
-use crate::kel::{EventCoordinate, VerifiedEvent, VerifiedKel};
+use crate::event_coordinate::EventCoordinate;
+use crate::kel::{VerifiedEvent, VerifiedKel};
 
 /// Borrowed zero-allocation coordinate fields for heap-free seal-anchoring proofs.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]

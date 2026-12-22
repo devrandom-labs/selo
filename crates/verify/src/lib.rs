@@ -11,14 +11,20 @@ extern crate alloc;
 extern crate std;
 
 mod blindable_registry;
+mod contest;
 mod credential_registry;
 pub mod delegation;
 pub mod envelope;
 pub mod error;
+mod event_authentication;
+mod event_coordinate;
+mod governing_witnesses;
 pub mod kel;
+mod kel_stream;
 mod prior_state;
 pub mod receipt;
 mod routed;
+mod signature_budget;
 mod stream_bounds;
 
 use alloc::boxed::Box;
@@ -32,9 +38,11 @@ use keri::{
 };
 use keri_codec::{CesrFrameLimits, JsonLimits, MostCompactForm, ParsedCesrFrame};
 
+pub use contest::RecoveryVerdict;
 pub use envelope::VerifiedEnvelope;
-pub use error::{RequestFramingError, VerifyError};
-pub use kel::{EventCoordinate, RecoveryVerdict, VerifiedEvent, VerifiedKel};
+pub use error::{RequestFramingError, VerifyError, WitnessCoupleError};
+pub use event_coordinate::EventCoordinate;
+pub use kel::{VerifiedEvent, VerifiedKel};
 pub use prior_state::{ControllerAuthenticatedFrame, SameSnFrameVerdict, ServedFrameSlot};
 pub use receipt::{VerifiedReceipt, WitnessReceiptSet};
 pub use routed::{ReplyEvidence, TimelinessEvidence};
@@ -295,7 +303,7 @@ impl Verifier {
         candidate_frame: &[u8],
         delegator_chain: &[&VerifiedKel],
     ) -> Result<RecoveryVerdict, VerifyError> {
-        kel::verify_same_sn_contest_frame(self.policy, kel, candidate_frame, delegator_chain)
+        contest::verify_same_sn_contest_frame(self.policy, kel, candidate_frame, delegator_chain)
     }
 
     /// Parse `raw` as exactly one signed key-event frame, sharing the buffer.
@@ -337,6 +345,11 @@ impl Verifier {
     /// controller duplicity, superseding recovery, or a party serving a frame
     /// that fails controller authentication.
     ///
+    /// Delegator anchoring is not checked. On a delegated `prior`, a delegated
+    /// rotation that would supersede the other frame yields
+    /// [`SameSnFrameVerdict::DelegationEvidenceRequired`], never
+    /// [`SameSnFrameVerdict::Supersedes`].
+    ///
     /// # Errors
     /// Returns [`VerifyError::SignatureVerificationLimitExceeded`] if the two
     /// frames together exceed the policy budget, or
@@ -374,7 +387,9 @@ impl Verifier {
     /// event of the verified `issuer` log.
     ///
     /// # Errors
-    /// Returns [`VerifyError::FrameSize`] or [`VerifyError::RegistryWire`] if
+    /// Returns [`VerifyError::InsufficientWitnessPolicy`] if `issuer` was
+    /// verified under a witness floor below this verifier's,
+    /// [`VerifyError::FrameSize`] or [`VerifyError::RegistryWire`] if
     /// `registry_event` is not one bounded, SAID-verified registry event, and
     /// [`VerifyError::BlindableRegistry`] if it is not an inception, `issuer`
     /// holds no event sealing it, or the sealing log is not the declared issuer's.
@@ -412,7 +427,9 @@ impl Verifier {
     /// message's `-G` source couple names.
     ///
     /// # Errors
-    /// Returns [`VerifyError::FrameSize`], [`VerifyError::CredentialRegistryWire`]
+    /// Returns [`VerifyError::InsufficientWitnessPolicy`] if `issuer` was
+    /// verified under a witness floor below this verifier's,
+    /// [`VerifyError::FrameSize`], [`VerifyError::CredentialRegistryWire`]
     /// or [`VerifyError::TrailingBytes`] if `signed_inception` is not exactly
     /// one bounded, SAID-verified registry message, and
     /// [`VerifyError::CredentialRegistry`] if it is not an inception, `issuer`
@@ -510,8 +527,9 @@ impl Verifier {
     /// # Errors
     /// Returns the framing errors of [`Self::judge_discovery_reply`],
     /// [`VerifyError::RequestFraming`] if the message does not name one
-    /// transferable signing sender, and [`VerifyError::Timeliness`] with the
-    /// upstream rejection otherwise.
+    /// transferable signing sender or its signer group names an establishment
+    /// event other than the last one of `evidence.sender_state`, and
+    /// [`VerifyError::Timeliness`] with the upstream rejection otherwise.
     pub fn judge_request_timeliness(
         &self,
         signed_request: &[u8],
@@ -561,8 +579,9 @@ impl Verifier {
 mod tests {
     use super::*;
     use crate::delegation::{CoordinateSlice, SealMatchVerdict, seal_matches_coordinate};
-    use crate::kel::{SignatureBudgetExceeded, check_sequential_sn};
+    use crate::kel::check_sequential_sn;
     use crate::receipt::{WitnessThresholdVerdict, check_witness_thresholds};
+    use crate::signature_budget::SignatureBudgetExceeded;
     use crate::stream_bounds::FrameLimitExceeded;
     use core::mem::needs_drop;
     use keri::{Rejection, StructuralError};

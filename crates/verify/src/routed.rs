@@ -2,14 +2,14 @@
 //! request timeliness over one bounded, exactly-framed message.
 
 use keri::{
-    AuthenticatedLogsQuery, DiscoveryJudge, DiscoveryVerdict, KeyStateSnapshot, KramAcceptance,
-    KramPolicy, KramRequest, KramTransaction, ReplyVersion, UtcTimestamp,
+    AuthenticatedLogsQuery, DiscoveryJudge, DiscoveryVerdict, KeyState, KeyStateSnapshot,
+    KramAcceptance, KramPolicy, KramRequest, KramTransaction, ReplyVersion, UtcTimestamp,
 };
-use keri_codec::RoutedMessage;
+use keri_codec::{RoutedMessage, TransferableReceipt};
 
 use crate::VerificationPolicy;
 use crate::error::{RequestFramingError, VerifyError};
-use crate::kel::SignatureBudget;
+use crate::signature_budget::SignatureBudget;
 use crate::stream_bounds::check_frame_size;
 
 /// Accepted state a host supplies to judge one signed discovery reply.
@@ -67,6 +67,26 @@ fn parse_single_routed(
     Ok(message)
 }
 
+/// Refuse a signer group that names an establishment event other than the
+/// last one of the sender's `state`.
+///
+/// The signatures are judged against the keys of `state`, so they are indexed
+/// into the wrong key list unless the group names that state's establishment.
+/// A `state` of another identifier is left for the timeliness judgment to
+/// reject as such.
+fn signed_as_current_establishment(
+    signer: &TransferableReceipt<'_>,
+    state: &KeyState<'_>,
+) -> Result<(), RequestFramingError> {
+    let current = state.last_establishment();
+    let names_current = signer.sn().value() == current.sn.value() && signer.said() == current.said;
+    if state.prefix() == signer.receiptor() && !names_current {
+        Err(RequestFramingError::SignerStateMismatch)
+    } else {
+        Ok(())
+    }
+}
+
 pub(crate) fn judge_reply(
     policy: VerificationPolicy,
     signed_reply: &[u8],
@@ -105,21 +125,24 @@ pub(crate) fn judge_timeliness(
         .revision()
         .sender()
         .ok_or(RequestFramingError::NoSender)?;
-    let signatures = match (
+    let signer = match (
         message.nontransferable_signers(),
         message.transferable_signers(),
     ) {
-        ([], [group]) if group.receiptor() == sender => group.signatures(),
+        ([], [group]) if group.receiptor() == sender => group,
         ([], [_other]) => return Err(RequestFramingError::SignerIsNotSender.into()),
         (_, []) => return Err(RequestFramingError::NoTransferableSigner.into()),
         _ => return Err(RequestFramingError::AmbiguousSigner.into()),
     };
     let sender_state = evidence.sender_state.map(KeyStateSnapshot::view);
+    sender_state.as_ref().map_or(Ok(()), |state| {
+        signed_as_current_establishment(signer, state)
+    })?;
     KramRequest {
         sender,
         body: message.body(),
         datetime: message.routed().datetime(),
-        signatures,
+        signatures: signer.signatures(),
         transaction: evidence.transaction,
     }
     .judge(

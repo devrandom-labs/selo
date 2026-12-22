@@ -6,10 +6,11 @@ mod kel_fixtures;
 
 use cesr::crypto::{MlDsaParameterSet, SignatureAlgorithm};
 use kel_fixtures::{
-    ControllerKey, FixtureError, controller_key, digest_seal, ed25519_key, inception, interaction,
-    parse_frame, rotation, sign_frame, stream,
+    ControllerKey, FixtureError, abandoned_inception, controller_key, delegated_inception,
+    delegated_rotation, digest_seal, ed25519_key, establishment_only_inception, event_seal,
+    inception, interaction, parse_frame, rotation, sign_frame, sign_frame_at_indices, stream,
 };
-use keri::{KeyStateSnapshot, Rejection, StructuralError};
+use keri::{DelegationError, KeyStateSnapshot, Rejection, StructuralError};
 use keri_codec::{ParsedFrameError, SerializedEvent};
 use keri_events::{Identifier, MessageType, Said};
 use selo_verify::{SameSnFrameVerdict, ServedFrameSlot, VerificationPolicy, Verifier, VerifyError};
@@ -38,6 +39,38 @@ fn accepted_inception(algorithm: SignatureAlgorithm) -> Result<AcceptedHead, Fix
     Ok(AcceptedHead {
         aid,
         head_said: icp.said().clone(),
+        snapshot: kel.snapshot().clone(),
+        current,
+        next,
+    })
+}
+
+/// A verified delegated single-key KEL head whose inception the delegator sealed.
+fn accepted_delegated_inception() -> Result<AcceptedHead, FixtureError> {
+    let (root_current, root_next) = (ed25519_key(0xA1)?, ed25519_key(0xA2)?);
+    let root_icp = inception(&root_current, &root_next)?;
+    let root_aid = root_icp
+        .identifier()
+        .ok_or("root inception has no identifier")?;
+    let (current, next) = (ed25519_key(0x11)?, ed25519_key(0x22)?);
+    let dip = delegated_inception(&root_aid, &current, &next)?;
+    let aid = dip
+        .identifier()
+        .ok_or("delegated inception has no identifier")?;
+    let approval = interaction(
+        &root_aid,
+        root_icp.said(),
+        1,
+        vec![event_seal(&dip, &aid, 0)],
+    )?;
+    let root_kel = verifier().verify_kel_stream(&stream(&[
+        &sign_frame(&root_icp, &root_current)?,
+        &sign_frame(&approval, &root_current)?,
+    ]))?;
+    let kel = verifier().verify_delegated_kel_stream(&sign_frame(&dip, &current)?, &root_kel)?;
+    Ok(AcceptedHead {
+        aid,
+        head_said: dip.said().clone(),
         snapshot: kel.snapshot().clone(),
         current,
         next,
@@ -426,6 +459,225 @@ fn concatenated_frames_are_rejected_by_single_frame_parsing() -> TestOutcome {
             } if frame_len == raw.len() && trailing == raw.len()
         ),
         "{cause:?}"
+    );
+    Ok(())
+}
+
+#[test]
+fn unanchored_delegated_rotation_never_supersedes_an_interaction_without_delegator_evidence()
+-> TestOutcome {
+    let head = accepted_delegated_inception()?;
+    let ixn = anchored_interaction(&head, b"payload-a")?;
+    let drt = delegated_rotation(
+        &head.aid,
+        &head.head_said,
+        1,
+        &head.next,
+        &ed25519_key(0x33)?,
+    )?;
+    let ixn_frame = parse_frame(&sign_frame(&ixn, &head.current)?)?;
+    let drt_frame = parse_frame(&sign_frame(&drt, &head.next)?)?;
+
+    let drt_second =
+        verifier().discriminate_same_sn_frames(&head.snapshot, &ixn_frame, &drt_frame)?;
+    let drt_first =
+        verifier().discriminate_same_sn_frames(&head.snapshot, &drt_frame, &ixn_frame)?;
+
+    assert!(
+        matches!(drt_second, SameSnFrameVerdict::DelegationEvidenceRequired),
+        "{drt_second:?}"
+    );
+    assert!(
+        matches!(drt_first, SameSnFrameVerdict::DelegationEvidenceRequired),
+        "{drt_first:?}"
+    );
+    Ok(())
+}
+
+#[test]
+fn two_distinct_delegated_rotations_at_one_sn_require_delegator_evidence() -> TestOutcome {
+    let head = accepted_delegated_inception()?;
+    let drt_a = delegated_rotation(
+        &head.aid,
+        &head.head_said,
+        1,
+        &head.next,
+        &ed25519_key(0x33)?,
+    )?;
+    let drt_b = delegated_rotation(
+        &head.aid,
+        &head.head_said,
+        1,
+        &head.next,
+        &ed25519_key(0x44)?,
+    )?;
+    let frame_a = parse_frame(&sign_frame(&drt_a, &head.next)?)?;
+    let frame_b = parse_frame(&sign_frame(&drt_b, &head.next)?)?;
+
+    let forward = verifier().discriminate_same_sn_frames(&head.snapshot, &frame_a, &frame_b)?;
+    let reverse = verifier().discriminate_same_sn_frames(&head.snapshot, &frame_b, &frame_a)?;
+
+    assert!(
+        matches!(forward, SameSnFrameVerdict::DelegationEvidenceRequired),
+        "{forward:?}"
+    );
+    assert!(
+        matches!(reverse, SameSnFrameVerdict::DelegationEvidenceRequired),
+        "{reverse:?}"
+    );
+    Ok(())
+}
+
+#[test]
+fn plain_rotation_on_a_delegated_state_is_rejected() -> TestOutcome {
+    let head = accepted_delegated_inception()?;
+    let rot = rotation(
+        &head.aid,
+        &head.head_said,
+        1,
+        &head.next,
+        &ed25519_key(0x33)?,
+    )?;
+    let frame = parse_frame(&sign_frame(&rot, &head.next)?)?;
+
+    let outcome = verifier().verify_against_prior_key_state(&head.snapshot, &frame);
+
+    assert!(
+        matches!(
+            outcome,
+            Err(VerifyError::Rejected(Rejection::Delegation(
+                DelegationError::PlainRotationOnDelegatedState
+            )))
+        ),
+        "{outcome:?}"
+    );
+    Ok(())
+}
+
+#[test]
+fn delegated_rotation_on_a_non_delegated_state_is_rejected() -> TestOutcome {
+    let head = accepted_inception(SignatureAlgorithm::Ed25519)?;
+    let drt = delegated_rotation(
+        &head.aid,
+        &head.head_said,
+        1,
+        &head.next,
+        &ed25519_key(0x33)?,
+    )?;
+    let frame = parse_frame(&sign_frame(&drt, &head.next)?)?;
+
+    let outcome = verifier().verify_against_prior_key_state(&head.snapshot, &frame);
+
+    assert!(
+        matches!(
+            outcome,
+            Err(VerifyError::Rejected(Rejection::Delegation(
+                DelegationError::DelegatorUnknown
+            )))
+        ),
+        "{outcome:?}"
+    );
+    Ok(())
+}
+
+#[test]
+fn no_frame_follows_a_state_that_committed_to_no_next_key() -> TestOutcome {
+    let current = ed25519_key(0x11)?;
+    let icp = abandoned_inception(&current)?;
+    let aid = icp.identifier().ok_or("inception has no identifier")?;
+    let kel = verifier().verify_kel_stream(&sign_frame(&icp, &current)?)?;
+    let ixn = interaction(&aid, icp.said(), 1, vec![])?;
+    let frame = parse_frame(&sign_frame(&ixn, &current)?)?;
+
+    let outcome = verifier().verify_against_prior_key_state(kel.snapshot(), &frame);
+
+    assert!(
+        matches!(
+            outcome,
+            Err(VerifyError::Rejected(Rejection::NonTransferableState))
+        ),
+        "{outcome:?}"
+    );
+    Ok(())
+}
+
+#[test]
+fn interaction_on_an_establishment_only_state_is_rejected() -> TestOutcome {
+    let (current, next) = (ed25519_key(0x11)?, ed25519_key(0x22)?);
+    let icp = establishment_only_inception(&current, &next)?;
+    let aid = icp.identifier().ok_or("inception has no identifier")?;
+    let kel = verifier().verify_kel_stream(&sign_frame(&icp, &current)?)?;
+    let ixn = interaction(&aid, icp.said(), 1, vec![])?;
+    let frame = parse_frame(&sign_frame(&ixn, &current)?)?;
+
+    let outcome = verifier().verify_against_prior_key_state(kel.snapshot(), &frame);
+
+    assert!(
+        matches!(
+            outcome,
+            Err(VerifyError::Rejected(Rejection::Structural(
+                StructuralError::InteractionOnEstablishmentOnly
+            )))
+        ),
+        "{outcome:?}"
+    );
+    Ok(())
+}
+
+#[test]
+fn a_frame_with_more_signatures_than_the_budget_is_a_verifier_limit_not_a_rejection() -> TestOutcome
+{
+    let head = accepted_inception(SignatureAlgorithm::Ed25519)?;
+    let ixn = anchored_interaction(&head, b"payload-a")?;
+    let doubly_signed = parse_frame(&sign_frame_at_indices(
+        &ixn,
+        &[(&head.current, 0), (&head.next, 1)],
+    )?)?;
+    let one_signature =
+        Verifier::new(VerificationPolicy::standard().max_signature_verifications(1));
+
+    let outcome = one_signature.verify_against_prior_key_state(&head.snapshot, &doubly_signed);
+
+    assert!(
+        matches!(
+            outcome,
+            Err(VerifyError::SignatureVerificationLimitExceeded { limit: 1 })
+        ),
+        "{outcome:?}"
+    );
+    Ok(())
+}
+
+#[test]
+fn two_frames_that_together_exceed_the_budget_are_a_verifier_limit_not_a_served_fault()
+-> TestOutcome {
+    let head = accepted_inception(SignatureAlgorithm::Ed25519)?;
+    let frame_a = parse_frame(&sign_frame(
+        &anchored_interaction(&head, b"payload-a")?,
+        &head.current,
+    )?)?;
+    let frame_b = parse_frame(&sign_frame(
+        &anchored_interaction(&head, b"payload-b")?,
+        &head.current,
+    )?)?;
+    let one_signature =
+        Verifier::new(VerificationPolicy::standard().max_signature_verifications(1));
+    let two_signatures =
+        Verifier::new(VerificationPolicy::standard().max_signature_verifications(2));
+
+    let exhausted = one_signature.discriminate_same_sn_frames(&head.snapshot, &frame_a, &frame_b);
+    let within = two_signatures.discriminate_same_sn_frames(&head.snapshot, &frame_a, &frame_b)?;
+
+    assert!(
+        matches!(
+            exhausted,
+            Err(VerifyError::SignatureVerificationLimitExceeded { limit: 1 })
+        ),
+        "{exhausted:?}"
+    );
+    assert!(
+        matches!(within, SameSnFrameVerdict::Duplicitous { .. }),
+        "{within:?}"
     );
     Ok(())
 }

@@ -88,3 +88,26 @@ pub(crate) const fn increment_frame_count(
         _ => Err(FrameLimitExceeded { limit }),
     }
 }
+
+#[cfg(kani)]
+mod kani_proofs {
+    use super::{FrameLimitExceeded, increment_frame_count};
+
+    #[kani::proof]
+    fn proof_increment_frame_count_strict_bound() {
+        let raw_frames: usize = kani::any();
+        let limit: usize = kani::any();
+
+        match increment_frame_count(raw_frames, limit) {
+            Ok(next) => {
+                assert!(raw_frames < limit);
+                assert_eq!(next, raw_frames + 1);
+                assert!(next <= limit);
+            }
+            Err(FrameLimitExceeded { limit: reported }) => {
+                assert!(raw_frames >= limit);
+                assert_eq!(reported, limit);
+            }
+        }
+    }
+}

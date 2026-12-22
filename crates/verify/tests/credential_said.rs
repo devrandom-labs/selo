@@ -7,7 +7,7 @@
 
 use std::sync::LazyLock;
 
-use keri_codec::error::{CodecError, CompactSaidError, SaidError};
+use keri_codec::error::{CodecError, CompactSaidError, DeserializeError, SaidError};
 use keri_codec::{JsonLimits, MostCompactForm};
 use selo_verify::{VerificationPolicy, Verifier, VerifyError};
 use serde_json::Value;
@@ -224,6 +224,68 @@ fn empty_or_oversized_credential_is_refused_before_parsing() -> TestOutcome {
     assert_eq!(
         exact.verify_acdc_said(compact.as_bytes())?.as_bytes(),
         compact.as_bytes()
+    );
+    Ok(())
+}
+
+#[test]
+fn bytes_after_the_credential_are_rejected() -> TestOutcome {
+    let expanded = vector("nested_sections", "expanded")?;
+    let mut trailing = expanded.as_bytes().to_vec();
+    trailing.extend_from_slice(b"{}");
+
+    let outcome = verifier().verify_acdc_said(&trailing);
+
+    assert!(
+        matches!(
+            &outcome,
+            Err(VerifyError::CredentialWire(source))
+                if matches!(
+                    **source,
+                    CodecError::Deserialize(DeserializeError::NonCanonical {
+                        offset,
+                        expected: "end of input",
+                        found: Some(b'{'),
+                    }) if offset == expanded.len()
+                )
+        ),
+        "{outcome:?}"
+    );
+    Ok(())
+}
+
+#[test]
+fn credential_nested_deeper_than_the_policy_allows_is_rejected() -> TestOutcome {
+    let expanded = vector("deep_edges", "expanded")?;
+    let with_depth = |max_depth: usize| {
+        let mut limits = VerificationPolicy::standard().frame_limits();
+        limits.json = JsonLimits::new(1024, max_depth);
+        Verifier::new(VerificationPolicy::standard().with_frame_limits(limits))
+    };
+
+    assert_eq!(
+        with_depth(6)
+            .verify_acdc_said(expanded.as_bytes())?
+            .said()
+            .map(|said| said.to_qb64())
+            .as_deref(),
+        Some(vector("deep_edges", "said")?)
+    );
+
+    let too_deep = with_depth(5).verify_acdc_said(expanded.as_bytes());
+    assert!(
+        matches!(
+            &too_deep,
+            Err(VerifyError::CredentialWire(source))
+                if matches!(
+                    **source,
+                    CodecError::Deserialize(DeserializeError::JsonDepthLimit {
+                        offset: 855,
+                        limit: 5
+                    })
+                )
+        ),
+        "{too_deep:?}"
     );
     Ok(())
 }

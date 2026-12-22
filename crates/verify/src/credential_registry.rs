@@ -14,7 +14,8 @@ use keri_events::KeriEvent;
 
 use crate::VerificationPolicy;
 use crate::error::VerifyError;
-use crate::kel::{SignatureBudget, VerifiedEvent, VerifiedKel};
+use crate::kel::{VerifiedEvent, VerifiedKel};
+use crate::signature_budget::SignatureBudget;
 use crate::stream_bounds::check_frame_size;
 
 /// Parse `signed` as exactly one registry event message and charge its
@@ -68,6 +69,7 @@ pub(crate) fn incept(
     signed_inception: &[u8],
     issuer: &VerifiedKel,
 ) -> Result<RegistryState, VerifyError> {
+    issuer.require_witness_floor(policy)?;
     let message = parse_single_registry_event(policy, signed_inception)?;
     RegistryState::incept(&anchored(&message, issuer), &issuer.state()).map_err(rejected)
 }
@@ -78,6 +80,7 @@ pub(crate) fn issue(
     signed_issuance: &[u8],
     issuer: &VerifiedKel,
 ) -> Result<CredentialState, VerifyError> {
+    issuer.require_witness_floor(policy)?;
     let message = parse_single_registry_event(policy, signed_issuance)?;
     let state = issuer.state();
     let evidence = TelEvidence::Issuer {
@@ -94,6 +97,7 @@ pub(crate) fn revoke(
     signed_revocation: &[u8],
     issuer: &VerifiedKel,
 ) -> Result<CredentialState, VerifyError> {
+    issuer.require_witness_floor(policy)?;
     let message = parse_single_registry_event(policy, signed_revocation)?;
     let state = issuer.state();
     let evidence = TelEvidence::Issuer {

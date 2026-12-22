@@ -19,7 +19,9 @@ use cesr::crypto::digest;
 use cesr_stream::encode::EncodeCount;
 use cesr_stream::group::ControllerIdxSigs;
 use cesr_stream::version::{CesrEncode, V1};
-use keri::{CredentialState, CredentialStatus, RegistryRejection, RegistryState};
+use keri::{
+    CredentialState, CredentialStatus, RegistryRejection, RegistryState, RegistryStructuralError,
+};
 use keri_codec::{IssueBuilder, RegistryInceptionBuilder, RevokeBuilder, SerializedEvent};
 use keri_events::{ConfigTrait, Identifier, Said, Seal};
 use selo_verify::{VerificationPolicy, VerifiedKel, Verifier, VerifyError};
@@ -407,7 +409,7 @@ fn issuance_event_is_not_a_registry_inception() -> TestOutcome {
     let outcome = verifier().incept_credential_registry(&issued.sourced(&issued.iss, 2)?, &kel);
     assert!(matches!(
         rejection(outcome)?,
-        RegistryRejection::Structural(_)
+        RegistryRejection::Structural(RegistryStructuralError::NotRegistryInception)
     ));
     Ok(())
 }
@@ -465,5 +467,40 @@ fn attached_signatures_are_charged_against_the_verification_budget() -> TestOutc
         Verifier::new(VerificationPolicy::standard().max_signature_verifications(2));
     let registry = two_signatures.incept_credential_registry(&signed, &kel)?;
     assert_eq!(registry.id(), issued.registry());
+    Ok(())
+}
+
+#[test]
+fn registry_under_an_issuer_log_below_the_witness_floor_is_refused() -> TestOutcome {
+    let issued = issued_credential(0x4c)?;
+    let unwitnessed = issued.issuer_kel(4)?;
+    assert_eq!(unwitnessed.min_verified_toad(), 0);
+    let (registry, credential) = accepted(&issued, &unwitnessed)?;
+    let one_witness = Verifier::new(VerificationPolicy::standard().min_witnesses(1));
+
+    let inception =
+        one_witness.incept_credential_registry(&issued.sourced(&issued.vcp, 1)?, &unwitnessed);
+    assert!(
+        matches!(inception, Err(VerifyError::InsufficientWitnessPolicy)),
+        "{inception:?}"
+    );
+
+    let issuance =
+        one_witness.issue_credential(&registry, &issued.sourced(&issued.iss, 2)?, &unwitnessed);
+    assert!(
+        matches!(issuance, Err(VerifyError::InsufficientWitnessPolicy)),
+        "{issuance:?}"
+    );
+
+    let revocation = one_witness.revoke_credential(
+        &registry,
+        &credential,
+        &issued.sourced(&issued.rev, 3)?,
+        &unwitnessed,
+    );
+    assert!(
+        matches!(revocation, Err(VerifyError::InsufficientWitnessPolicy)),
+        "{revocation:?}"
+    );
     Ok(())
 }

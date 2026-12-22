@@ -10,11 +10,13 @@ use keri_events::{Identifier, KeriEvent, MessageType, Said};
 
 use crate::VerificationPolicy;
 use crate::error::VerifyError;
-use crate::kel::{
-    EventCoordinate, ParsedKelStream, PendingEvent, SignatureBudget, VerifiedKel, cmp_identifier,
-    ensure_no_orphan_receipts, push_detached_receipt, push_or_coalesce_event,
-    verify_parsed_single_aid,
+use crate::event_coordinate::{EventCoordinate, cmp_identifier};
+use crate::kel::{VerifiedKel, verify_parsed_single_aid};
+use crate::kel_stream::{
+    ParsedKelStream, PendingEvent, ensure_no_orphan_receipts, push_detached_receipt,
+    push_or_coalesce_event,
 };
+use crate::signature_budget::SignatureBudget;
 use crate::stream_bounds::{check_frame_size, check_stream_size, increment_frame_count};
 
 /// Cryptographically authenticated KERI signed message envelope (`exn`).
@@ -194,9 +196,7 @@ fn authenticate_parsed_envelope(
     envelope: &ExnMessage<'_>,
     budget: &mut SignatureBudget,
 ) -> Result<VerifiedEnvelope, VerifyError> {
-    if kel.min_verified_toad() < policy.min_witness_count() {
-        return Err(VerifyError::InsufficientWitnessPolicy);
-    }
+    kel.require_witness_floor(policy)?;
     let said = envelope
         .exn()
         .said()

@@ -13,7 +13,7 @@ use cesr::core::matter::code::DigestCode;
 use cesr::core::primitives::{Noncer, Number};
 use cesr::crypto::Salt;
 use keri::{BlindableRegistryRejection, BlindableRegistryState, RegistryHeadState};
-use keri_codec::error::BlidError;
+use keri_codec::error::{BlidError, CodecError, SaidError};
 use keri_codec::{BlidCommitment, BlindingSalt, Serialize};
 use keri_events::{
     BlidAttributeBlock, BlindableRegistryInception, BlindableTelEvent, BlindedStateUpdate,
@@ -30,6 +30,8 @@ const REGISTRY_NONCE: &str = "aHJlZ2lzdHJ5bm9uY2UwMDByZWdpc3RyeW5vbmNlMDAw";
 const BLINDING_SALT: &str = "0ABibGluZHNhbHQwMDAwMDAx";
 const ACDC: &str = "EGFf_NlB9g_yQ5rqHr_jTOJSZo3nMBVzpRRmo9g3Qj6A";
 const PLACEHOLDER_SAID: &str = "EAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA";
+/// `BLINDING_SALT` with its last raw bit flipped.
+const OTHER_BLINDING_SALT: &str = "0ABibGluZHNhbHQwMDAwMDAw";
 
 /// One issuer's key event log sealing a registry inception, a blinded update,
 /// and a disclosed update, in that order.
@@ -43,6 +45,8 @@ struct IssuedRegistry {
     bup_said: Said<'static>,
     upd_said: Said<'static>,
     blinded: BlidAttributeBlock<'static>,
+    signer_seed: u8,
+    blinded_update_seal: Said<'static>,
 }
 
 impl IssuedRegistry {
@@ -57,6 +61,26 @@ impl IssuedRegistry {
                 .collect::<Vec<_>>(),
         );
         Ok(verifier().verify_kel_stream(&wire)?)
+    }
+
+    /// The issuer's log through the blinded update, then one interaction that
+    /// seals `sealed` as this registry's event at sequence number 2.
+    fn issuer_kel_sealing(&self, sealed: &Said<'static>) -> Result<VerifiedKel, FixtureError> {
+        let ixn_3 = interaction(
+            &self.issuer,
+            &self.blinded_update_seal,
+            3,
+            vec![registry_seal(&self.registry, 2, sealed)],
+        )?;
+        let mut frames: Vec<&[u8]> = self
+            .issuer_frames
+            .iter()
+            .take(3)
+            .map(Vec::as_slice)
+            .collect();
+        let resealed = sign_frame(&ixn_3, &ed25519_key(self.signer_seed)?)?;
+        frames.push(&resealed);
+        Ok(verifier().verify_kel_stream(&stream(&frames))?)
     }
 }
 
@@ -169,6 +193,8 @@ fn issued_registry(seed: u8) -> Result<IssuedRegistry, FixtureError> {
         bup_said: bup.said().clone(),
         upd_said: upd.said().clone(),
         blinded,
+        signer_seed: seed,
+        blinded_update_seal: ixn_2.said().clone(),
     })
 }
 
@@ -380,7 +406,15 @@ fn tampered_or_oversized_registry_body_is_refused_before_folding() -> TestOutcom
 
     let said_mismatch = verifier().incept_blindable_registry(tampered.as_bytes(), &kel);
     assert!(
-        matches!(said_mismatch, Err(VerifyError::RegistryWire(_))),
+        matches!(
+            &said_mismatch,
+            Err(VerifyError::RegistryWire(source))
+                if matches!(
+                    &**source,
+                    CodecError::Said(SaidError::SaidMismatch { expected, computed })
+                        if *expected == issued.registry.to_qb64() && computed != expected
+                )
+        ),
         "{said_mismatch:?}"
     );
 
@@ -395,5 +429,104 @@ fn tampered_or_oversized_registry_body_is_refused_before_folding() -> TestOutcom
         matches!(oversized, Err(VerifyError::FrameSize)),
         "{oversized:?}"
     );
+    Ok(())
+}
+
+#[test]
+fn registry_under_an_issuer_log_below_the_witness_floor_is_refused() -> TestOutcome {
+    let issued = issued_registry(0x10)?;
+    let unwitnessed = issued.issuer_kel(4)?;
+    assert_eq!(unwitnessed.min_verified_toad(), 0);
+    let one_witness = Verifier::new(VerificationPolicy::standard().min_witnesses(1));
+
+    let inception = one_witness.incept_blindable_registry(&issued.rip, &unwitnessed);
+    assert!(
+        matches!(inception, Err(VerifyError::InsufficientWitnessPolicy)),
+        "{inception:?}"
+    );
+
+    let incepted = verifier().incept_blindable_registry(&issued.rip, &unwitnessed)?;
+    let update = one_witness.advance_blindable_registry(&incepted, &issued.bup, &unwitnessed);
+    assert!(
+        matches!(update, Err(VerifyError::InsufficientWitnessPolicy)),
+        "{update:?}"
+    );
+    Ok(())
+}
+
+#[test]
+fn update_that_does_not_chain_to_the_registry_head_is_rejected() -> TestOutcome {
+    let issued = issued_registry(0x10)?;
+    let unchained = BlindableTelEvent::Update(StateUpdate::new(
+        update_header(&issued.registry, 2, &issued.registry)?,
+        revoked()?,
+    )?)
+    .serialize()?;
+    let kel = issued.issuer_kel_sealing(unchained.said())?;
+    let incepted = verifier().incept_blindable_registry(&issued.rip, &kel)?;
+    let blinded = verifier().advance_blindable_registry(&incepted, &issued.bup, &kel)?;
+
+    let outcome =
+        rejection(verifier().advance_blindable_registry(&blinded, unchained.as_bytes(), &kel))?;
+
+    assert!(
+        matches!(
+            &outcome,
+            BlindableRegistryRejection::PriorMismatch { expected, found }
+                if *expected == issued.bup_said && *found == issued.registry
+        ),
+        "{outcome:?}"
+    );
+    Ok(())
+}
+
+#[test]
+fn issuer_seal_naming_another_event_at_the_same_coordinate_does_not_anchor_the_update()
+-> TestOutcome {
+    let issued = issued_registry(0x10)?;
+    let kel = issued.issuer_kel_sealing(&said(ACDC)?)?;
+    let incepted = verifier().incept_blindable_registry(&issued.rip, &kel)?;
+    let blinded = verifier().advance_blindable_registry(&incepted, &issued.bup, &kel)?;
+
+    let outcome = rejection(verifier().advance_blindable_registry(&blinded, &issued.upd, &kel))?;
+
+    assert!(
+        matches!(outcome, BlindableRegistryRejection::MissingAnchor),
+        "{outcome:?}"
+    );
+    Ok(())
+}
+
+#[test]
+fn blinded_head_does_not_reveal_under_another_salt_or_sequence_number() -> TestOutcome {
+    let issued = issued_registry(0x10)?;
+    let kel = issued.issuer_kel(4)?;
+    let incepted = verifier().incept_blindable_registry(&issued.rip, &kel)?;
+    let blinded = verifier().advance_blindable_registry(&incepted, &issued.bup, &kel)?;
+    let committed = issued.blinded.blid(DigestCode::Blake3_256)?.to_qb64();
+    let salt_matter = Salt::from_qb64(BLINDING_SALT)?;
+    let other_salt_matter = Salt::from_qb64(OTHER_BLINDING_SALT)?;
+    let salt = BlindingSalt::new(&salt_matter);
+    let other_salt = BlindingSalt::new(&other_salt_matter);
+
+    assert_eq!(
+        salt.blind(Number::new(1), revoked()?, None)?,
+        issued.blinded
+    );
+    for block in [
+        other_salt.blind(Number::new(1), revoked()?, None)?,
+        salt.blind(Number::new(2), revoked()?, None)?,
+    ] {
+        let recomputed = block.blid(DigestCode::Blake3_256)?.to_qb64();
+        let outcome = blinded.reveal(&block);
+        assert!(
+            matches!(
+                &outcome,
+                Err(BlindableRegistryRejection::Blid(BlidError::Mismatch { claimed, computed }))
+                    if *claimed == committed && *computed == recomputed && recomputed != committed
+            ),
+            "{outcome:?}"
+        );
+    }
     Ok(())
 }

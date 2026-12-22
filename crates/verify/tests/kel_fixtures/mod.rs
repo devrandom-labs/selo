@@ -4,16 +4,20 @@
     reason = "each integration test binary uses a different subset of these fixtures"
 )]
 
-use bytes::Bytes;
+use bytes::{Bytes, BytesMut};
+use cesr::core::counter::CounterCodeV2;
 use cesr::core::indexer::code::IndexMode;
 use cesr::core::matter::code::DigestCode;
 use cesr::core::primitives::Number;
 use cesr::crypto::{SignatureAlgorithm, SigningKeyMaterial, digest};
+use cesr_stream::encode::EncodeCount;
 use cesr_stream::group::ControllerIdxSigs;
+use cesr_stream::version::{CesrEncode, V2};
 use keri_codec::{
-    InceptionBuilder, InteractionBuilder, ParsedCesrFrame, RotationBuilder, SerializedEvent,
+    DelegatedInceptionBuilder, DelegatedRotationBuilder, InceptionBuilder, InteractionBuilder,
+    ParsedCesrFrame, RotationBuilder, SerializedEvent,
 };
-use keri_events::{Digest, Identifier, Said, Seal, SigningThreshold, VerifyingKey};
+use keri_events::{ConfigTrait, Digest, Identifier, Said, Seal, SigningThreshold, VerifyingKey};
 use selo_verify::{VerificationPolicy, Verifier};
 
 pub(crate) type FixtureError = Box<dyn std::error::Error>;
@@ -59,6 +63,43 @@ pub(crate) fn sign_frame(
     Ok(event.frame_v1(&sigs, None)?)
 }
 
+/// Frame `event` with one controller signature per `(signer, key index)` pair.
+pub(crate) fn sign_frame_at_indices(
+    event: &SerializedEvent,
+    signers: &[(&ControllerKey, u32)],
+) -> Result<Vec<u8>, FixtureError> {
+    let signatures = signers
+        .iter()
+        .map(|(signer, index)| {
+            signer
+                .signing
+                .sign_indexed(event.as_bytes(), *index, IndexMode::Both)
+        })
+        .collect::<Result<Vec<_>, _>>()?;
+    let sigs = ControllerIdxSigs::from_indexed_signatures(&signatures)?;
+    Ok(event.frame_v1(&sigs, None)?)
+}
+
+/// `body` followed by one CESR genus 2.00 attachment group holding one
+/// controller signature per `(signer, key index)` pair.
+pub(crate) fn sign_genus_2_frame(
+    body: &[u8],
+    signers: &[(&ControllerKey, u32)],
+) -> Result<Vec<u8>, FixtureError> {
+    let signatures = signers
+        .iter()
+        .map(|(signer, index)| signer.signing.sign_indexed(body, *index, IndexMode::Both))
+        .collect::<Result<Vec<_>, _>>()?;
+    let sigs = ControllerIdxSigs::from_indexed_signatures(&signatures)?;
+    let mut attachments = BytesMut::new();
+    CesrEncode::<V2>::encode_cesr(&sigs, &mut attachments)?;
+    let quadlets = u32::try_from(attachments.len().div_euclid(4))?;
+    let mut wire = body.to_vec();
+    wire.extend_from_slice(&CounterCodeV2::AttachmentGroup.encode_count_auto(quadlets)?);
+    wire.extend_from_slice(&attachments);
+    Ok(wire)
+}
+
 /// Single-key, single-commitment transferable inception.
 pub(crate) fn inception(
     current: &ControllerKey,
@@ -66,6 +107,66 @@ pub(crate) fn inception(
 ) -> Result<SerializedEvent, FixtureError> {
     Ok(InceptionBuilder::new()
         .keys(vec![current.verifying.clone()])
+        .threshold(SigningThreshold::Simple(1))
+        .next_keys(vec![next.commitment.clone()])
+        .next_threshold(SigningThreshold::Simple(1))
+        .build()?)
+}
+
+/// Single-key inception that commits to no next key, so its state cannot rotate.
+pub(crate) fn abandoned_inception(
+    current: &ControllerKey,
+) -> Result<SerializedEvent, FixtureError> {
+    Ok(InceptionBuilder::new()
+        .keys(vec![current.verifying.clone()])
+        .threshold(SigningThreshold::Simple(1))
+        .next_keys(vec![])
+        .next_threshold(SigningThreshold::Simple(0))
+        .build()?)
+}
+
+/// Single-key transferable inception that forbids interaction events.
+pub(crate) fn establishment_only_inception(
+    current: &ControllerKey,
+    next: &ControllerKey,
+) -> Result<SerializedEvent, FixtureError> {
+    Ok(InceptionBuilder::new()
+        .keys(vec![current.verifying.clone()])
+        .threshold(SigningThreshold::Simple(1))
+        .next_keys(vec![next.commitment.clone()])
+        .next_threshold(SigningThreshold::Simple(1))
+        .config(vec![ConfigTrait::EstOnly])
+        .build()?)
+}
+
+/// Single-key, single-commitment inception delegated by `delegator`.
+pub(crate) fn delegated_inception(
+    delegator: &Identifier<'static>,
+    current: &ControllerKey,
+    next: &ControllerKey,
+) -> Result<SerializedEvent, FixtureError> {
+    Ok(DelegatedInceptionBuilder::new(delegator.clone())
+        .keys(vec![current.verifying.clone()])
+        .threshold(SigningThreshold::Simple(1))
+        .next_keys(vec![next.commitment.clone()])
+        .next_threshold(SigningThreshold::Simple(1))
+        .build()?)
+}
+
+/// Single-key delegated rotation at `sn` exposing `current` and committing to `next`.
+pub(crate) fn delegated_rotation(
+    prefix: &Identifier<'static>,
+    prior_said: &Said<'static>,
+    sn: u128,
+    current: &ControllerKey,
+    next: &ControllerKey,
+) -> Result<SerializedEvent, FixtureError> {
+    Ok(DelegatedRotationBuilder::new()
+        .prefix(prefix.clone())
+        .prior_event_said(prior_said.clone())
+        .keys(vec![current.verifying.clone()])
+        .prior_witnesses(vec![])
+        .sn(sn)
         .threshold(SigningThreshold::Simple(1))
         .next_keys(vec![next.commitment.clone()])
         .next_threshold(SigningThreshold::Simple(1))

@@ -11,14 +11,19 @@ use cesr::core::matter::MatterPart;
 use cesr::core::matter::error::ParsingError;
 use cesr::core::version::CesrVersion;
 use cesr::crypto::{MlDsaParameterSet, SignatureAlgorithm, SlhDsaParameterSet};
-use cesr_stream::error::ParseError;
+use cesr_stream::error::{LimitKind, ParseError};
 use cesr_stream::scanner::FrameRejectReason;
 use keri::{Rejection, StructuralError};
-use keri_codec::{InceptionBuilder, InteractionBuilder, MessageError, RotationBuilder};
+use keri_codec::{
+    InceptionBuilder, InteractionBuilder, MessageError, RotationBuilder, SerializedEvent,
+};
 use keri_events::{ConfigTrait, ProtocolGenusVersion, RotationRevision, Said, SigningThreshold};
 use selo_verify::{VerificationPolicy, Verifier, VerifyError};
 
-use kel_fixtures::{FixtureError, controller_key, digest_seal, sign_frame, stream};
+use kel_fixtures::{
+    ControllerKey, FixtureError, controller_key, digest_seal, sign_frame, sign_genus_2_frame,
+    stream,
+};
 
 type TestOutcome = Result<(), FixtureError>;
 
@@ -66,9 +71,64 @@ fn genus_2_verifier() -> Verifier {
     Verifier::new(VerificationPolicy::standard().with_genus(CesrVersion::V2))
 }
 
+/// Frames one event with its controller's signature at key index `0`.
+type FrameSigner = fn(&SerializedEvent, &ControllerKey) -> Result<Vec<u8>, FixtureError>;
+
+/// Frame `event` under CESR genus 2.00 counters.
+fn sign_genus_2(event: &SerializedEvent, signer: &ControllerKey) -> Result<Vec<u8>, FixtureError> {
+    sign_genus_2_frame(event.as_bytes(), &[(signer, 0)])
+}
+
+/// One CESR genus: how a frame is signed under it, and the policy genus that reads it.
+struct Framing {
+    sign: FrameSigner,
+    genus: CesrVersion,
+}
+
+const GENUS_1_FRAMING: Framing = Framing {
+    sign: sign_frame,
+    genus: CesrVersion::V1,
+};
+
+const GENUS_2_FRAMING: Framing = Framing {
+    sign: sign_genus_2,
+    genus: CesrVersion::V2,
+};
+
+const POST_QUANTUM_ALGORITHMS: [SignatureAlgorithm; 3] = [
+    SignatureAlgorithm::MlDsa(MlDsaParameterSet::MlDsa65),
+    SignatureAlgorithm::MlDsa(MlDsaParameterSet::MlDsa87),
+    SignatureAlgorithm::SlhDsa(SlhDsaParameterSet::Shake128s),
+];
+
+const BASE64_URL_DIGITS: &[u8; 64] =
+    b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_";
+
+/// `frame` with exactly one bit of the base64 digit `from_end` bytes before its end flipped.
+fn with_one_flipped_bit(frame: &[u8], from_end: usize) -> Result<Vec<u8>, FixtureError> {
+    let position = frame
+        .len()
+        .checked_sub(from_end)
+        .ok_or("frame is shorter than the offset")?;
+    let digit = *frame.get(position).ok_or("offset is outside the frame")?;
+    let value = BASE64_URL_DIGITS
+        .iter()
+        .position(|candidate| *candidate == digit)
+        .ok_or("offset is not a base64 digit")?;
+    let flipped = *BASE64_URL_DIGITS
+        .get(value ^ 1)
+        .ok_or("flipped digit is out of range")?;
+    let mut altered = frame.to_vec();
+    *altered
+        .get_mut(position)
+        .ok_or("offset is outside the frame")? = flipped;
+    Ok(altered)
+}
+
 fn four_event_kel(
     algorithm: SignatureAlgorithm,
     revision: &ProtocolRevision,
+    sign: FrameSigner,
 ) -> Result<SignedKel, FixtureError> {
     let first = controller_key(algorithm, 0x11)?;
     let second = controller_key(algorithm, 0x22)?;
@@ -110,10 +170,10 @@ fn four_event_kel(
 
     Ok(SignedKel {
         frames: vec![
-            sign_frame(&icp, &first)?,
-            sign_frame(&ixn_1, &first)?,
-            sign_frame(&rot, &second)?,
-            sign_frame(&ixn_3, &second)?,
+            sign(&icp, &first)?,
+            sign(&ixn_1, &first)?,
+            sign(&rot, &second)?,
+            sign(&ixn_3, &second)?,
         ],
         saids: vec![
             icp.said().clone(),
@@ -124,46 +184,46 @@ fn four_event_kel(
     })
 }
 
-fn assert_verifies_to_its_terminal_event(kel: &SignedKel) -> TestOutcome {
-    let verified = verifier().verify_kel_stream(&kel.wire())?;
+fn assert_verifies_to_its_terminal_event(reader: &Verifier, kel: &SignedKel) -> TestOutcome {
+    let accepted = reader.verify_kel_stream(&kel.wire())?;
 
-    assert_eq!(verified.event_count(), 4);
-    let folded: Vec<Said<'static>> = verified
+    assert_eq!(accepted.event_count(), 4);
+    let folded: Vec<Said<'static>> = accepted
         .events()
         .iter()
         .map(|event| event.coordinate().said().clone())
         .collect();
     assert_eq!(folded, kel.saids);
-    assert_eq!(verified.state().sn().value(), 3);
-    assert_eq!(verified.state().latest_said(), &kel.saids[3]);
+    assert_eq!(accepted.state().sn().value(), 3);
+    assert_eq!(accepted.state().latest_said(), &kel.saids[3]);
     Ok(())
 }
 
 #[test]
 fn keri20_kel_in_genus_1_frames_verifies_to_its_terminal_event() -> TestOutcome {
-    let kel = four_event_kel(SignatureAlgorithm::Ed25519, &KERI_2_00)?;
+    let kel = four_event_kel(SignatureAlgorithm::Ed25519, &KERI_2_00, sign_frame)?;
 
     assert_eq!(
         kel.frames[0].get(..20),
         Some(b"{\"v\":\"KERICAACAAJSON".as_slice())
     );
-    assert_verifies_to_its_terminal_event(&kel)
+    assert_verifies_to_its_terminal_event(&verifier(), &kel)
 }
 
 #[test]
 fn keri20_and_keri10_logs_of_the_same_keys_are_different_identifiers() -> TestOutcome {
-    let keri20 = four_event_kel(SignatureAlgorithm::Ed25519, &KERI_2_00)?;
-    let keri10 = four_event_kel(SignatureAlgorithm::Ed25519, &KERI_1_0)?;
+    let keri20 = four_event_kel(SignatureAlgorithm::Ed25519, &KERI_2_00, sign_frame)?;
+    let keri10 = four_event_kel(SignatureAlgorithm::Ed25519, &KERI_1_0, sign_frame)?;
 
-    assert_verifies_to_its_terminal_event(&keri10)?;
+    assert_verifies_to_its_terminal_event(&verifier(), &keri10)?;
     assert_ne!(keri20.saids[0], keri10.saids[0]);
     Ok(())
 }
 
 #[test]
 fn keri20_event_spliced_into_a_keri10_log_is_rejected() -> TestOutcome {
-    let keri10 = four_event_kel(SignatureAlgorithm::Ed25519, &KERI_1_0)?;
-    let keri20 = four_event_kel(SignatureAlgorithm::Ed25519, &KERI_2_00)?;
+    let keri10 = four_event_kel(SignatureAlgorithm::Ed25519, &KERI_1_0, sign_frame)?;
+    let keri20 = four_event_kel(SignatureAlgorithm::Ed25519, &KERI_2_00, sign_frame)?;
     let spliced = stream(&[&keri10.frames[0], &keri20.frames[1]]);
 
     let outcome = verifier().verify_kel_stream(&spliced);
@@ -245,13 +305,12 @@ fn keripy_keri20_rotation_declaring_an_inception_only_trait_is_rejected() {
 
 #[test]
 fn post_quantum_controllers_verify_under_both_protocol_versions() -> TestOutcome {
-    for algorithm in [
-        SignatureAlgorithm::MlDsa(MlDsaParameterSet::MlDsa65),
-        SignatureAlgorithm::MlDsa(MlDsaParameterSet::MlDsa87),
-        SignatureAlgorithm::SlhDsa(SlhDsaParameterSet::Shake128s),
-    ] {
+    for algorithm in POST_QUANTUM_ALGORITHMS {
         for revision in [&KERI_1_0, &KERI_2_00] {
-            assert_verifies_to_its_terminal_event(&four_event_kel(algorithm, revision)?)?;
+            assert_verifies_to_its_terminal_event(
+                &verifier(),
+                &four_event_kel(algorithm, revision, sign_frame)?,
+            )?;
         }
     }
     Ok(())
@@ -259,12 +318,8 @@ fn post_quantum_controllers_verify_under_both_protocol_versions() -> TestOutcome
 
 #[test]
 fn post_quantum_event_signed_by_an_impostor_key_is_rejected() -> TestOutcome {
-    for algorithm in [
-        SignatureAlgorithm::MlDsa(MlDsaParameterSet::MlDsa65),
-        SignatureAlgorithm::MlDsa(MlDsaParameterSet::MlDsa87),
-        SignatureAlgorithm::SlhDsa(SlhDsaParameterSet::Shake128s),
-    ] {
-        let honest = four_event_kel(algorithm, &KERI_2_00)?;
+    for algorithm in POST_QUANTUM_ALGORITHMS {
+        let honest = four_event_kel(algorithm, &KERI_2_00, sign_frame)?;
         let impostor = controller_key(algorithm, 0x99)?;
         let prefix = verifier()
             .verify_kel_stream(&honest.frames[0])?
@@ -315,5 +370,116 @@ fn largest_slh_dsa_signature_fits_one_inception_frame() -> TestOutcome {
     assert_eq!(verified.event_count(), 1);
     assert_eq!(verified.state().latest_said(), icp.said());
     assert!(frame.len() > 39_000, "frame is {} bytes", frame.len());
+    Ok(())
+}
+
+#[test]
+fn multi_event_logs_in_genus_2_frames_verify_under_the_genus_2_policy() -> TestOutcome {
+    let algorithms = [SignatureAlgorithm::Ed25519]
+        .into_iter()
+        .chain(POST_QUANTUM_ALGORITHMS);
+    for algorithm in algorithms {
+        for revision in [&KERI_1_0, &KERI_2_00] {
+            let kel = four_event_kel(algorithm, revision, sign_genus_2)?;
+
+            assert_verifies_to_its_terminal_event(&genus_2_verifier(), &kel)?;
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn post_quantum_genus_2_frames_fail_closed_under_the_genus_1_policy() -> TestOutcome {
+    for algorithm in POST_QUANTUM_ALGORITHMS {
+        let kel = four_event_kel(algorithm, &KERI_2_00, sign_genus_2)?;
+
+        let outcome = verifier().verify_kel_stream(&kel.wire());
+
+        // Genus 1.00 reads the `-C` attachment group's quadlet count as a count
+        // of receipt couples, far above the per-frame signature bound.
+        assert!(
+            matches!(
+                outcome,
+                Err(VerifyError::Message(MessageError::Scan(
+                    FrameRejectReason::LimitExceeded {
+                        kind: LimitKind::Signatures,
+                        limit: 128,
+                        actual,
+                    }
+                ))) if actual > 128
+            ),
+            "{algorithm:?}: {outcome:?}"
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn post_quantum_signature_with_one_flipped_bit_is_rejected() -> TestOutcome {
+    for algorithm in POST_QUANTUM_ALGORITHMS {
+        for framing in [GENUS_1_FRAMING, GENUS_2_FRAMING] {
+            let honest = four_event_kel(algorithm, &KERI_2_00, framing.sign)?;
+            let altered = with_one_flipped_bit(&honest.frames[0], 64)?;
+
+            let outcome = Verifier::new(VerificationPolicy::standard().with_genus(framing.genus))
+                .verify_kel_stream(&altered);
+
+            assert!(
+                matches!(
+                    outcome,
+                    Err(VerifyError::Rejected(Rejection::MissingSignatures {
+                        verified: 0
+                    }))
+                ),
+                "{algorithm:?}: {outcome:?}"
+            );
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn post_quantum_rotation_exposing_an_uncommitted_key_is_rejected() -> TestOutcome {
+    for algorithm in POST_QUANTUM_ALGORITHMS {
+        for framing in [GENUS_1_FRAMING, GENUS_2_FRAMING] {
+            let honest = four_event_kel(algorithm, &KERI_2_00, framing.sign)?;
+            let uncommitted = controller_key(algorithm, 0x99)?;
+            let verifier = Verifier::new(VerificationPolicy::standard().with_genus(framing.genus));
+            let prefix = verifier
+                .verify_kel_stream(&honest.frames[0])?
+                .state()
+                .prefix()
+                .clone()
+                .into_static();
+            let rot = RotationBuilder::new()
+                .prefix(prefix)
+                .prior_event_said(honest.saids[1].clone())
+                .keys(vec![uncommitted.verifying.clone()])
+                .prior_witnesses(vec![])
+                .sn(2)
+                .threshold(SigningThreshold::Simple(1))
+                .next_keys(vec![controller_key(algorithm, 0x33)?.commitment])
+                .next_threshold(SigningThreshold::Simple(1))
+                .revision(RotationRevision::Keri20 { config: Vec::new() })
+                .build()?;
+            let wire = stream(&[
+                &honest.frames[0],
+                &honest.frames[1],
+                &(framing.sign)(&rot, &uncommitted)?,
+            ]);
+
+            let outcome = verifier.verify_kel_stream(&wire);
+
+            assert!(
+                matches!(
+                    outcome,
+                    Err(VerifyError::Rejected(
+                        Rejection::PriorNextThresholdUnsatisfied { exposed: 0 }
+                    ))
+                ),
+                "{algorithm:?}: {outcome:?}"
+            );
+        }
+    }
     Ok(())
 }
