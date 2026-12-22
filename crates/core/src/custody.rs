@@ -15,7 +15,7 @@ use crate::identifiers::{ControllerAid, EventSaid, SequenceNo};
 use crate::key_algorithm::KeyAlgorithm;
 use crate::rotation::RotationCommandId;
 
-/// Current staging phase reported by [`SoftwareCustody`].
+/// Current staging phase reported by [`SoftwareCustody`](crate::SoftwareCustody).
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum CustodyPhase {
     /// No rotation is currently staged in custody.
