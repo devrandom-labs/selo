@@ -1,19 +1,39 @@
-//! Bombay `MeshIdentity` / `IdentityPort` integration and typed mTLS mesh RPC contracts.
+//! Bombay `MeshIdentity` / `IdentityPort` integration and the typed Selo mesh contracts.
 //!
-//! All KERI/CESR payloads inside Bombay RPC messages travel as opaque validated
-//! [`selo_core::CesrFrame`], [`ReceiptFrame`], and [`ReplyFrame`] bytes (HLD §3.2) so outer
-//! JSON framing never breaks SAIDs or cryptographic signatures.
+//! [`SeloMeshIdentity`] authenticates every mesh message with KERI key state and decides who
+//! may subscribe to which [`SeloTopic`]. The call, reply, and refusal types of the witness,
+//! registrar, device-mailbox, and watcher protocols travel on Bombay's binary wire, where a
+//! [`selo_core::CesrFrame`] is one CBOR byte string and never re-encoded.
 
+mod delegation;
+mod handle;
 mod identity;
+mod key_directory;
+mod mesh_aid;
+mod proof_checks;
+mod proof_codec;
 mod proof_wire;
-mod rpc_actors;
-mod rpc_wire;
+mod protocols;
+mod topics;
+mod wire;
 
+pub use bombay::remote::HIGH_ASSURANCE_MESH_WIRE_LIMITS;
+pub use delegation::{DelegationSource, StaticDelegationSource};
+pub use handle::{
+    HandleError, HandleKind, MAX_DOMAIN_LABEL_BYTES, MAX_HANDLE_BYTES, MAX_HANDLE_LOCAL_BYTES,
+    NormalizedHandle,
+};
 pub use identity::{
-    DelegationSource, InfraNodeAid, InfraTrustStatus, KeyDirectory, KeyLookupError, MeshAuthority,
-    ResolvedKeyAuthority, SeloIdentityError, SeloIdentityProvider, SeloMeshConfig,
-    SeloMeshIdentity, StaticDelegationSource, TopicAuthorityStatus, TopicPublicationGrant,
-    VerifiedKelDirectory, bootstrap_infra_node_aid, verify_deployment_roots,
+    MeshAuthority, SeloIdentityError, SeloIdentityProvider, SeloMeshConfig, SeloMeshIdentity,
+    bootstrap_infra_node_aid, verify_deployment_roots,
+};
+pub use key_directory::{
+    InfraTrustStatus, KeyDirectory, KeyLookupError, ResolvedKeyAuthority, TopicAuthorityStatus,
+    TopicPublicationGrant, VerifiedKelDirectory,
+};
+pub use mesh_aid::{
+    MeshAidError, PrincipalRole, controller_mesh_principal, device_mesh_node, device_node_aid,
+    infra_mesh_node, infra_node_aid, principal_role,
 };
 pub use proof_wire::{
     DELEGATION_GRANT_DOMAIN, MAX_ADV_ENDPOINTS, MAX_ADV_PROTOCOLS, MAX_DELEGATION_DEPTH,
@@ -22,29 +42,19 @@ pub use proof_wire::{
     ProofSignature, SignedDelegationGrant, decode_proof_envelope,
     delegation_grant_signing_transcript, encode_proof_envelope, proof_signing_transcript,
 };
-pub use rpc_actors::{
-    RegistrarClient, RegistrarFanOutClient, RegistrarPort, RegistrarRemoteClient, RegistrarRpc,
-    RelayClient, RelayClientError, RelayFanOutClient, RelayPort, RelayRemoteClient, RelayRpc,
-    RpcCallerContext, RpcFuture, SeloMeshExt, WitnessClient, WitnessFanOutClient, WitnessPort,
-    WitnessRemoteClient, WitnessRpc,
+pub use protocols::{
+    BadaRevisionReceipt, DEVICE_MAILBOX_PROTOCOL, DeviceDirectoryPublication, DuplicityEvidence,
+    DuplicityStanding, EnqueueDisposition, EscrowCause, HandleClaim, HandleClaimReceipt,
+    HandleResolution, KelRange, KelRangeQuery, MailboxBatch, MailboxEnqueue, MailboxFetch,
+    REGISTRAR_PROTOCOL, RangeCompleteness, RegistrarRefusal, RelayAckReceipt, RelayEnqueueReceipt,
+    RelayQueuedItem, RelayRefusal, VerifiedHandleRecord, WATCHER_PROTOCOL, WITNESS_PROTOCOL,
+    WatcherRefusal, WitnessAck, WitnessRefusal,
 };
-pub use rpc_wire::{
-    BoundRelayEnvelope, DEFAULT_KEL_PAGE_MAX_EVENTS, DEFAULT_KEL_PAGE_MAX_RAW_BYTES,
-    DEFAULT_RELAY_FETCH_MAX_ITEMS, DEFAULT_RELAY_FETCH_MAX_RAW_BYTES, EventSaid,
-    HANDLE_CLAIM_ROUTE, HandleClaimOutcome, HandleClaimRequest, HandleKind, HandleRecord,
-    HandleResolveOutcome, HandleResolveRequest, KelCoordinate, KelPageCursor,
-    MAX_DOMAIN_LABEL_BYTES, MAX_HANDLE_BYTES, MAX_HANDLE_CLAIM_REPLY_RPC_BYTES,
-    MAX_HANDLE_LOCAL_BYTES, MAX_KEL_PAGE_EVENTS, MAX_KEL_PAGE_RAW_BYTES, MAX_KSN_REPLY_RPC_BYTES,
-    MAX_RECEIPT_RPC_BYTES, MAX_RECEIPTS_PER_KEL_RECORD, MAX_RELAY_ENVELOPE_RPC_BYTES,
-    MAX_RELAY_FETCH_ITEMS, MAX_RELAY_FETCH_RAW_BYTES, MAX_RPC_RAW_PAYLOAD_BYTES,
-    MAX_WITNESS_EVENT_RPC_BYTES, MAX_WITNESS_KEL_RECORD_RPC_BYTES, MIN_KEL_PAGE_MAX_RAW_BYTES,
-    MIN_RELAY_FETCH_MAX_RAW_BYTES, NormalizedHandle, QueuedRelayMessage, REGISTRAR_RPC_PROTOCOL,
-    RELAY_RPC_PROTOCOL, ReceiptFrame, RegistrarRejection, RelayAckOutcome, RelayAckReceipt,
-    RelayAckRequest, RelayEnqueueDisposition, RelayEnqueueOutcome, RelayEnqueueReceipt,
-    RelayEnqueueRequest, RelayFetchCursor, RelayFetchOutcome, RelayFetchPage, RelayFetchRequest,
-    RelayRejection, RelayWakeSignal, ReplyFrame, RpcWireError, SELO_RPC_INPUT_BYTES,
-    SELO_RPC_PROOF_BYTES, SELO_RPC_WIRE_LIMITS, WITNESS_RPC_PROTOCOL, WitnessEscrowReason,
-    WitnessKelPage, WitnessKelPageOutcome, WitnessKelPageRequest, WitnessKelRecord,
-    WitnessKeyState, WitnessKeyStateOutcome, WitnessKeyStateRequest, WitnessReceiptResponse,
-    WitnessRejection, WitnessSubmitOutcome, WitnessSubmitRequest,
+pub use topics::{
+    RELAY_WAKE_SIGNAL_TOPIC, RelayWakeSignal, SeloTopic, TopicSubscriberStatus,
+    WITNESS_RECEIPTED_TOPIC, WitnessReceipted,
+};
+pub use wire::{
+    FrameBatch, KelRangeLimit, MAX_FRAME_BATCH_BYTES, MAX_FRAME_BATCH_ITEMS, MAX_KEL_RANGE_EVENTS,
+    MAX_MAILBOX_FETCH_ITEMS, MailboxFetchLimit, MailboxSeq, WireBoundError,
 };
