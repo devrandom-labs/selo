@@ -3827,6 +3827,18 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "2ab42ca02749e120097e328d91d415325bdf43b1c72c4c8badf37375fe40a813"
 
 [[package]]
+name = "selo-actors"
+version = "0.1.0"
+dependencies = [
+ "bombay-rs",
+ "selo-bombay",
+ "selo-core",
+ "selo-store-conformance",
+ "thiserror",
+ "tokio",
+]
+
+[[package]]
 name = "selo-bombay"
 version = "0.1.0"
 dependencies = [
@@ -3888,6 +3900,18 @@ dependencies = [
  "mnesis-fjall",
  "mnesis-postgres",
  "mnesis-store",
+ "selo-bombay",
+ "selo-core",
+ "thiserror",
+]
+
+[[package]]
+name = "selo-store-conformance"
+version = "0.1.0"
+dependencies = [
+ "bombay-rs",
+ "bytes",
+ "selo-actors",
  "selo-bombay",
  "selo-core",
  "thiserror",

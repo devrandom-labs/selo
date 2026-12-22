@@ -1,0 +1,19 @@
+//! Pure Bombay actors, durable KEL aggregates and backend-neutral storage contracts for the
+//! Selo network roles.
+//!
+//! A role names the storage it needs as operations: each store is a set of
+//! [`Service`](bombay::actors::external::Service) contracts over owned operation values, so
+//! an actor names what it asks for and the node binds the backend that answers. This crate
+//! holds the contracts and the in-memory backends; the durable backends live in the node.
+
+mod in_memory_table;
+mod receipt_store;
+mod store_fault;
+
+pub use receipt_store::{
+    InMemoryReceiptStore, InMemoryReceiptTable, PlaceReceipt, ReadReceipt, ReadReceiptRange,
+    ReceiptCoordinate, ReceiptLookup, ReceiptPlacement, ReceiptPlacementRefusal, ReceiptRange,
+    ReceiptStore, ReceiptSupersession, ReceiptSupersessionRefusal, ReceiptTableCall,
+    RecordedReceipt, SupersedeReceipt,
+};
+pub use store_fault::StoreFault;

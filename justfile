@@ -12,6 +12,7 @@ local-gate:
     ! cargo tree -p selo-verify --no-default-features | grep -E "mnesis|tokio|bombay|zenoh|axum|fjall|sqlx|jsonschema"
     ! cargo tree -p selo-core --no-default-features | grep -E "mnesis|tokio|bombay|zenoh|axum|fjall|sqlx|jsonschema"
     ! cargo tree -p selo-bombay | grep -E "axum|fjall|mnesis-postgres|sqlx"
+    ! cargo tree -p selo-actors --edges normal,build | grep -E "axum|fjall|mnesis-postgres|sqlx|kms"
     ! cargo tree -p selo-node | grep -E "axum"
 
 # Full Nix CI gate.

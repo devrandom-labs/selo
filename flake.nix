@@ -163,6 +163,7 @@
 
                 verify_core_banned='(^|[[:space:]])(mnesis|tokio|bombay|zenoh|axum|fjall|sqlx|jsonschema)([-_][a-z0-9_-]+)? v'
                 bombay_banned='(^|[[:space:]])(axum|fjall|mnesis[-_]postgres|sqlx)([-_][a-z0-9_-]+)? v'
+                actors_banned='(^|[[:space:]])((axum|fjall|mnesis[-_]fjall|mnesis[-_]postgres|sqlx)([-_][a-z0-9_-]+)?|[a-z0-9_-]*kms[a-z0-9_-]*) v'
                 node_banned='(^|[[:space:]])axum([-_][a-z0-9_-]+)? v'
 
                 check_forbidden selo-verify "$verify_core_banned" --no-default-features
@@ -173,6 +174,8 @@
                 check_forbidden selo-core "$verify_core_banned" --all-features
                 check_forbidden selo-bombay "$bombay_banned"
                 check_forbidden selo-bombay "$bombay_banned" --all-features
+                check_forbidden selo-actors "$actors_banned"
+                check_forbidden selo-actors "$actors_banned" --all-features
                 check_forbidden selo-node "$node_banned"
                 check_forbidden selo-node "$node_banned" --all-features
               '';

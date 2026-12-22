@@ -1,0 +1,22 @@
+[package]
+name = "selo-actors"
+version = "0.1.0"
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+authors.workspace = true
+repository.workspace = true
+description = "Pure Bombay actors, durable KEL aggregates and backend-neutral storage contracts for the Selo network roles"
+
+[dependencies]
+selo-core = { workspace = true, features = ["std"] }
+selo-bombay = { workspace = true }
+bombay = { workspace = true, features = ["durable", "remote"] }
+thiserror = { workspace = true, features = ["std"] }
+
+[dev-dependencies]
+selo-store-conformance = { workspace = true }
+tokio = { workspace = true, features = ["macros", "rt-multi-thread", "time"] }
+
+[lints]
+workspace = true
