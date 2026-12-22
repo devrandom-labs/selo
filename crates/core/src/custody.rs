@@ -14,7 +14,7 @@ use ed25519_dalek::Signer as _;
 use keri_codec::Deserialize as _;
 use keri_events::{BasicPrefix, Digest, Identifier, KeriEvent, RotationEvent, Said, VerifyingKey};
 use secrecy::{ExposeSecret, SecretBox};
-use selo_verify::DEFAULT_MESSAGE_LIMITS;
+use selo_verify::DEFAULT_CESR_FRAME_LIMITS;
 use serde::{Deserialize, Deserializer, Serialize, de};
 use subtle::ConstantTimeEq;
 use zeroize::{Zeroize, ZeroizeOnDrop, Zeroizing};
@@ -1144,7 +1144,7 @@ impl RotationCustody for SoftwareCustody {
             return Err(CustodyError::NoStagedRotation);
         };
         validate_sign_order_against_slot(slot, order)?;
-        let event = KeriEvent::deserialize(order.payload, DEFAULT_MESSAGE_LIMITS.json)
+        let event = KeriEvent::deserialize(order.payload, DEFAULT_CESR_FRAME_LIMITS.json)
             .map_err(|source| CustodyError::InvalidRotationPayload { source })?;
         let rotation = extract_rotation_body(&event)?;
         validate_rotation_body(slot, &self.next.verifying_key, rotation, order)?;

@@ -66,6 +66,7 @@
           fileset = pkgs.lib.fileset.difference (pkgs.lib.fileset.unions [
             (craneLib.fileset.commonCargoSources ./.)
             ./crates/verify/tests/corpus
+            ./crates/core/tests/corpus
             ./.cargo/mutants.toml
             (pkgs.lib.fileset.maybeMissing ./.cargo/mutants-baseline.json)
           ]) (pkgs.lib.fileset.maybeMissing ./fuzz);

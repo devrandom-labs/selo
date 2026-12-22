@@ -13,18 +13,20 @@ extern crate std;
 mod controller;
 mod custody;
 mod error;
+mod event_framing;
+mod frame;
+mod identifiers;
+mod pre_verified;
 mod recovery;
 mod relay_crypto;
 mod rotation;
+mod sole_signer;
 
-use alloc::vec::Vec;
 use cesr::core::matter::builder::MatterBuilder;
 use cesr::core::matter::code::{DigestCode, VerKeyCode};
 use cesr::crypto::{DigestError, digest};
-use keri_codec::{EventMessage, MessageLimits};
 use keri_events::{BasicPrefix, Digest, Identifier, Said, VerifyingKey};
-use selo_verify::{DEFAULT_MESSAGE_LIMITS, MAX_WIRE_FRAME_BYTES};
-use serde::{Deserialize, Deserializer, Serialize, de};
+use serde::{Deserialize, Serialize};
 use subtle::ConstantTimeEq;
 
 pub use argon2::Error as Argon2Error;
@@ -41,10 +43,16 @@ pub use custody::{
 };
 pub use error::{
     ControllerError, CustodyError, FrameValidationError, RecoveryError, RelayCryptoError,
-    RotationTransitionError,
+    RotationTransitionError, TeaserBoundError,
 };
+pub use frame::{BoundedTeaserBytes, CesrFrame, HIGH_ASSURANCE_MAX_FRAME_BYTES};
 pub use hpke::HpkeError;
 pub use hpke::rand_core::{CryptoRng, Rng, TryCryptoRng, TryRng, UnwrapErr};
+pub use identifiers::{
+    CommandSaid, ControllerAid, DelEvidenceSaid, DeviceNodeAid, EnvelopeSaid, EventSaid,
+    InfraNodeAid, RoleIdentifierError, SequenceNo, SequenceOverflowError,
+};
+pub use pre_verified::{PreVerifiedEvent, PreVerifiedEventError};
 pub use recovery::{
     Argon2Params, DEFAULT_ARGON2_ITERATIONS, DEFAULT_ARGON2_MEMORY_KIB, DEFAULT_ARGON2_PARALLELISM,
     MAX_ARGON2_ITERATIONS, MAX_ARGON2_MEMORY_KIB, MAX_ARGON2_PARALLELISM,
@@ -58,7 +66,7 @@ pub use recovery::{
     open_recovery_kit, seal_recovery_kit,
 };
 pub use relay_crypto::{
-    CommandId, DecryptionKeySlot, EnvelopeContext, HPKE_AEAD_TAG_BYTES, MAX_INNER_SIGNATURES,
+    DecryptionKeySlot, EnvelopeContext, HPKE_AEAD_TAG_BYTES, MAX_INNER_SIGNATURES,
     MAX_PUSH_TEASER_WIRE_BYTES, MAX_RELAY_ENVELOPE_WIRE_BYTES, MIN_SEALED_WIRE_BYTES,
     OpenedPushTeaser, OpenedRelayEnvelope, RetirePreviousOutcome, SealedPushTeaser,
     SealedRelayEnvelope, SenderAuthority, SenderSigningSlot, XWING_ENCAPPED_KEY_BYTES,
@@ -85,73 +93,6 @@ pub enum CommitmentMatch {
     Matched,
     /// Verifying key digest does not match the committed digest.
     Mismatched,
-}
-
-/// Opaque validated canonical CESR wire frame (HLD §3.2 Wire Framing Law).
-///
-/// KERI/CESR payloads travel as exact raw bytes across RPC and transport
-/// boundaries so outer JSON envelopes never re-serialize canonical KERI JSON
-/// or invalidate SAIDs and signatures. Deserialization re-validates via
-/// [`CesrFrame::from_single_event_default`] so malformed or trailing-byte frames
-/// fail closed at every trust boundary.
-#[derive(Clone, Debug, Eq, PartialEq, Serialize)]
-pub struct CesrFrame {
-    bytes: Vec<u8>,
-}
-
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-struct CesrFrameWire {
-    bytes: Vec<u8>,
-}
-
-impl<'de> Deserialize<'de> for CesrFrame {
-    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
-        let wire = CesrFrameWire::deserialize(deserializer)?;
-        Self::from_single_event_default(wire.bytes).map_err(de::Error::custom)
-    }
-}
-
-impl CesrFrame {
-    /// Validate that `bytes` holds one bounded canonical KERI event message.
-    ///
-    /// # Errors
-    /// Returns [`FrameValidationError`] if `bytes` is empty, oversized, malformed,
-    /// or contains trailing bytes.
-    pub fn from_single_event(
-        bytes: Vec<u8>,
-        limits: MessageLimits,
-    ) -> Result<Self, FrameValidationError> {
-        if bytes.is_empty() || bytes.len() > MAX_WIRE_FRAME_BYTES {
-            return Err(FrameValidationError::SizeBound);
-        }
-        let (_, rest) = EventMessage::parse(&bytes, limits)
-            .map_err(|source| FrameValidationError::Wire { source })?;
-        if !rest.is_empty() {
-            return Err(FrameValidationError::TrailingBytes);
-        }
-        Ok(Self { bytes })
-    }
-
-    /// Validate with [`DEFAULT_MESSAGE_LIMITS`].
-    ///
-    /// # Errors
-    /// Returns [`FrameValidationError`] if validation fails.
-    pub fn from_single_event_default(bytes: Vec<u8>) -> Result<Self, FrameValidationError> {
-        Self::from_single_event(bytes, DEFAULT_MESSAGE_LIMITS)
-    }
-
-    /// Borrow the exact canonical CESR wire bytes.
-    #[must_use]
-    pub fn as_bytes(&self) -> &[u8] {
-        &self.bytes
-    }
-
-    /// Consume the frame into its raw canonical CESR bytes.
-    #[must_use]
-    pub fn into_bytes(self) -> Vec<u8> {
-        self.bytes
-    }
 }
 
 /// Closed wake classification for mobile Relay notifications (HLD §5.3).
@@ -256,77 +197,11 @@ pub(crate) fn parse_identifier_qb64(qb64: &str) -> Option<Identifier<'static>> {
 #[cfg(test)]
 mod tests {
     use alloc::boxed::Box;
-    use alloc::vec;
-    use cesr::core::indexer::code::IndexMode;
     use cesr::core::matter::code::{CesrCode, DigestCode, VerKeyCode};
     use cesr::crypto::{Ed25519, KeyPair, digest};
-    use keri_codec::InceptionBuilder;
-    use keri_events::{Digest, SigningThreshold, VerifyingKey};
+    use keri_events::{Digest, VerifyingKey};
 
     use super::*;
-
-    fn build_valid_inception_frame() -> Result<Vec<u8>, Box<dyn core::error::Error>> {
-        let current = KeyPair::<Ed25519>::generate()?;
-        let next = KeyPair::<Ed25519>::generate()?;
-        let vk = VerifyingKey::from_matter(current.verfer(VerKeyCode::Ed25519)?.into_static());
-        let next_vk = VerifyingKey::from_matter(next.verfer(VerKeyCode::Ed25519)?.into_static());
-        let next_digest = pq_pre_rotation_commitment(&next_vk)?;
-        let icp = InceptionBuilder::new()
-            .keys(vec![vk])
-            .threshold(SigningThreshold::Simple(1))
-            .next_keys(vec![next_digest])
-            .next_threshold(SigningThreshold::Simple(1))
-            .build()?;
-        let sig = current.sign_indexed(icp.as_bytes(), 0, IndexMode::Both)?;
-        let mut framed = icp.as_bytes().to_vec();
-        framed.extend_from_slice(b"-AAB");
-        framed.extend_from_slice(sig.to_qb64().as_bytes());
-        Ok(framed)
-    }
-
-    #[test]
-    fn empty_cesr_frame_is_rejected() {
-        let result = CesrFrame::from_single_event_default(Vec::new());
-        assert!(matches!(result, Err(FrameValidationError::SizeBound)));
-    }
-
-    #[test]
-    fn cesr_frame_accepts_valid_event_and_preserves_exact_bytes()
-    -> Result<(), Box<dyn core::error::Error>> {
-        let raw = build_valid_inception_frame()?;
-        let frame = CesrFrame::from_single_event_default(raw.clone())?;
-        assert_eq!(frame.as_bytes(), raw.as_slice());
-        assert_eq!(frame.into_bytes(), raw);
-        Ok(())
-    }
-
-    #[test]
-    fn cesr_frame_rejects_trailing_bytes() -> Result<(), Box<dyn core::error::Error>> {
-        let single = build_valid_inception_frame()?;
-        let mut with_trailing = single.clone();
-        with_trailing.extend_from_slice(&single);
-        assert!(matches!(
-            CesrFrame::from_single_event_default(with_trailing),
-            Err(FrameValidationError::TrailingBytes)
-        ));
-        Ok(())
-    }
-
-    #[test]
-    #[cfg_attr(miri, ignore)]
-    fn cesr_frame_enforces_exact_max_wire_frame_boundary() {
-        let at_exact_limit = vec![b'x'; MAX_WIRE_FRAME_BYTES];
-        assert!(matches!(
-            CesrFrame::from_single_event_default(at_exact_limit),
-            Err(FrameValidationError::Wire { .. })
-        ));
-
-        let over_limit = vec![b'x'; MAX_WIRE_FRAME_BYTES + 1];
-        assert!(matches!(
-            CesrFrame::from_single_event_default(over_limit),
-            Err(FrameValidationError::SizeBound)
-        ));
-    }
 
     #[test]
     fn pq_pre_rotation_commitment_uses_blake3_512() -> Result<(), Box<dyn core::error::Error>> {

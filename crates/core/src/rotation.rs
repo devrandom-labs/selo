@@ -5,14 +5,13 @@ use alloc::string::String;
 use cesr::core::matter::code::DigestCode;
 use cesr::core::primitives::Number;
 use keri::Authority;
-use keri_codec::EventMessage;
 use keri_events::{Identifier, KeriEvent, RotationEvent, Said, Seal};
-use selo_verify::DEFAULT_MESSAGE_LIMITS;
 use serde::{Deserialize, Deserializer, Serialize, Serializer, de};
 use subtle::ConstantTimeEq;
 
 use crate::custody::{PromotionReceipt, PromotionTicket};
 use crate::error::{FrameValidationError, RotationTransitionError};
+use crate::event_framing::parse_single_event_message;
 use crate::{CesrFrame, parse_said_qb64};
 
 /// Maximum active key generation that can still stage a fresh `g + 2` pre-rotated key.
@@ -634,12 +633,7 @@ impl PendingRotation {
         rotation_frame: CesrFrame,
         promotion_ticket: PromotionTicket,
     ) -> Result<Self, FrameValidationError> {
-        let (message, rest) =
-            EventMessage::parse(rotation_frame.as_bytes(), DEFAULT_MESSAGE_LIMITS)
-                .map_err(|source| FrameValidationError::Wire { source })?;
-        if !rest.is_empty() {
-            return Err(FrameValidationError::TrailingBytes);
-        }
+        let message = parse_single_event_message(rotation_frame.as_bytes())?;
         let parsed = extract_rotation(message.event())?;
         if parsed.event.sn().value() == 0 {
             return Err(FrameValidationError::ZeroRotationSequence);

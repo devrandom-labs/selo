@@ -1,13 +1,16 @@
 //! Exhaustive boundary and negative guard tests ensuring every security, arithmetic,
 //! serialization, and state-machine invariant in `selo-core` fails closed.
 
+use bytes::Bytes;
 use cesr::core::indexer::code::IndexedSigCode;
 use cesr::core::matter::code::DigestCode;
+use cesr::core::primitives::Number;
 use cesr::crypto::digest;
 use cesr_stream::group::ControllerIdxSigs;
 use keri_codec::{InceptionBuilder, RotationBuilder, Serialize as _};
 use keri_events::{
-    Digest, Identifier, KeriEvent, RotationEvent, SigningThreshold, ThresholdForm, Toad,
+    Digest, Identifier, KeriEvent, RotationEvent, RotationFields, SigningThreshold, ThresholdForm,
+    Toad,
 };
 use selo_core::{
     AbandonOrder, AbandonReceipt, CesrFrame, ControllerError, ControllerLedger, CustodyError,
@@ -34,6 +37,10 @@ fn cmd_from_byte(tag: u8) -> Result<RotationCommandId, RotationTransitionError> 
     raw[0] = tag;
     raw[11] = tag.wrapping_add(0x61);
     RotationCommandId::new(raw)
+}
+
+fn bounded_frame(raw: Vec<u8>) -> Result<CesrFrame, FrameValidationError> {
+    CesrFrame::new(Bytes::from(raw))
 }
 
 const fn verifier() -> Verifier {
@@ -557,7 +564,7 @@ fn pending_rotation_rejects_weak_and_empty_next_keys() -> TestOutcome {
         .next_keys(vec![weak_d])
         .build()?;
     let weak_sig = foreign_kp.sign_indexed(weak_rot.as_bytes(), 0, Some(0))?;
-    let weak_frame = CesrFrame::from_single_event_default(weak_rot.frame_v1(
+    let weak_frame = bounded_frame(weak_rot.frame_v1(
         &ControllerIdxSigs::from_indexed_signatures(core::slice::from_ref(&weak_sig))?,
         None,
     )?)?;
@@ -574,7 +581,7 @@ fn pending_rotation_rejects_weak_and_empty_next_keys() -> TestOutcome {
         .sn(1)
         .build()?;
     let empty_sig = foreign_kp.sign_indexed(empty_n_rot.as_bytes(), 0, Some(0))?;
-    let empty_frame = CesrFrame::from_single_event_default(empty_n_rot.frame_v1(
+    let empty_frame = bounded_frame(empty_n_rot.frame_v1(
         &ControllerIdxSigs::from_indexed_signatures(core::slice::from_ref(&empty_sig))?,
         None,
     )?)?;
@@ -1064,24 +1071,24 @@ fn pending_rotation_rejects_sn_zero_and_non_transferable_prefix_or_keys() -> Tes
     let ticket = PromotionTicket::new(vec![0x5Au8; 32])?;
 
     // 1. Canonical signed `rot` with `sn == 0` must fail closed (`ZeroRotationSequence`).
-    let sn_zero_ev = KeriEvent::Rotation(RotationEvent::new_unchecked(
-        icp.aid.clone(),
-        cesr::core::primitives::Number::new(0),
-        icp.inception_said.clone(),
-        icp.inception_said.clone(),
-        vec![trans_kp.verifying_key()],
-        SigningThreshold::Simple(1),
-        vec![next_kp.pre_rotation_commitment()?],
-        SigningThreshold::Simple(1),
-        Vec::new(),
-        Vec::new(),
-        Toad::from_wire(0),
-        Vec::new(),
-        ThresholdForm::default(),
-    ));
+    let sn_zero_ev = KeriEvent::Rotation(RotationEvent::new(RotationFields {
+        prefix: icp.aid.clone(),
+        sn: Number::new(0),
+        said: icp.inception_said.clone(),
+        prior_event_said: icp.inception_said.clone(),
+        keys: vec![trans_kp.verifying_key()],
+        threshold: SigningThreshold::Simple(1),
+        next_keys: vec![next_kp.pre_rotation_commitment()?],
+        next_threshold: SigningThreshold::Simple(1),
+        witness_additions: Vec::new(),
+        witness_removals: Vec::new(),
+        witness_threshold: Toad::from_wire(0),
+        anchors: Vec::new(),
+        threshold_form: ThresholdForm::default(),
+    })?);
     let sn_zero_ser = sn_zero_ev.serialize()?;
     let sn_zero_sig = trans_kp.sign_indexed(sn_zero_ser.as_bytes(), 0, Some(0))?;
-    let sn_zero_frame = CesrFrame::from_single_event_default(sn_zero_ser.frame_v1(
+    let sn_zero_frame = bounded_frame(sn_zero_ser.frame_v1(
         &ControllerIdxSigs::from_indexed_signatures(core::slice::from_ref(&sn_zero_sig))?,
         None,
     )?)?;
@@ -1100,7 +1107,7 @@ fn pending_rotation_rejects_sn_zero_and_non_transferable_prefix_or_keys() -> Tes
         .next_keys(vec![next_kp.pre_rotation_commitment()?])
         .build()?;
     let nt_prefix_sig = trans_kp.sign_indexed(nt_prefix_rot.as_bytes(), 0, Some(0))?;
-    let nt_prefix_frame = CesrFrame::from_single_event_default(nt_prefix_rot.frame_v1(
+    let nt_prefix_frame = bounded_frame(nt_prefix_rot.frame_v1(
         &ControllerIdxSigs::from_indexed_signatures(core::slice::from_ref(&nt_prefix_sig))?,
         None,
     )?)?;
@@ -1119,7 +1126,7 @@ fn pending_rotation_rejects_sn_zero_and_non_transferable_prefix_or_keys() -> Tes
         .next_keys(vec![next_kp.pre_rotation_commitment()?])
         .build()?;
     let nt_key_sig = nontrans_kp.sign_indexed(nt_key_rot.as_bytes(), 0, Some(0))?;
-    let nt_key_frame = CesrFrame::from_single_event_default(nt_key_rot.frame_v1(
+    let nt_key_frame = bounded_frame(nt_key_rot.frame_v1(
         &ControllerIdxSigs::from_indexed_signatures(core::slice::from_ref(&nt_key_sig))?,
         None,
     )?)?;

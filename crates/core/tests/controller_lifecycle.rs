@@ -2,6 +2,7 @@
 
 use cesr::core::matter::code::{CesrCode, DigestCode, VerKeyCode};
 use cesr::core::primitives::Number;
+use cesr::core::version::CesrVersion;
 use cesr::crypto::{digest, verify};
 use cesr_stream::group::WitnessIdxSigs;
 use keri_codec::{EventMessage, Serialize as _};
@@ -16,7 +17,7 @@ use selo_core::{
     delegate_incept, finalize_rotation, incept, interact, pq_pre_rotation_commitment,
     prepare_rotation, verify_pre_rotation_commitment,
 };
-use selo_verify::{VerificationPolicy, Verifier};
+use selo_verify::{DEFAULT_CESR_FRAME_LIMITS, VerificationPolicy, Verifier};
 
 type TestOutcome = Result<(), Box<dyn core::error::Error>>;
 
@@ -43,8 +44,11 @@ fn sign_witness_receipt(
     witness: &SoftwareKeyPair,
     witness_index: u32,
 ) -> Result<Vec<u8>, Box<dyn core::error::Error>> {
-    let (msg, _) =
-        EventMessage::parse(event_frame.as_bytes(), selo_verify::DEFAULT_MESSAGE_LIMITS)?;
+    let (msg, _) = EventMessage::parse_with_genus(
+        event_frame.as_bytes(),
+        DEFAULT_CESR_FRAME_LIMITS,
+        CesrVersion::V1,
+    )?;
     let rct_body = Receipt::new(
         msg.event().prefix().clone().into_static(),
         Number::new(msg.event().sn().value()),

@@ -503,7 +503,7 @@ fn tampered_ticket_and_tampered_pending_json_and_wrong_seed_resume_fail_closed()
     ));
 
     let mut json_val: serde_json::Value = serde_json::to_value(&pending)?;
-    if let Some(bytes_arr) = json_val["rotation_frame"]["bytes"].as_array_mut() {
+    if let Some(bytes_arr) = json_val["rotation_frame"].as_array_mut() {
         let last_idx = bytes_arr.len() - 1;
         let orig = bytes_arr[last_idx].as_u64().unwrap_or(0);
         bytes_arr[last_idx] = serde_json::Value::from(if orig == u64::from(b'A') {

@@ -10,7 +10,7 @@ use alloc::string::String;
 use alloc::vec::Vec;
 use cesr::core::indexer::IndexerBuilder;
 use cesr::core::matter::builder::MatterBuilder;
-use cesr::core::matter::code::{CesrCode, DigestCode, VerKeyCode};
+use cesr::core::matter::code::{DigestCode, VerKeyCode};
 use cesr::core::matter::error::MatterBuildError;
 use cesr::core::primitives::Siger;
 use core::cmp::Ordering;
@@ -37,7 +37,7 @@ use zeroize::{Zeroize, ZeroizeOnDrop, Zeroizing};
 
 use crate::custody::{SecretSeed, Signer};
 use crate::error::RelayCryptoError;
-use crate::{WakeClass, is_cesr_qb64_ascii, parse_identifier_qb64, parse_said_qb64};
+use crate::{CommandSaid, WakeClass, is_cesr_qb64_ascii, parse_identifier_qb64, parse_said_qb64};
 
 /// Exact serialized byte length of an RFC X-Wing (`ML-KEM-768 + X25519`) public key.
 pub const XWING_PUBLIC_KEY_BYTES: usize = 1_216;
@@ -777,91 +777,8 @@ struct ResolvedKeySlot<'a> {
     descriptor: DecryptionKeySlot,
 }
 
-/// Canonical deterministic Relay command identifier wrapping a KERI `Said<'static>` (HLD §5.2).
-///
-/// Never derived from raw signature bytes or ciphertext; safe for `ProcessedCommands` dedup rings.
-#[derive(Clone, Debug, Eq)]
-pub struct CommandId {
-    said: Said<'static>,
-}
-
-impl Ord for CommandId {
-    fn cmp(&self, other: &Self) -> Ordering {
-        let a = self.said.as_matter();
-        let b = other.said.as_matter();
-        a.code()
-            .as_str()
-            .cmp(b.code().as_str())
-            .then_with(|| a.soft().cmp(b.soft()))
-            .then_with(|| a.raw().cmp(b.raw()))
-    }
-}
-
-impl PartialOrd for CommandId {
-    fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
-        Some(self.cmp(other))
-    }
-}
-
-impl PartialEq for CommandId {
-    fn eq(&self, other: &Self) -> bool {
-        self.cmp(other) == Ordering::Equal
-    }
-}
-
-impl Hash for CommandId {
-    fn hash<H: Hasher>(&self, state: &mut H) {
-        let matter = self.said.as_matter();
-        matter.code().as_str().hash(state);
-        matter.soft().hash(state);
-        matter.raw().hash(state);
-    }
-}
-
-#[derive(Serialize)]
-struct CommandIdWireRef {
-    said: String,
-}
-
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-struct CommandIdWireOwned {
-    said: String,
-}
-
-impl Serialize for CommandId {
-    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
-        CommandIdWireRef {
-            said: self.to_qb64(),
-        }
-        .serialize(serializer)
-    }
-}
-
-impl<'de> Deserialize<'de> for CommandId {
-    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
-        let wire = CommandIdWireOwned::deserialize(deserializer)?;
-        Self::from_qb64(&wire.said).map_err(de::Error::custom)
-    }
-}
-
-impl CommandId {
-    /// Wrap an already-validated KERI [`Said<'static>`].
-    #[must_use]
-    pub const fn from_said(said: Said<'static>) -> Self {
-        Self { said }
-    }
-
-    /// Parse a canonical CESR qb64 SAID string into a [`CommandId`].
-    ///
-    /// # Errors
-    /// Returns [`RelayCryptoError::InvalidCommandId`] if `qb64` is malformed or non-canonical.
-    pub fn from_qb64(qb64: &str) -> Result<Self, RelayCryptoError<Infallible>> {
-        let said = parse_said_qb64(qb64).ok_or(RelayCryptoError::InvalidCommandId)?;
-        Ok(Self { said })
-    }
-
-    /// Deterministically derive a canonical `BLAKE3-256` (`E...`) [`CommandId`] over
+impl CommandSaid {
+    /// Deterministically derive a canonical `BLAKE3-256` (`E...`) command SAID over
     /// `(sender_aid, recipient_aid, command_bytes)` using domain-separated length-prefixed framing.
     ///
     /// Callers must include per-invocation uniqueness inside `command_bytes` so downstream
@@ -905,21 +822,7 @@ impl CommandId {
             })?
             .build()
             .map_err(|source| RelayCryptoError::KeyEncoding { source })?;
-        Ok(Self {
-            said: Said::from_matter(matter),
-        })
-    }
-
-    /// Borrow the underlying KERI [`Said`].
-    #[must_use]
-    pub const fn as_said(&self) -> &Said<'static> {
-        &self.said
-    }
-
-    /// Encode this command identifier as its canonical CESR qb64 string.
-    #[must_use]
-    pub fn to_qb64(&self) -> String {
-        self.said.as_matter().to_qb64()
+        Ok(Self::new(Said::from_matter(matter)))
     }
 }
 
@@ -929,7 +832,7 @@ impl CommandId {
 pub struct EnvelopeContext {
     sender_aid: Identifier<'static>,
     recipient_aid: Identifier<'static>,
-    command_id: CommandId,
+    command_id: CommandSaid,
     wake_class: WakeClass,
 }
 
@@ -976,12 +879,12 @@ impl<'de> Deserialize<'de> for EnvelopeContext {
 }
 
 impl EnvelopeContext {
-    /// Construct an [`EnvelopeContext`] from typed KERI identifiers, [`CommandId`], and [`WakeClass`].
+    /// Construct an [`EnvelopeContext`] from typed KERI identifiers, [`CommandSaid`], and [`WakeClass`].
     #[must_use]
     pub const fn new(
         sender_aid: Identifier<'static>,
         recipient_aid: Identifier<'static>,
-        command_id: CommandId,
+        command_id: CommandSaid,
         wake_class: WakeClass,
     ) -> Self {
         Self {
@@ -1007,7 +910,9 @@ impl EnvelopeContext {
             parse_identifier_qb64(sender_aid).ok_or(RelayCryptoError::InvalidContextEncoding)?;
         let recipient =
             parse_identifier_qb64(recipient_aid).ok_or(RelayCryptoError::InvalidContextEncoding)?;
-        let command = CommandId::from_qb64(command_id)?;
+        let command = parse_said_qb64(command_id)
+            .map(CommandSaid::new)
+            .ok_or(RelayCryptoError::InvalidCommandId)?;
         Ok(Self {
             sender_aid: sender,
             recipient_aid: recipient,
@@ -1030,7 +935,7 @@ impl EnvelopeContext {
 
     /// Canonical deterministic command identifier (`command_id`).
     #[must_use]
-    pub const fn command_id(&self) -> &CommandId {
+    pub const fn command_id(&self) -> &CommandSaid {
         &self.command_id
     }
 

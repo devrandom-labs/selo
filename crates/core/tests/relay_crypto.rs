@@ -18,16 +18,16 @@ use p256::elliptic_curve::ops::Reduce;
 use p256::{Scalar, U256};
 use proptest::prelude::*;
 use selo_core::{
-    CommandId, DecryptionKeySlot, EnvelopeContext, ExposeSecret, InceptionConfig, KeyAlgorithm,
-    KeyTransferability, MAX_INNER_SIGNATURES, MAX_PUSH_TEASER_WIRE_BYTES,
+    CommandSaid, ControllerAid, DecryptionKeySlot, EnvelopeContext, ExposeSecret, InceptionConfig,
+    KeyAlgorithm, KeyTransferability, MAX_INNER_SIGNATURES, MAX_PUSH_TEASER_WIRE_BYTES,
     MAX_RELAY_ENVELOPE_WIRE_BYTES, MIN_SEALED_WIRE_BYTES, RelayCryptoError, RetirePreviousOutcome,
-    SealedPushTeaser, SealedRelayEnvelope, SecretSeed, SenderAuthority, SenderSigningSlot, Signer,
-    SoftwareCustody, SoftwareKeyPair, TryCryptoRng, TryRng, WakeClass, XWING_ENCAPPED_KEY_BYTES,
-    XWING_KEY_ID_BYTES, XWING_PUBLIC_KEY_BYTES, XWingEncryptionKeyring, XWingKeyId, XWingKeyPair,
-    XWingKeyPurpose, XWingKeySlot, XWingPublicKey, delegate_incept, envelope_signing_transcript,
-    incept, interact, open_push_teaser, open_relay, parse_non_transferable_basic_prefix,
-    pq_pre_rotation_commitment, seal_push_teaser, seal_push_teaser_with_signatures, seal_relay,
-    seal_relay_with_signatures,
+    RoleIdentifierError, SealedPushTeaser, SealedRelayEnvelope, SecretSeed, SenderAuthority,
+    SenderSigningSlot, Signer, SoftwareCustody, SoftwareKeyPair, TryCryptoRng, TryRng, WakeClass,
+    XWING_ENCAPPED_KEY_BYTES, XWING_KEY_ID_BYTES, XWING_PUBLIC_KEY_BYTES, XWingEncryptionKeyring,
+    XWingKeyId, XWingKeyPair, XWingKeyPurpose, XWingKeySlot, XWingPublicKey, delegate_incept,
+    envelope_signing_transcript, incept, interact, open_push_teaser, open_relay,
+    parse_non_transferable_basic_prefix, pq_pre_rotation_commitment, seal_push_teaser,
+    seal_push_teaser_with_signatures, seal_relay, seal_relay_with_signatures,
 };
 use selo_verify::{VerificationPolicy, VerifiedKel, Verifier};
 
@@ -155,7 +155,7 @@ fn make_context(
     command_payload: &[u8],
     wake_class: WakeClass,
 ) -> Result<EnvelopeContext, Box<dyn core::error::Error>> {
-    let command_id = CommandId::derive(sender_aid, recipient_aid, command_payload)?;
+    let command_id = CommandSaid::derive(sender_aid, recipient_aid, command_payload)?;
     Ok(EnvelopeContext::new(
         sender_aid.clone(),
         recipient_aid.clone(),
@@ -580,12 +580,12 @@ fn transferable_basic_prefix_refused_without_kel() -> TestOutcome {
             parse_non_transferable_basic_prefix(fuzz_vector),
             Err(RelayCryptoError::InvalidContextEncoding)
         ));
-        assert!(matches!(
-            CommandId::from_qb64(fuzz_vector),
-            Err(RelayCryptoError::InvalidCommandId)
-        ));
+        assert_eq!(
+            CommandSaid::parse(fuzz_vector),
+            Err(RoleIdentifierError::Malformed)
+        );
     }
-    let said_qb64 = CommandId::derive(&recipient.aid, &recipient.aid, b"x")?.to_qb64();
+    let said_qb64 = CommandSaid::derive(&recipient.aid, &recipient.aid, b"x")?.to_qb64();
     assert!(matches!(
         parse_non_transferable_basic_prefix(&said_qb64),
         Err(RelayCryptoError::InvalidContextEncoding)
@@ -1001,7 +1001,7 @@ fn wrong_aad_mutations_fail_closed() -> TestOutcome {
         EnvelopeContext::new(
             alice.aid.clone(),
             bob.aid.clone(),
-            CommandId::derive(&alice.aid, &bob.aid, b"cmd-swapped")?,
+            CommandSaid::derive(&alice.aid, &bob.aid, b"cmd-swapped")?,
             WakeClass::UserActionRequired,
         ),
         EnvelopeContext::new(
@@ -1709,10 +1709,10 @@ fn key_id_ord_hash_and_partial_cmp_laws() -> TestOutcome {
 fn command_id_ord_hash_and_partial_cmp_laws() -> TestOutcome {
     let sender = incept_controller(KeyAlgorithm::Ed25519, 110)?;
     let recipient = incept_controller(KeyAlgorithm::Ed25519, 111)?;
-    let cmd1 = CommandId::derive(&sender.aid, &recipient.aid, b"cmd-1")?;
-    let cmd2 = CommandId::derive(&sender.aid, &recipient.aid, b"cmd-2")?;
-    assert_eq!(CommandId::from_said(cmd1.as_said().clone()), cmd1);
-    assert_eq!(CommandId::from_qb64(&cmd1.to_qb64())?, cmd1);
+    let cmd1 = CommandSaid::derive(&sender.aid, &recipient.aid, b"cmd-1")?;
+    let cmd2 = CommandSaid::derive(&sender.aid, &recipient.aid, b"cmd-2")?;
+    assert_eq!(CommandSaid::new(cmd1.as_said().clone()), cmd1);
+    assert_eq!(CommandSaid::parse(&cmd1.to_qb64())?, cmd1);
     assert_ne!(cmd1, cmd2);
     assert_eq!(cmd1.partial_cmp(&cmd2), Some(cmd1.cmp(&cmd2)));
     assert_eq!(cmd1.partial_cmp(&cmd1), Some(Ordering::Equal));
@@ -1721,10 +1721,31 @@ fn command_id_ord_hash_and_partial_cmp_laws() -> TestOutcome {
     let mut ch2 = DefaultHasher::new();
     cmd2.hash(&mut ch2);
     assert_ne!(ch1.finish(), ch2.finish());
+    assert_eq!(
+        CommandSaid::parse("invalid-said"),
+        Err(RoleIdentifierError::Malformed)
+    );
+    let sender_qb64 = ControllerAid::new(sender.aid.clone()).to_qb64();
+    let recipient_qb64 = ControllerAid::new(recipient.aid.clone()).to_qb64();
     assert!(matches!(
-        CommandId::from_qb64("invalid-said"),
+        EnvelopeContext::from_qb64(
+            &sender_qb64,
+            &recipient_qb64,
+            "invalid-said",
+            WakeClass::BackgroundSync,
+        ),
         Err(RelayCryptoError::InvalidCommandId)
     ));
+    assert_eq!(
+        EnvelopeContext::from_qb64(
+            &sender_qb64,
+            &recipient_qb64,
+            &cmd1.to_qb64(),
+            WakeClass::BackgroundSync,
+        )?
+        .command_id(),
+        &cmd1
+    );
     let mut cmd_btree = BTreeSet::new();
     cmd_btree.insert(cmd1.clone());
     cmd_btree.insert(cmd2.clone());
@@ -1802,10 +1823,14 @@ fn fail_closed_serde_across_all_wire_and_context_dtos() -> TestOutcome {
     );
 
     assert_eq!(
-        serde_json::from_str::<CommandId>(&serde_json::to_string(&cmd)?)?,
+        serde_json::to_string(&cmd)?,
+        format!("\"{}\"", cmd.to_qb64())
+    );
+    assert_eq!(
+        serde_json::from_str::<CommandSaid>(&serde_json::to_string(&cmd)?)?,
         cmd
     );
-    assert!(serde_json::from_str::<CommandId>(r#"{"said":"bad"}"#).is_err());
+    assert!(serde_json::from_str::<CommandSaid>(r#""bad""#).is_err());
 
     assert_eq!(
         serde_json::from_str::<SealedRelayEnvelope>(&serde_json::to_string(&sealed)?)?,
@@ -1984,7 +2009,7 @@ proptest! {
         } else {
             let mut altered = payload.clone();
             altered.push(0xFF);
-            let Ok(alt_cmd) = CommandId::derive(&sender.aid, &recipient.aid, &altered) else {
+            let Ok(alt_cmd) = CommandSaid::derive(&sender.aid, &recipient.aid, &altered) else {
                 prop_assert!(false, "alt cmd");
                 return Ok(());
             };

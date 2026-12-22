@@ -11,16 +11,37 @@ use cesr_stream::ParseError;
 use hpke::HpkeError;
 use keri::Rejection;
 use keri_codec::{CodecError, EventMessageError, FrameError};
-use selo_verify::MAX_WIRE_FRAME_BYTES;
+use keri_events::ThresholdBitmaskError;
 
-use crate::relay_crypto::{XWingKeyId, XWingKeyPurpose};
+use crate::frame::HIGH_ASSURANCE_MAX_FRAME_BYTES;
+use crate::relay_crypto::{MAX_PUSH_TEASER_WIRE_BYTES, XWingKeyId, XWingKeyPurpose};
+
+/// Failure admitting sealed push-teaser bytes.
+#[derive(Clone, Copy, Debug, Eq, PartialEq, thiserror::Error)]
+pub enum TeaserBoundError {
+    /// Teaser held no bytes.
+    #[error("push teaser is empty")]
+    Empty,
+    /// Teaser exceeded the push-teaser wire bound.
+    #[error("push teaser of {len} bytes exceeds {MAX_PUSH_TEASER_WIRE_BYTES} bytes")]
+    Oversize {
+        /// Length of the refused teaser.
+        len: usize,
+    },
+}
 
 /// Failure constructing or validating a [`crate::CesrFrame`] or [`crate::PendingRotation`].
 #[derive(Debug, thiserror::Error)]
 pub enum FrameValidationError {
-    /// Frame was empty or exceeded the 1 MiB bound.
-    #[error("CESR frame is empty or exceeds {MAX_WIRE_FRAME_BYTES} bytes")]
-    SizeBound,
+    /// Frame held no bytes.
+    #[error("CESR frame is empty")]
+    Empty,
+    /// Frame exceeded the high-assurance mesh bound.
+    #[error("CESR frame of {len} bytes exceeds {HIGH_ASSURANCE_MAX_FRAME_BYTES} bytes")]
+    Oversize {
+        /// Length of the refused frame.
+        len: usize,
+    },
     /// Trailing bytes remained after parsing one KERI event message.
     #[error("CESR frame must contain exactly one event message with no trailing bytes")]
     TrailingBytes,
@@ -295,6 +316,13 @@ pub enum ControllerError<E: core::error::Error> {
     /// Single active signer key does not satisfy the verified KEL's current signing threshold.
     #[error("signer key does not satisfy the verified KEL current signing threshold")]
     SigningThresholdUnsatisfied,
+    /// Signer key position lies beyond the positions a signing-threshold judgment addresses.
+    #[error("signer key position is not addressable by the signing threshold: {source}")]
+    SignerPositionUnaddressable {
+        /// Underlying threshold bitmask addressing failure.
+        #[source]
+        source: ThresholdBitmaskError,
+    },
     /// Custody's exposed pre-rotated key does not open any commitment in the verified KEL's `n`.
     #[error("staged verifying key does not match any prior next-key commitment in verified KEL")]
     PreRotationCommitmentMismatch,

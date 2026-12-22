@@ -5,7 +5,6 @@ use alloc::vec;
 use alloc::vec::Vec;
 use cesr::core::matter::code::DigestCode;
 use cesr::core::primitives::Number;
-use cesr_stream::group::ControllerIdxSigs;
 use core::convert::Infallible;
 use keri_codec::{
     DelegatedInceptionBuilder, DelegatedRotationBuilder, InceptionBuilder, InteractionBuilder,
@@ -13,7 +12,7 @@ use keri_codec::{
 };
 use keri_events::{
     BasicPrefix, ConfigTrait, Digest, Identifier, KeriEvent, Said, Seal, SigningThreshold,
-    VerifyingKey,
+    ThresholdVerdict, VerifyingKey,
 };
 use selo_verify::VerifiedKel;
 
@@ -22,10 +21,12 @@ use crate::custody::{
     Signer, StageRotationOrder, StagedAbandonTarget, StagedKeyMaterial,
 };
 use crate::error::ControllerError;
+use crate::event_framing::{frame_with_single_sig, sign_and_frame_event};
 use crate::rotation::{
     FinalizedRotation, KelCommitProof, LastPromotedRotation, PendingRotation, PrepareOutcome,
     RotationCommandId, RotationKind, RotationLedger, RotationPhase,
 };
+use crate::sole_signer::sole_signer_verdict;
 use crate::{CesrFrame, CommitmentMatch, verify_pre_rotation_commitment};
 use subtle::ConstantTimeEq;
 
@@ -542,7 +543,7 @@ pub fn interact<S: Signer>(
         .current_verifying_key()
         .map_err(|source| ControllerError::Custody { source })?;
     let key_index = locate_active_key_index(state.keys(), &signer_vk)?;
-    if !state.threshold().satisfied_by_sorted_unique(&[key_index]) {
+    if sole_signer_reach(state.threshold(), key_index)? == ThresholdVerdict::Unsatisfied {
         return Err(ControllerError::SigningThresholdUnsatisfied);
     }
     let next_sn = state
@@ -980,6 +981,9 @@ fn lift_infallible_error<E: core::error::Error>(
         ControllerError::RotationNotCommitted => ControllerError::RotationNotCommitted,
         ControllerError::RotationAlreadyCommitted => ControllerError::RotationAlreadyCommitted,
         ControllerError::InvalidRehydrationState => ControllerError::InvalidRehydrationState,
+        ControllerError::SignerPositionUnaddressable { source } => {
+            ControllerError::SignerPositionUnaddressable { source }
+        }
     }
 }
 
@@ -1016,28 +1020,12 @@ fn validate_blake3_512_digests_optional<E: core::error::Error>(
     Ok(())
 }
 
-fn sign_and_frame_event<S: Signer>(
-    serialized: &SerializedEvent,
-    signer: &S,
-    index: u32,
-    ondex: Option<u32>,
-) -> Result<CesrFrame, ControllerError<S::Error>> {
-    let sig = signer
-        .sign_indexed(serialized.as_bytes(), index, ondex)
-        .map_err(|source| ControllerError::Custody { source })?;
-    frame_with_single_sig(serialized, &sig)
-}
-
-fn frame_with_single_sig<E: core::error::Error>(
-    serialized: &SerializedEvent,
-    sig: &cesr::core::primitives::Siger<'_>,
-) -> Result<CesrFrame, ControllerError<E>> {
-    let sigs = ControllerIdxSigs::from_indexed_signatures(core::slice::from_ref(sig))
-        .map_err(|source| ControllerError::SignatureGroup { source })?;
-    let raw = serialized
-        .frame_v1(&sigs, None)
-        .map_err(|source| ControllerError::WireFraming { source })?;
-    CesrFrame::from_single_event_default(raw).map_err(|source| ControllerError::Frame { source })
+fn sole_signer_reach<E: core::error::Error>(
+    threshold: &SigningThreshold,
+    position: u32,
+) -> Result<ThresholdVerdict, ControllerError<E>> {
+    sole_signer_verdict(threshold, position)
+        .map_err(|source| ControllerError::SignerPositionUnaddressable { source })
 }
 
 fn locate_active_key_index<E: core::error::Error>(
@@ -1063,7 +1051,7 @@ fn resolve_pre_rotation_ondex<E: core::error::Error>(
             let Ok(ondex) = u32::try_from(idx) else {
                 return Err(ControllerError::PreRotationCommitmentMismatch);
             };
-            if !state.next_threshold().satisfied_by_sorted_unique(&[ondex]) {
+            if sole_signer_reach(state.next_threshold(), ondex)? == ThresholdVerdict::Unsatisfied {
                 return Err(ControllerError::PreRotationThresholdUnsatisfied);
             }
             return Ok(ondex);
@@ -1104,7 +1092,7 @@ fn pre_validate_commitment_and_plan<E: core::error::Error>(
         let Ok(ondex) = u32::try_from(idx) else {
             return Err(ControllerError::PreRotationCommitmentMismatch);
         };
-        if !state.next_threshold().satisfied_by_sorted_unique(&[ondex]) {
+        if sole_signer_reach(state.next_threshold(), ondex)? == ThresholdVerdict::Unsatisfied {
             return Err(ControllerError::PreRotationThresholdUnsatisfied);
         }
     }
