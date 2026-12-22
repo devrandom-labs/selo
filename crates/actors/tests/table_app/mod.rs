@@ -1,8 +1,10 @@
 //! A store over an in-memory table, and the application that runs the table.
 
+use std::error::Error;
 use std::future::Future;
 
-use bombay::ShutdownError;
+use bombay::{LocalCallError, ShutdownError};
+use selo_actors::StoreFault;
 use selo_store_conformance::StoreFixture;
 
 /// The table actor's endpoint was not there to project.
@@ -31,4 +33,11 @@ where
     fn retire(self) -> impl Future<Output = Result<(), ShutdownError>> {
         (self.retire)()
     }
+}
+
+/// Why the call behind `fault` never reached a table, when that is what `fault` reports.
+pub(crate) fn undelivered_call(fault: &StoreFault) -> Option<&LocalCallError> {
+    fault
+        .source()
+        .and_then(|cause| cause.downcast_ref::<LocalCallError>())
 }

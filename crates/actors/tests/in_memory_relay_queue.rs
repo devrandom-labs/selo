@@ -11,7 +11,7 @@ use selo_actors::{
     EnqueueEnvelope, InMemoryRelayQueue, InMemoryRelayTable, MailboxSlice, RelayEnqueueRefusal,
 };
 use selo_store_conformance::{StoreFixture, mailbox_envelope, rejected, relay_law_budgets};
-use table_app::{RunningTable, TableNotRegistered};
+use table_app::{RunningTable, TableNotRegistered, undelivered_call};
 
 type TestOutcome = Result<(), Box<dyn Error>>;
 
@@ -48,10 +48,12 @@ async fn retired_table_refuses_an_enqueue_as_unavailable_and_hands_it_back() -> 
 
     let refused = rejected(&mut store, enqueue.clone()).await?;
 
+    let RelayEnqueueRefusal::Unavailable(fault) = &refused.reason else {
+        return Err(refused.reason.into());
+    };
     assert!(
-        matches!(refused.reason, RelayEnqueueRefusal::Unavailable(_)),
-        "a retired table must refuse as unavailable, and refused with {:?}",
-        refused.reason
+        matches!(undelivered_call(fault), Some(LocalCallError::Closed)),
+        "a retired table closes its mailbox, and the enqueue failed with {fault:?}"
     );
     assert_eq!(refused.operation, enqueue);
     Ok(())

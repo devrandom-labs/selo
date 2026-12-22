@@ -16,7 +16,7 @@ use selo_core::SequenceNo;
 use selo_store_conformance::{
     StoreFixture, controller, escrow_law_limits, event_said, frame, rejected,
 };
-use table_app::{RunningTable, TableNotRegistered};
+use table_app::{RunningTable, TableNotRegistered, undelivered_call};
 
 type TestOutcome = Result<(), Box<dyn Error>>;
 
@@ -61,10 +61,12 @@ async fn retired_table_refuses_a_parking_as_unavailable_and_hands_it_back() -> T
 
     let refused = rejected(&mut store, parking.clone()).await?;
 
+    let EscrowParkRefusal::Unavailable(fault) = &refused.reason else {
+        return Err(refused.reason.into());
+    };
     assert!(
-        matches!(refused.reason, EscrowParkRefusal::Unavailable(_)),
-        "a retired table must refuse as unavailable, and refused with {:?}",
-        refused.reason
+        matches!(undelivered_call(fault), Some(LocalCallError::Closed)),
+        "a retired table closes its mailbox, and the parking failed with {fault:?}"
     );
     assert_eq!(refused.operation, parking);
     Ok(())

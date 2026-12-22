@@ -117,9 +117,14 @@ mod tests {
             return Err(ProbeFailure::Settled.into());
         };
         assert_eq!(operation, Probe(7));
-        assert_eq!(
-            reason.source().map(ToString::to_string),
-            Some(LocalCallError::Unanswered.to_string())
+        assert!(
+            matches!(
+                reason
+                    .source()
+                    .and_then(|cause| cause.downcast_ref::<LocalCallError>()),
+                Some(LocalCallError::Unanswered)
+            ),
+            "an unanswered call is the uncertainty's cause, and it was {reason:?}"
         );
         app.shutdown().await?;
         Ok(())
