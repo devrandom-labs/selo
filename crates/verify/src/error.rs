@@ -1,13 +1,36 @@
 //! Typed verification errors preserving full upstream cryptographic and wire causes.
 
+use alloc::boxed::Box;
+
 use cesr::crypto::VerificationError;
-use keri::{EvidenceError, ExchangeError, ReceiptError, Rejection};
-use keri_codec::{EventMessageError, MessageError, ReceiptMessageError};
+use keri::{
+    BlindableRegistryRejection, DiscoveryError, EvidenceError, ExchangeError, KramError,
+    ReceiptError, RegistryRejection, Rejection,
+};
+use keri_codec::error::CodecError;
+use keri_codec::{EventMessageError, MessageError, ParsedFrameError, ReceiptMessageError};
 use keri_events::{MessageType, Said};
+
+/// A signed request whose framing cannot name one signing sender, so its
+/// timeliness cannot be judged.
+#[derive(Clone, Copy, Debug, Eq, PartialEq, thiserror::Error)]
+pub enum RequestFramingError {
+    /// The body names no sender: only KERI 2.00 routed bodies carry one.
+    #[error("request body names no sender")]
+    NoSender,
+    /// No transferable signer group with indexed signatures is attached.
+    #[error("request carries no transferable signer group")]
+    NoTransferableSigner,
+    /// More than one signer attachment is present.
+    #[error("request carries more than one signer attachment")]
+    AmbiguousSigner,
+    /// The attached signer group names an identifier other than the sender.
+    #[error("request signer group names an identifier other than the sender")]
+    SignerIsNotSender,
+}
 
 /// Failure returned when verifying untrusted KERI CESR bytes.
 #[derive(Debug, thiserror::Error)]
-#[non_exhaustive]
 pub enum VerifyError {
     /// Input frame or stream was empty or exceeded the configured byte bound.
     #[error("CESR frame or stream is empty or exceeds size limit")]
@@ -48,12 +71,45 @@ pub enum VerifyError {
     /// Canonical JSON or CESR attachment decoding failed for a single event frame.
     #[error(transparent)]
     EventWire(EventMessageError),
+    /// One owned buffer did not parse as exactly one signed key-event frame.
+    #[error(transparent)]
+    Frame(Box<ParsedFrameError>),
     /// Canonical JSON or CESR attachment decoding failed for a signed exchange envelope.
     #[error(transparent)]
     EnvelopeWire(EventMessageError),
     /// Mixed-stream CESR message decoding failed.
     #[error(transparent)]
     Message(MessageError),
+    /// Canonical JSON or CESR attachment decoding failed for a signed routed message.
+    #[error(transparent)]
+    RoutedWire(ReceiptMessageError),
+    /// A signed discovery reply or `/logs` query failed BADA judgment.
+    #[error(transparent)]
+    Discovery(DiscoveryError),
+    /// A signed request's framing cannot name one signing sender.
+    #[error(transparent)]
+    RequestFraming(#[from] RequestFramingError),
+    /// A signed request failed KRAM timeliness or signature judgment.
+    #[error(transparent)]
+    Timeliness(KramError),
+    /// A blindable registry event body failed canonical decoding or SAID verification.
+    #[error(transparent)]
+    RegistryWire(Box<CodecError>),
+    /// An ACDC failed canonical decoding or most-compact SAID verification.
+    #[error(transparent)]
+    CredentialWire(Box<CodecError>),
+    /// A blindable registry event was rejected by the registry fold or lacks
+    /// its seal in the verified issuer key event log.
+    #[error(transparent)]
+    BlindableRegistry(Box<BlindableRegistryRejection>),
+    /// A transaction event log registry message failed framing, canonical
+    /// decoding, or SAID verification.
+    #[error(transparent)]
+    CredentialRegistryWire(EventMessageError),
+    /// A transaction event log registry event was rejected by the registry
+    /// fold or is not authorized by the verified issuer key event log.
+    #[error(transparent)]
+    CredentialRegistry(Box<RegistryRejection>),
     /// Detached receipt message decoding failed.
     #[error(transparent)]
     ReceiptWire(ReceiptMessageError),

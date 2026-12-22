@@ -26,6 +26,9 @@ use crate::receipt::{
     WitnessThresholdVerdict, check_witness_thresholds, collect_verified_inline_witnesses,
     verify_stream_detached_receipts,
 };
+use crate::stream_bounds::{
+    bounded_signature_count, check_frame_size, check_stream_size, increment_frame_count,
+};
 
 /// Pure, heap-free sequence-number monotonicity check shared across verification and Kani proofs.
 ///
@@ -473,7 +476,8 @@ fn parse_single_aid_stream<'a>(
     while !remaining.is_empty() {
         raw_frames = increment_frame_count(raw_frames, policy.max_stream_frame_count())?;
         let (message, rest) =
-            Message::parse(remaining, policy.limits()).map_err(VerifyError::Message)?;
+            Message::parse_with_genus(remaining, policy.frame_limits(), policy.genus())
+                .map_err(VerifyError::Message)?;
         remaining = rest;
         match message {
             Message::Event(ev) => {
@@ -504,39 +508,6 @@ fn parse_single_aid_stream<'a>(
     Ok(ParsedKelStream { events, receipts })
 }
 
-pub(crate) fn check_stream_size(
-    policy: VerificationPolicy,
-    stream: &[u8],
-) -> Result<(), VerifyError> {
-    let max_stream_bytes = policy.limits().frame.max_body_bytes.saturating_mul(64);
-    if stream.is_empty() || stream.len() > max_stream_bytes {
-        return Err(VerifyError::FrameSize);
-    }
-    Ok(())
-}
-
-/// Raw CESR frame count limit exceeded while streaming a KEL.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub(crate) struct FrameLimitExceeded {
-    pub(crate) limit: usize,
-}
-
-impl From<FrameLimitExceeded> for VerifyError {
-    fn from(err: FrameLimitExceeded) -> Self {
-        Self::FrameLimitExceeded { limit: err.limit }
-    }
-}
-
-pub(crate) const fn increment_frame_count(
-    raw_frames: usize,
-    limit: usize,
-) -> Result<usize, FrameLimitExceeded> {
-    if raw_frames >= limit {
-        return Err(FrameLimitExceeded { limit });
-    }
-    Ok(raw_frames.saturating_add(1))
-}
-
 pub(crate) fn push_or_coalesce_event<'a>(
     policy: VerificationPolicy,
     stream_aid: &mut Option<Identifier<'static>>,
@@ -554,18 +525,15 @@ pub(crate) fn push_or_coalesce_event<'a>(
         *stream_aid = Some(coord.aid().clone());
     }
 
-    let max_sigs = policy.limits().frame.max_signatures;
+    let max_sigs = usize::from(policy.frame_limits().work.max_signatures);
     if let Some(last) = events.last_mut()
         && last.coordinate == coord
     {
         if last.body_bytes != ev.body() {
             return Err(VerifyError::ConflictingEventBody);
         }
-        let merged_controller_sigs = last.sigs.len().saturating_add(ev.sigs().len());
-        let merged_witness_sigs = last.wigs.len().saturating_add(ev.wigs().len());
-        if merged_controller_sigs > max_sigs || merged_witness_sigs > max_sigs {
-            return Err(VerifyError::SignatureLimitExceeded { limit: max_sigs });
-        }
+        bounded_signature_count(&[last.sigs.len(), ev.sigs().len()], max_sigs)?;
+        bounded_signature_count(&[last.wigs.len(), ev.wigs().len()], max_sigs)?;
         last.sigs.extend(ev.sigs().iter().cloned());
         last.wigs.extend(ev.wigs().iter().cloned());
         return Ok(());
@@ -597,18 +565,17 @@ pub(crate) fn push_detached_receipt<'a>(
     rct: ReceiptMessage<'a>,
 ) -> Result<(), VerifyError> {
     let coord = EventCoordinate::from_receipt(rct.receipt());
-    let added = rct
-        .wigs()
-        .len()
-        .saturating_add(rct.couples().len())
-        .saturating_add(rct.trans_receipts().len());
-    let max_sigs = policy.limits().frame.max_signatures;
+    let max_sigs = usize::from(policy.frame_limits().work.max_signatures);
     let entry = counts.entry(coord.clone()).or_insert(0);
-    let total = entry.saturating_add(added);
-    if total > max_sigs {
-        return Err(VerifyError::SignatureLimitExceeded { limit: max_sigs });
-    }
-    *entry = total;
+    *entry = bounded_signature_count(
+        &[
+            *entry,
+            rct.wigs().len(),
+            rct.couples().len(),
+            rct.trans_receipts().len(),
+        ],
+        max_sigs,
+    )?;
     receipts.entry(coord).or_default().push(rct);
     Ok(())
 }
@@ -722,7 +689,8 @@ fn verify_genesis<'a>(
     )?;
 
     let combined_wigs = combine_wigs(&genesis.wigs, &detached_wigs);
-    budget.consume(genesis.sigs.len().saturating_add(combined_wigs.len()))?;
+    budget.consume(genesis.sigs.len())?;
+    budget.consume(combined_wigs.len())?;
     let signed = Signed::from_host_asserted_parts(
         &genesis.event,
         &genesis.body_bytes,
@@ -957,9 +925,9 @@ fn apply_superseding_recovery<'a>(
             StructuralError::SequenceNumberOverflow,
         )));
     };
-    let prior_min = kel
-        .events
-        .get(truncate_at.saturating_sub(1))
+    let prior_min = truncate_at
+        .checked_sub(1)
+        .and_then(|prior| kel.events.get(prior))
         .map_or(u32::MAX, |ev| ev.prefix_min_toad);
     let new_min = prior_min.min(validated.event.governing_toad.value());
     let mut recovered_event = validated.event;
@@ -1009,7 +977,8 @@ fn validate_event_onto_snapshot<'a>(
         budget,
     )?;
     let combined_wigs = combine_wigs(&pending.wigs, &detached_wigs);
-    budget.consume(pending.sigs.len().saturating_add(combined_wigs.len()))?;
+    budget.consume(pending.sigs.len())?;
+    budget.consume(combined_wigs.len())?;
 
     let next_snapshot = ingest_with_optional_delegator(
         prior_snapshot,
@@ -1454,15 +1423,10 @@ fn parse_single_event_frame(
     frame: &[u8],
     policy: VerificationPolicy,
 ) -> Result<EventMessage<'_>, VerifyError> {
-    let limits = policy.limits();
-    let max_bytes = limits
-        .frame
-        .max_body_bytes
-        .saturating_add(limits.frame.max_attachment_bytes);
-    if frame.is_empty() || frame.len() > max_bytes {
-        return Err(VerifyError::FrameSize);
-    }
-    let (message, rest) = EventMessage::parse(frame, limits).map_err(VerifyError::EventWire)?;
+    check_frame_size(policy, frame)?;
+    let (message, rest) =
+        EventMessage::parse_with_genus(frame, policy.frame_limits(), policy.genus())
+            .map_err(VerifyError::EventWire)?;
     if !rest.is_empty() {
         return Err(VerifyError::TrailingBytes);
     }
@@ -1483,10 +1447,7 @@ fn verify_attached_receipts<'a>(
 }
 
 fn combine_wigs<'a>(inline: &[Siger<'a>], detached: &[Siger<'a>]) -> Vec<Siger<'a>> {
-    let mut combined = Vec::with_capacity(inline.len().saturating_add(detached.len()));
-    combined.extend(inline.iter().cloned());
-    combined.extend(detached.iter().cloned());
-    combined
+    [inline, detached].concat()
 }
 
 fn receipted_from_pending<'a>(pending: &'a PendingEvent<'_>) -> ReceiptedEvent<'a> {

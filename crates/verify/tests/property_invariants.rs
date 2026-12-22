@@ -16,12 +16,13 @@ use cesr::core::indexer::code::IndexMode;
 use cesr::core::matter::builder::MatterBuilder;
 use cesr::core::matter::code::{DigestCode, VerKeyCode};
 use cesr::core::primitives::Number;
+use cesr::core::version::CesrVersion;
 use cesr::crypto::{Ed25519, KeyPair, digest};
-use cesr_stream::FrameLimits;
+use cesr_stream::FrameWorkLimits;
 use cesr_stream::group::{ControllerIdxSigs, WitnessIdxSigs};
 use keri_codec::{
-    DelegatedInceptionBuilder, DelegatedRotationBuilder, Exn, InceptionBuilder, InteractionBuilder,
-    JsonLimits, Message, MessageLimits, RotationBuilder, Serialize, SerializedEvent,
+    CesrFrameLimits, DelegatedInceptionBuilder, DelegatedRotationBuilder, Exn, InceptionBuilder,
+    InteractionBuilder, JsonLimits, Message, RotationBuilder, Serialize, SerializedEvent,
 };
 use keri_events::acdc::SadBlock;
 use keri_events::{
@@ -29,7 +30,7 @@ use keri_events::{
 };
 use proptest::prelude::*;
 use selo_verify::{
-    DEFAULT_MESSAGE_LIMITS, EventCoordinate, RecoveryVerdict, VerificationPolicy, Verifier,
+    DEFAULT_CESR_FRAME_LIMITS, EventCoordinate, RecoveryVerdict, VerificationPolicy, Verifier,
     VerifyError, WitnessReceiptSet,
 };
 
@@ -165,7 +166,7 @@ fn build_ipex_apply(
     signers: &[(u32, &KeyPair<Ed25519>)],
 ) -> Result<Vec<u8>, Box<dyn std::error::Error>> {
     let schema = Said::from_matter(digest(DigestCode::Blake3_256, b"selo-pbt-schema")?);
-    let attrs = SadBlock::new_unchecked(alloc::borrow::Cow::Borrowed("{\"ok\":true}"));
+    let attrs = SadBlock::verbatim(alloc::borrow::Cow::Borrowed("{\"ok\":true}"));
     let exn = Exn::ipex_apply(
         issuer,
         "2026-12-20T00:00:00.000000+00:00",
@@ -183,15 +184,13 @@ fn build_ipex_apply(
     Ok(serialized.frame_v1(&group)?)
 }
 
-fn small_limits(max_body: usize, max_attach: usize, max_sigs: usize) -> MessageLimits {
-    MessageLimits::new(
-        FrameLimits {
+fn small_limits(max_body: u32, max_attach: u32, max_sigs: u16) -> CesrFrameLimits {
+    CesrFrameLimits::new(
+        FrameWorkLimits {
             max_body_bytes: max_body,
             max_attachment_bytes: max_attach,
             max_attachment_groups: 64,
-            max_group_elements: 256,
             max_signatures: max_sigs,
-            max_nested_groups: 64,
             max_nesting_depth: 8,
         },
         JsonLimits::new(1024, 32),
@@ -245,7 +244,8 @@ fn decoded_event_signatures(
     let mut remaining = stream;
     let mut frames = Vec::new();
     while !remaining.is_empty() {
-        let (message, rest) = Message::parse(remaining, DEFAULT_MESSAGE_LIMITS)?;
+        let (message, rest) =
+            Message::parse_with_genus(remaining, DEFAULT_CESR_FRAME_LIMITS, CesrVersion::V1)?;
         remaining = rest;
         if let Message::Event(ev) = message {
             frames.push(DecodedFrameSignatures {
@@ -796,7 +796,7 @@ fn exact_stream_and_envelope_size_boundaries() -> TestOutcome {
     let kel = verifier.verify_kel_stream(ISSUER_ICP)?;
 
     let tiny_stream =
-        Verifier::new(VerificationPolicy::standard().with_limits(small_limits(2, 2, 16)));
+        Verifier::new(VerificationPolicy::standard().with_frame_limits(small_limits(2, 2, 16)));
     assert!(matches!(
         tiny_stream.verify_kel_stream(&[b'x'; 128]),
         Err(VerifyError::Message(_))
@@ -807,7 +807,7 @@ fn exact_stream_and_envelope_size_boundaries() -> TestOutcome {
     ));
 
     let tiny_frame =
-        Verifier::new(VerificationPolicy::standard().with_limits(small_limits(32, 32, 16)));
+        Verifier::new(VerificationPolicy::standard().with_frame_limits(small_limits(32, 32, 16)));
     let exact_64 = [b'x'; 64];
     let over_66 = [b'x'; 66];
 
@@ -834,7 +834,7 @@ fn exact_receipt_and_contest_size_boundaries() -> TestOutcome {
     let event = &kel.events()[0];
 
     let tiny_frame =
-        Verifier::new(VerificationPolicy::standard().with_limits(small_limits(32, 32, 16)));
+        Verifier::new(VerificationPolicy::standard().with_frame_limits(small_limits(32, 32, 16)));
     let exact_64 = [b'x'; 64];
     let over_66 = [b'x'; 66];
 
@@ -873,7 +873,7 @@ fn coalesced_sigs_wigs_and_detached_receipt_signature_limits_at_exact_boundaries
     split_ms.extend_from_slice(MULTISIG_ICP_SHARE_0);
     split_ms.extend_from_slice(MULTISIG_ICP_SHARE_1);
     let exact_two_sigs = Verifier::new(
-        VerificationPolicy::standard().with_limits(small_limits(1_048_576, 1_048_576, 2)),
+        VerificationPolicy::standard().with_frame_limits(small_limits(1_048_576, 1_048_576, 2)),
     );
     assert!(exact_two_sigs.verify_kel_stream(&split_ms).is_ok());
 
@@ -911,7 +911,7 @@ fn coalesced_sigs_wigs_and_detached_receipt_signature_limits_at_exact_boundaries
     split_wigs_over.extend_from_slice(&share_both_a);
     split_wigs_over.extend_from_slice(&share_both_b);
     let max_three_sigs = Verifier::new(
-        VerificationPolicy::standard().with_limits(small_limits(1_048_576, 1_048_576, 3)),
+        VerificationPolicy::standard().with_frame_limits(small_limits(1_048_576, 1_048_576, 3)),
     );
     assert!(matches!(
         max_three_sigs.verify_kel_stream(&split_wigs_over),
@@ -1104,6 +1104,9 @@ fn multi_aid_envelope_depth_event_limits_witness_margin_and_contest_depth() -> T
     let receipt_set = WitnessReceiptSet::for_event(&root_kel.events()[0]);
     assert_eq!(receipt_set.verified_count(), 2);
     receipt_set.verify_quorum(2)?;
-    assert_eq!(exact_depth1.policy().limits(), DEFAULT_MESSAGE_LIMITS);
+    assert_eq!(
+        exact_depth1.policy().frame_limits(),
+        DEFAULT_CESR_FRAME_LIMITS
+    );
     Ok(())
 }

@@ -85,7 +85,7 @@ fn build_signed_exn(
     signers: &[(u32, &KeyPair<Ed25519>)],
 ) -> Result<Vec<u8>, Box<dyn std::error::Error>> {
     let schema = Said::from_matter(digest(DigestCode::Blake3_256, b"selo-test-schema")?);
-    let attrs = SadBlock::new_unchecked(alloc::borrow::Cow::Borrowed("{\"action\":\"approve\"}"));
+    let attrs = SadBlock::verbatim(alloc::borrow::Cow::Borrowed("{\"action\":\"approve\"}"));
     let exn = Exn::ipex_apply(
         issuer,
         "2026-12-20T00:00:00.000000+00:00",
@@ -527,7 +527,7 @@ fn build_pathed_exn(
     signer: &KeyPair<Ed25519>,
 ) -> Result<Vec<u8>, Box<dyn std::error::Error>> {
     let schema = Said::from_matter(digest(DigestCode::Blake3_256, b"pathed-test-schema")?);
-    let attrs = SadBlock::new_unchecked(alloc::borrow::Cow::Borrowed("{\"action\":\"approve\"}"));
+    let attrs = SadBlock::verbatim(alloc::borrow::Cow::Borrowed("{\"action\":\"approve\"}"));
     let pathed_exn = Exn::ipex_apply(
         issuer,
         "2026-12-20T00:00:00.000000+00:00",

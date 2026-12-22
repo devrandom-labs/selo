@@ -10,7 +10,7 @@ use cesr::core::matter::code::CesrCode;
 use cesr::core::primitives::Siger;
 use cesr::crypto::verify;
 use keri::{ReceiptError, ReceiptedEvent, TransferableEndorsement, WitnessIndex, Witnessing};
-use keri_codec::{MessageLimits, ReceiptMessage, TransferableReceipt};
+use keri_codec::{ReceiptMessage, TransferableReceipt};
 use keri_events::{BasicPrefix, Identifier, Toad};
 
 use crate::VerificationPolicy;
@@ -18,6 +18,7 @@ use crate::error::VerifyError;
 use crate::kel::{
     EventCoordinate, SignatureBudget, VerifiedEvent, VerifiedKel, establishment_authority,
 };
+use crate::stream_bounds::check_frame_size;
 
 /// Pure threshold verdict used for witness quorum checks and bounded verification proofs.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -153,15 +154,15 @@ impl WitnessReceiptSet {
                 accepted_sn: self.coordinate.sn().value(),
             }));
         }
-        let mut added = 0usize;
-        for &index in receipt.witness_indices() {
-            if usize::try_from(index.value()).is_ok_and(|pos| pos < self.governing_witnesses.len())
-                && self.verified_indices.insert(index)
-            {
-                added = added.saturating_add(1);
-            }
-        }
-        Ok(added)
+        let governing = self.governing_witnesses.len();
+        Ok(receipt
+            .witness_indices()
+            .iter()
+            .filter(|index| {
+                usize::try_from(index.value()).is_ok_and(|pos| pos < governing)
+                    && self.verified_indices.insert(**index)
+            })
+            .count())
     }
 
     /// Count of distinct verified governing witnesses accumulated so far.
@@ -240,17 +241,12 @@ impl PartialOrd for CanonicalBasicPrefix {
 /// Parse one detached receipt frame enforcing frame byte bounds and zero trailing bytes.
 pub(crate) fn parse_single_receipt(
     receipt_frame: &[u8],
-    limits: MessageLimits,
+    policy: VerificationPolicy,
 ) -> Result<ReceiptMessage<'_>, VerifyError> {
-    let max_bytes = limits
-        .frame
-        .max_body_bytes
-        .saturating_add(limits.frame.max_attachment_bytes);
-    if receipt_frame.is_empty() || receipt_frame.len() > max_bytes {
-        return Err(VerifyError::FrameSize);
-    }
+    check_frame_size(policy, receipt_frame)?;
     let (message, rest) =
-        ReceiptMessage::parse(receipt_frame, limits).map_err(VerifyError::ReceiptWire)?;
+        ReceiptMessage::parse_with_genus(receipt_frame, policy.frame_limits(), policy.genus())
+            .map_err(VerifyError::ReceiptWire)?;
     if !rest.is_empty() {
         return Err(VerifyError::TrailingBytes);
     }
@@ -264,7 +260,7 @@ pub(crate) fn verify_standalone_receipt(
     receipt_frame: &[u8],
     endorsers: &[&VerifiedKel],
 ) -> Result<VerifiedReceipt, VerifyError> {
-    let message = parse_single_receipt(receipt_frame, policy.limits())?;
+    let message = parse_single_receipt(receipt_frame, policy)?;
     let receipted = event.receipted_event();
     receipted
         .named_by(message.receipt())

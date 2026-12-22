@@ -10,19 +10,34 @@ extern crate alloc;
 #[cfg(feature = "std")]
 extern crate std;
 
+mod blindable_registry;
+mod credential_registry;
 pub mod delegation;
 pub mod envelope;
 pub mod error;
 pub mod kel;
+mod prior_state;
 pub mod receipt;
+mod routed;
+mod stream_bounds;
 
-use cesr_stream::FrameLimits;
-use keri_codec::{JsonLimits, MessageLimits};
+use alloc::boxed::Box;
+
+use bytes::Bytes;
+use cesr::core::version::CesrVersion;
+use cesr_stream::FrameWorkLimits;
+use keri::{
+    AuthenticatedLogsQuery, BlindableRegistryState, CredentialState, DiscoveryVerdict,
+    KeyStateSnapshot, KramAcceptance, RegistryState,
+};
+use keri_codec::{CesrFrameLimits, JsonLimits, MostCompactForm, ParsedCesrFrame};
 
 pub use envelope::VerifiedEnvelope;
-pub use error::VerifyError;
+pub use error::{RequestFramingError, VerifyError};
 pub use kel::{EventCoordinate, RecoveryVerdict, VerifiedEvent, VerifiedKel};
+pub use prior_state::{ControllerAuthenticatedFrame, SameSnFrameVerdict, ServedFrameSlot};
 pub use receipt::{VerifiedReceipt, WitnessReceiptSet};
+pub use routed::{ReplyEvidence, TimelinessEvidence};
 
 /// Maximum bounded signed KERI frame size (`1 MiB`) enforced at untrusted wire boundaries.
 pub const MAX_WIRE_FRAME_BYTES: usize = 1_048_576;
@@ -40,15 +55,13 @@ pub const DEFAULT_MAX_DELEGATION_DEPTH: usize = 8;
 /// Default cumulative cryptographic signature verification budget per verifier call.
 pub const DEFAULT_MAX_SIGNATURE_VERIFICATIONS: usize = 16_384;
 
-/// Default bounded CESR framing and canonical JSON work limits.
-pub const DEFAULT_MESSAGE_LIMITS: MessageLimits = MessageLimits::new(
-    FrameLimits {
-        max_body_bytes: MAX_WIRE_FRAME_BYTES,
-        max_attachment_bytes: MAX_WIRE_FRAME_BYTES,
+/// Default bounded CESR framing and canonical JSON work limits for one frame.
+pub const DEFAULT_CESR_FRAME_LIMITS: CesrFrameLimits = CesrFrameLimits::new(
+    FrameWorkLimits {
+        max_body_bytes: 1_048_576,
+        max_attachment_bytes: 1_048_576,
         max_attachment_groups: 64,
-        max_group_elements: 256,
         max_signatures: 128,
-        max_nested_groups: 64,
         max_nesting_depth: 8,
     },
     JsonLimits::new(1024, 32),
@@ -57,7 +70,8 @@ pub const DEFAULT_MESSAGE_LIMITS: MessageLimits = MessageLimits::new(
 /// Policy applied when verifying KERI streams, detached receipts, and signed envelopes.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct VerificationPolicy {
-    limits: MessageLimits,
+    frame_limits: CesrFrameLimits,
+    genus: CesrVersion,
     min_witnesses: u32,
     max_stream_events: usize,
     max_stream_frames: usize,
@@ -66,11 +80,13 @@ pub struct VerificationPolicy {
 }
 
 impl VerificationPolicy {
-    /// Standard verification policy with bounded 1 MiB frames and zero extra witness floor.
+    /// Standard verification policy: bounded 1 MiB frames, CESR genus 1.00 attachment
+    /// counters, and zero extra witness floor.
     #[must_use]
     pub const fn standard() -> Self {
         Self {
-            limits: DEFAULT_MESSAGE_LIMITS,
+            frame_limits: DEFAULT_CESR_FRAME_LIMITS,
+            genus: CesrVersion::V1,
             min_witnesses: 0,
             max_stream_events: DEFAULT_MAX_STREAM_EVENTS,
             max_stream_frames: DEFAULT_MAX_STREAM_FRAMES,
@@ -79,16 +95,33 @@ impl VerificationPolicy {
         }
     }
 
-    /// Configured CESR framing and canonical JSON work limits.
+    /// Configured CESR framing and canonical JSON work limits for one frame.
     #[must_use]
-    pub const fn limits(self) -> MessageLimits {
-        self.limits
+    pub const fn frame_limits(self) -> CesrFrameLimits {
+        self.frame_limits
     }
 
-    /// Override CESR framing and canonical JSON work limits.
+    /// Override the CESR framing and canonical JSON work limits for one frame.
     #[must_use]
-    pub const fn with_limits(mut self, limits: MessageLimits) -> Self {
-        self.limits = limits;
+    pub const fn with_frame_limits(mut self, frame_limits: CesrFrameLimits) -> Self {
+        self.frame_limits = frame_limits;
+        self
+    }
+
+    /// CESR genus whose code table counts every frame's attachment groups.
+    #[must_use]
+    pub const fn genus(self) -> CesrVersion {
+        self.genus
+    }
+
+    /// Count attachment groups under `genus`'s code table.
+    ///
+    /// The genus is a property of the stream, not of an event: a KERI 1.0 or
+    /// KERI 2.00 body verifies under either genus, but attachments framed in
+    /// one genus do not parse under the other.
+    #[must_use]
+    pub const fn with_genus(mut self, genus: CesrVersion) -> Self {
+        self.genus = genus;
         self
     }
 
@@ -265,6 +298,228 @@ impl Verifier {
         kel::verify_same_sn_contest_frame(self.policy, kel, candidate_frame, delegator_chain)
     }
 
+    /// Parse `raw` as exactly one signed key-event frame, sharing the buffer.
+    ///
+    /// The result is the canonical parsed envelope: parsing happens once and the
+    /// frame is then passed by reference to every later check.
+    ///
+    /// # Errors
+    /// Returns [`VerifyError::Frame`] if `raw` is empty, exceeds the policy's
+    /// frame work limits, is not a key event, or holds bytes beyond one frame.
+    pub fn parse_event_frame(&self, raw: Bytes) -> Result<ParsedCesrFrame, VerifyError> {
+        ParsedCesrFrame::parse_with_genus(raw, self.policy.frame_limits(), self.policy.genus())
+            .map_err(|source| VerifyError::Frame(Box::new(source)))
+    }
+
+    /// Authenticate `frame`'s controller signatures against `prior`, the accepted
+    /// key state immediately before it.
+    ///
+    /// Applies the controller half of `keri::KeyState::ingest` in its order:
+    /// transferability, event kind, succession (`i`, `s`, `p`), authority
+    /// well-formedness, then signatures and, for rotations, the opening of the
+    /// prior next-key commitment. Witness receipts and delegator anchoring are
+    /// not required, so a success proves the controller signed the event, not
+    /// that the event is accepted into the KEL.
+    ///
+    /// # Errors
+    /// Returns [`VerifyError::Rejected`] with the upstream rejection if any
+    /// check fails, or [`VerifyError::SignatureVerificationLimitExceeded`] if
+    /// the frame carries more signatures than the policy budget.
+    pub fn verify_against_prior_key_state(
+        &self,
+        prior: &KeyStateSnapshot,
+        frame: &ParsedCesrFrame,
+    ) -> Result<ControllerAuthenticatedFrame, VerifyError> {
+        prior_state::verify_frame_against_prior_state(self.policy, prior, frame)
+    }
+
+    /// Discriminate two frames served for the same successor position of `prior`:
+    /// controller duplicity, superseding recovery, or a party serving a frame
+    /// that fails controller authentication.
+    ///
+    /// # Errors
+    /// Returns [`VerifyError::SignatureVerificationLimitExceeded`] if the two
+    /// frames together exceed the policy budget, or
+    /// [`VerifyError::ContestEvidence`] if upstream contest judgment rejects
+    /// the pair as inconsistent evidence.
+    pub fn discriminate_same_sn_frames(
+        &self,
+        prior: &KeyStateSnapshot,
+        first: &ParsedCesrFrame,
+        second: &ParsedCesrFrame,
+    ) -> Result<SameSnFrameVerdict, VerifyError> {
+        prior_state::discriminate_served_frames(self.policy, prior, first, second)
+    }
+
+    /// Verify one ACDC's SAID under the most-compact algorithm and return its
+    /// most compact form.
+    ///
+    /// Every disclosure of one credential — fully expanded, fully compact, or
+    /// any selective mix of expanded and compacted sections — verifies to the
+    /// same SAID, and every expanded block must hash to the SAID it claims.
+    /// Schema validation, issuer authorization, and chained credentials are
+    /// not checked here.
+    ///
+    /// # Errors
+    /// Returns [`VerifyError::FrameSize`] if `acdc` is empty or longer than the
+    /// policy's body bound, and [`VerifyError::CredentialWire`] if it is not
+    /// canonical or any claimed SAID does not match.
+    pub fn verify_acdc_said(&self, acdc: &[u8]) -> Result<MostCompactForm, VerifyError> {
+        stream_bounds::check_body_size(self.policy, acdc)?;
+        MostCompactForm::verify_acdc(acdc, self.policy.frame_limits().json)
+            .map_err(|source| VerifyError::CredentialWire(Box::new(source)))
+    }
+
+    /// Seed a blindable registry from its inception (`rip`) body, sealed by an
+    /// event of the verified `issuer` log.
+    ///
+    /// # Errors
+    /// Returns [`VerifyError::FrameSize`] or [`VerifyError::RegistryWire`] if
+    /// `registry_event` is not one bounded, SAID-verified registry event, and
+    /// [`VerifyError::BlindableRegistry`] if it is not an inception, `issuer`
+    /// holds no event sealing it, or the sealing log is not the declared issuer's.
+    pub fn incept_blindable_registry(
+        &self,
+        registry_event: &[u8],
+        issuer: &VerifiedKel,
+    ) -> Result<BlindableRegistryState, VerifyError> {
+        blindable_registry::incept(self.policy, registry_event, issuer)
+    }
+
+    /// Fold one blinded (`bup`) or disclosed (`upd`) update body into
+    /// `registry`, sealed by an event of the verified `issuer` log. `registry`
+    /// is unchanged; the successor state is returned.
+    ///
+    /// A blinded head is opened with
+    /// [`BlindableRegistryState::reveal`](keri::BlindableRegistryState::reveal).
+    ///
+    /// # Errors
+    /// Returns the body errors of [`Self::incept_blindable_registry`], and
+    /// [`VerifyError::BlindableRegistry`] if the update names another registry,
+    /// is stale, skips a sequence number, does not chain to the head, or is
+    /// not sealed by the issuer.
+    pub fn advance_blindable_registry(
+        &self,
+        registry: &BlindableRegistryState,
+        registry_event: &[u8],
+        issuer: &VerifiedKel,
+    ) -> Result<BlindableRegistryState, VerifyError> {
+        blindable_registry::advance(self.policy, registry, registry_event, issuer)
+    }
+
+    /// Seed a transaction event log registry from its signed inception (`vcp`)
+    /// message, authorized by the event of the verified `issuer` log that the
+    /// message's `-G` source couple names.
+    ///
+    /// # Errors
+    /// Returns [`VerifyError::FrameSize`], [`VerifyError::CredentialRegistryWire`]
+    /// or [`VerifyError::TrailingBytes`] if `signed_inception` is not exactly
+    /// one bounded, SAID-verified registry message, and
+    /// [`VerifyError::CredentialRegistry`] if it is not an inception, `issuer`
+    /// is not the declared issuer's log, the log does not reach the source
+    /// coordinate, or the event there does not solely seal this inception.
+    pub fn incept_credential_registry(
+        &self,
+        signed_inception: &[u8],
+        issuer: &VerifiedKel,
+    ) -> Result<RegistryState, VerifyError> {
+        credential_registry::incept(self.policy, signed_inception, issuer)
+    }
+
+    /// Accept a credential's signed issuance (`iss`) message into `registry`,
+    /// authorized by the verified `issuer` log.
+    ///
+    /// # Errors
+    /// Returns the message errors of [`Self::incept_credential_registry`], and
+    /// [`VerifyError::CredentialRegistry`] if the issuance names another
+    /// registry, is not at sequence number 0, or is not sealed by the issuer.
+    pub fn issue_credential(
+        &self,
+        registry: &RegistryState,
+        signed_issuance: &[u8],
+        issuer: &VerifiedKel,
+    ) -> Result<CredentialState, VerifyError> {
+        credential_registry::issue(self.policy, registry, signed_issuance, issuer)
+    }
+
+    /// Fold a signed revocation (`rev`) message onto `credential`, authorized
+    /// by the verified `issuer` log. `credential` is unchanged; the revoked
+    /// state is returned.
+    ///
+    /// # Errors
+    /// Returns the message errors of [`Self::incept_credential_registry`], and
+    /// [`VerifyError::CredentialRegistry`] if the revocation names another
+    /// registry or credential, is out of order, does not chain to the
+    /// issuance, or is not sealed by the issuer.
+    pub fn revoke_credential(
+        &self,
+        registry: &RegistryState,
+        credential: &CredentialState,
+        signed_revocation: &[u8],
+        issuer: &VerifiedKel,
+    ) -> Result<CredentialState, VerifyError> {
+        credential_registry::revoke(self.policy, registry, credential, signed_revocation, issuer)
+    }
+
+    /// Judge one signed discovery reply (`rpy`) under the BADA rules: the signer
+    /// is the route's owner and, for a KERI 2.00 body, its named sender; the
+    /// signature verifies against the signer's historical key state; and the
+    /// reply is strictly newer than `evidence.previous`.
+    ///
+    /// An OOBI reply is [`DiscoveryVerdict::UntrustedHint`] whatever it carries.
+    /// The returned [`ReplyVersion`](keri::ReplyVersion) is the replay marker
+    /// the caller persists when it accepts the reply.
+    ///
+    /// # Errors
+    /// Returns [`VerifyError::FrameSize`], [`VerifyError::RoutedWire`], or
+    /// [`VerifyError::TrailingBytes`] if `signed_reply` is not exactly one
+    /// bounded routed message, [`VerifyError::SignatureVerificationLimitExceeded`]
+    /// if it attaches more signatures than the policy budget, and
+    /// [`VerifyError::Discovery`] with the upstream rejection otherwise.
+    pub fn judge_discovery_reply(
+        &self,
+        signed_reply: &[u8],
+        evidence: ReplyEvidence<'_>,
+    ) -> Result<DiscoveryVerdict, VerifyError> {
+        routed::judge_reply(self.policy, signed_reply, evidence)
+    }
+
+    /// Authenticate one signed `/logs` query (`qry`) against its signer's
+    /// historical key state and expose the requester and requested log.
+    ///
+    /// # Errors
+    /// Returns the framing errors of [`Self::judge_discovery_reply`], and
+    /// [`VerifyError::Discovery`] if the route is not `/logs`, the signer
+    /// state is absent or inconsistent, or the signature does not verify.
+    pub fn authenticate_logs_query(
+        &self,
+        signed_query: &[u8],
+        historical_signer: Option<&KeyStateSnapshot>,
+    ) -> Result<AuthenticatedLogsQuery, VerifyError> {
+        routed::authenticate_query(self.policy, signed_query, historical_signer)
+    }
+
+    /// Judge one signed KERI 2.00 routed request for KRAM timeliness: its
+    /// datetime lies inside the sender's lag window around `evidence.now`, is
+    /// strictly newer than `evidence.cached`, and the attached signatures
+    /// satisfy the sender's current signing threshold.
+    ///
+    /// The clock and the replay cache belong to the caller; the returned
+    /// [`KramAcceptance`] is what the caller caches when it accepts.
+    ///
+    /// # Errors
+    /// Returns the framing errors of [`Self::judge_discovery_reply`],
+    /// [`VerifyError::RequestFraming`] if the message does not name one
+    /// transferable signing sender, and [`VerifyError::Timeliness`] with the
+    /// upstream rejection otherwise.
+    pub fn judge_request_timeliness(
+        &self,
+        signed_request: &[u8],
+        evidence: TimelinessEvidence<'_>,
+    ) -> Result<KramAcceptance, VerifyError> {
+        routed::judge_timeliness(self.policy, signed_request, evidence)
+    }
+
     /// Verify `kel_stream` (either a single-AID KEL or a delegator-first multi-AID delegation
     /// chain bounded by `max_delegation_depth`) and authenticate one canonical signed `exn`
     /// message envelope against the signer's verified terminal key state (HLD §8.1).
@@ -306,8 +561,9 @@ impl Verifier {
 mod tests {
     use super::*;
     use crate::delegation::{CoordinateSlice, SealMatchVerdict, seal_matches_coordinate};
-    use crate::kel::{FrameLimitExceeded, SignatureBudgetExceeded, check_sequential_sn};
+    use crate::kel::{SignatureBudgetExceeded, check_sequential_sn};
     use crate::receipt::{WitnessThresholdVerdict, check_witness_thresholds};
+    use crate::stream_bounds::FrameLimitExceeded;
     use core::mem::needs_drop;
     use keri::{Rejection, StructuralError};
 

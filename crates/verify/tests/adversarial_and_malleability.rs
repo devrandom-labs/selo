@@ -2,9 +2,9 @@
 //!
 //! Proves:
 //! - `sn` gap, `p` mismatch, `toad` off-by-1, duplicate witness index
-//! - Real ECDSA P-256 (`Secp256r1`) low-S / high-S malleable twin `(r, n - s)` NEVER
-//!   double-counts a single witness, controller key, watcher, or envelope signature,
-//!   while legitimate hardware-enclave high-S signatures are accepted
+//! - Real ECDSA P-256 (`Secp256r1`) verification is strict low-S: the high-S malleable
+//!   twin `(r, n - s)` is rejected as a controller signature, witness signature, receipt
+//!   couple, and envelope signature, so one signer never counts twice
 //! - Trailing garbage bytes rejected across every single-frame and stream entry point
 //! - Frame, event, coalesced-signature, and cumulative verification-budget `DoS` limits
 //! - Non-adjacent forged duplicate frames rejected fail-closed
@@ -16,15 +16,19 @@ use cesr::core::indexer::code::{IndexMode, IndexedSigCode};
 use cesr::core::matter::builder::MatterBuilder;
 use cesr::core::matter::code::{DigestCode, SignatureCode, VerKeyCode};
 use cesr::core::primitives::{Cigar, Number, Siger};
-use cesr::crypto::{Ed25519, KeyPair, Secp256r1, digest, verify};
+use cesr::crypto::{
+    Ed25519, IndexedVerifyError, KeyPair, Secp256r1, SignatureError, VerificationError, digest,
+    verify,
+};
 use cesr_stream::group::{ControllerIdxSigs, NonTransReceiptCouples, WitnessIdxSigs};
 use keri::{ReceiptError, Rejection};
 use keri_codec::{
     Exn, InceptionBuilder, InteractionBuilder, RotationBuilder, Serialize, SerializedEvent,
+    SerializedReceipt,
 };
 use keri_events::acdc::SadBlock;
 use keri_events::{BasicPrefix, Digest, Receipt, Said, SigningThreshold, VerifyingKey};
-use selo_verify::{VerificationPolicy, Verifier, VerifyError, WitnessReceiptSet};
+use selo_verify::{VerificationPolicy, VerifiedEvent, Verifier, VerifyError, WitnessReceiptSet};
 
 type TestOutcome = Result<(), Box<dyn std::error::Error>>;
 
@@ -92,7 +96,7 @@ fn sign_ed(
 
 #[test]
 #[cfg_attr(miri, ignore)]
-fn p256_high_s_enclave_sig_accepted_and_controller_multisig_twin_rejected() -> TestOutcome {
+fn p256_high_s_twin_is_rejected_as_controller_and_witness_signature() -> TestOutcome {
     let verifier = Verifier::new(VerificationPolicy::standard());
     let ctrl_0 = KeyPair::<Secp256r1>::generate()?;
     let ctrl_1 = KeyPair::<Secp256r1>::generate()?;
@@ -117,21 +121,66 @@ fn p256_high_s_enclave_sig_accepted_and_controller_multisig_twin_rejected() -> T
     let sig_twin = p256_twin_siger(&sig_orig, IndexedSigCode::ECDSA256r1, 0)?;
     assert_ne!(sig_orig.raw(), sig_twin.raw());
     verify(vk0.as_matter(), single_icp.as_bytes(), &sig_orig)?;
-    verify(vk0.as_matter(), single_icp.as_bytes(), &sig_twin)?;
+    assert!(matches!(
+        verify(vk0.as_matter(), single_icp.as_bytes(), &sig_twin),
+        Err(VerificationError::Signature(SignatureError::HighS))
+    ));
 
     let wig_orig = wit_0.sign_indexed(single_icp.as_bytes(), 0, IndexMode::CurrentOnly)?;
     let wig_twin = p256_twin_siger(&wig_orig, IndexedSigCode::ECDSA256r1Crt, 0)?;
     assert_ne!(wig_orig.raw(), wig_twin.raw());
-    verify(w0_prefix.as_matter(), single_icp.as_bytes(), &wig_twin)?;
+    assert!(matches!(
+        verify(w0_prefix.as_matter(), single_icp.as_bytes(), &wig_twin),
+        Err(VerificationError::Signature(SignatureError::HighS))
+    ));
 
-    let high_s_frame = single_icp.frame_v1(
+    // The low-S originals are accepted: the twins below differ from them only in `s`.
+    let low_s_kel = verifier.verify_kel_stream(&single_icp.frame_v1(
+        &ControllerIdxSigs::from_indexed_signatures(std::slice::from_ref(&sig_orig))?,
+        Some(&WitnessIdxSigs::from_indexed_signatures(
+            std::slice::from_ref(&wig_orig),
+        )?),
+    )?)?;
+    assert_eq!(low_s_kel.events()[0].verified_witness_count(), 1);
+
+    // A high-S controller signature alone authenticates nothing.
+    let high_s_controller_frame = single_icp.frame_v1(
         &ControllerIdxSigs::from_indexed_signatures(std::slice::from_ref(&sig_twin))?,
+        Some(&WitnessIdxSigs::from_indexed_signatures(
+            std::slice::from_ref(&wig_orig),
+        )?),
+    )?;
+    let high_s_controller = verifier.verify_kel_stream(&high_s_controller_frame);
+    assert!(
+        matches!(
+            high_s_controller,
+            Err(VerifyError::Rejected(Rejection::MissingSignatures {
+                verified: 0
+            }))
+        ),
+        "{high_s_controller:?}"
+    );
+
+    // A high-S witness signature is no receipt.
+    let high_s_witness_frame = single_icp.frame_v1(
+        &ControllerIdxSigs::from_indexed_signatures(std::slice::from_ref(&sig_orig))?,
         Some(&WitnessIdxSigs::from_indexed_signatures(
             std::slice::from_ref(&wig_twin),
         )?),
     )?;
-    let single_kel = verifier.verify_kel_stream(&high_s_frame)?;
-    assert_eq!(single_kel.events()[0].verified_witness_count(), 1);
+    let high_s_witness = verifier.verify_kel_stream(&high_s_witness_frame);
+    assert!(
+        matches!(
+            high_s_witness,
+            Err(VerifyError::Rejected(
+                Rejection::InsufficientWitnessReceipts {
+                    valid: 0,
+                    required: 1
+                }
+            ))
+        ),
+        "{high_s_witness:?}"
+    );
 
     // Controller multisig kt=2: low-S + high-S twin of ctrl_0 MUST NOT satisfy kt=2.
     let multisig_icp = InceptionBuilder::new()
@@ -192,7 +241,7 @@ fn p256_malleable_twin_never_double_counts_witnesses_watchers_or_envelope() -> T
         &ControllerIdxSigs::from_indexed_signatures(std::slice::from_ref(&q_sig))?,
         Some(&WitnessIdxSigs::from_indexed_signatures(&[
             q_wig0.clone(),
-            q_wig0_twin.clone(),
+            q_wig0_twin,
         ])?),
     )?;
     assert!(matches!(
@@ -205,7 +254,6 @@ fn p256_malleable_twin_never_double_counts_witnesses_watchers_or_envelope() -> T
         ))
     ));
 
-    // Detached -B and -C twins into WitnessReceiptSet count as 1 witness, not 2.
     let q_wig1 = wit_1.sign_indexed(quorum_icp.as_bytes(), 1, IndexMode::CurrentOnly)?;
     let q_kel = verifier.verify_kel_stream(&quorum_icp.frame_v1(
         &ControllerIdxSigs::from_indexed_signatures(std::slice::from_ref(&q_sig))?,
@@ -218,33 +266,33 @@ fn p256_malleable_twin_never_double_counts_witnesses_watchers_or_envelope() -> T
 
     let rct_body =
         Receipt::new(q_aid.clone(), Number::new(0), quorum_icp.said().clone()).serialize()?;
-    let wig_twin_rct = rct_body.frame_v1(
-        None,
-        Some(&WitnessIdxSigs::from_indexed_signatures(&[
-            q_wig0,
-            q_wig0_twin,
-        ])?),
-        None,
-    )?;
-    let verified_wigs = verifier.verify_detached_receipt(q_event, &wig_twin_rct)?;
-    assert_eq!(verified_wigs.witness_indices().len(), 1);
 
     let cigar_w0 = wit_0.sign(quorum_icp.as_bytes())?;
     let cigar_watcher = watcher.sign(quorum_icp.as_bytes())?;
-    let couple_twin_rct = rct_body.frame_v1(
+    assert_p256_high_s_twin_receipts_rejected(
+        verifier, q_event, &rct_body, &q_wig0, &w0_prefix, &cigar_w0,
+    )?;
+
+    // The same witness receipting by -B and by -C still counts once toward quorum.
+    let wig_rct = rct_body.frame_v1(
+        None,
+        Some(&WitnessIdxSigs::from_indexed_signatures(
+            std::slice::from_ref(&q_wig0),
+        )?),
+        None,
+    )?;
+    let verified_wigs = verifier.verify_detached_receipt(q_event, &wig_rct)?;
+    assert_eq!(verified_wigs.witness_indices().len(), 1);
+
+    let couple_rct = rct_body.frame_v1(
         None,
         None,
         Some(&NonTransReceiptCouples::from_couples(&[
-            (w0_prefix.as_matter().clone(), cigar_w0.clone()),
-            (w0_prefix.as_matter().clone(), p256_twin_cigar(&cigar_w0)?),
-            (watcher_prefix.as_matter().clone(), cigar_watcher.clone()),
-            (
-                watcher_prefix.as_matter().clone(),
-                p256_twin_cigar(&cigar_watcher)?,
-            ),
+            (w0_prefix.as_matter().clone(), cigar_w0),
+            (watcher_prefix.as_matter().clone(), cigar_watcher),
         ])?),
     )?;
-    let verified_couples = verifier.verify_detached_receipt(q_event, &couple_twin_rct)?;
+    let verified_couples = verifier.verify_detached_receipt(q_event, &couple_rct)?;
     assert_eq!(verified_couples.witness_indices().len(), 1);
     assert_eq!(verified_couples.non_witness_endorsers().len(), 1);
 
@@ -262,6 +310,58 @@ fn p256_malleable_twin_never_double_counts_witnesses_watchers_or_envelope() -> T
     assert_p256_envelope_signature_dedup(verifier, &q_kel, &q_aid, &ctrl_0, &ctrl_1)
 }
 
+fn assert_p256_high_s_twin_receipts_rejected(
+    verifier: Verifier,
+    q_event: &VerifiedEvent,
+    rct_body: &SerializedReceipt,
+    q_wig0: &Siger<'static>,
+    w0_prefix: &BasicPrefix<'static>,
+    cigar_w0: &Cigar<'static>,
+) -> TestOutcome {
+    // A detached -B receipt carrying the high-S twin is rejected whole.
+    let wig_twin_rct = rct_body.frame_v1(
+        None,
+        Some(&WitnessIdxSigs::from_indexed_signatures(&[
+            q_wig0.clone(),
+            p256_twin_siger(q_wig0, IndexedSigCode::ECDSA256r1Crt, 0)?,
+        ])?),
+        None,
+    )?;
+    let twin_wig_receipt = verifier.verify_detached_receipt(q_event, &wig_twin_rct);
+    assert!(
+        matches!(
+            twin_wig_receipt,
+            Err(VerifyError::Receipt(ReceiptError::Signature(
+                IndexedVerifyError::Verification(VerificationError::Signature(
+                    SignatureError::HighS
+                ))
+            )))
+        ),
+        "{twin_wig_receipt:?}"
+    );
+
+    // A detached -C receipt carrying a high-S twin couple is rejected whole.
+    let couple_twin_rct = rct_body.frame_v1(
+        None,
+        None,
+        Some(&NonTransReceiptCouples::from_couples(&[
+            (w0_prefix.as_matter().clone(), cigar_w0.clone()),
+            (w0_prefix.as_matter().clone(), p256_twin_cigar(cigar_w0)?),
+        ])?),
+    )?;
+    let twin_couple_receipt = verifier.verify_detached_receipt(q_event, &couple_twin_rct);
+    assert!(
+        matches!(
+            twin_couple_receipt,
+            Err(VerifyError::CoupleSignature(VerificationError::Signature(
+                SignatureError::HighS
+            )))
+        ),
+        "{twin_couple_receipt:?}"
+    );
+    Ok(())
+}
+
 fn assert_p256_envelope_signature_dedup(
     verifier: Verifier,
     q_kel: &selo_verify::VerifiedKel,
@@ -271,7 +371,7 @@ fn assert_p256_envelope_signature_dedup(
 ) -> TestOutcome {
     // Envelope verified_signature_count with low-S + high-S twin + junk sig == 1.
     let schema = Said::from_matter(digest(DigestCode::Blake3_256, b"p256-envelope-schema")?);
-    let attrs = SadBlock::new_unchecked(alloc::borrow::Cow::Borrowed("{\"ok\":true}"));
+    let attrs = SadBlock::verbatim(alloc::borrow::Cow::Borrowed("{\"ok\":true}"));
     let exn = Exn::ipex_apply(
         q_aid,
         "2026-12-20T00:00:00.000000+00:00",
@@ -427,7 +527,7 @@ fn trailing_garbage_bytes_rejected_across_all_entry_points() -> TestOutcome {
     ));
 
     let schema = Said::from_matter(digest(DigestCode::Blake3_256, b"trail-schema")?);
-    let attrs = SadBlock::new_unchecked(alloc::borrow::Cow::Borrowed("{}"));
+    let attrs = SadBlock::verbatim(alloc::borrow::Cow::Borrowed("{}"));
     let exn = Exn::ipex_apply(
         &aid,
         "2026-12-20T00:00:00.000000+00:00",
@@ -544,9 +644,9 @@ fn unexpected_message_kind_sig_limit_and_nontransferable_precedence_rejected() -
     let icp_frame = sign_ed(&icp, &k0)?;
 
     // Coalesced signature limit (max_signatures = 1) rejects 2 adjacent shares of icp.
-    let mut custom_limits = VerificationPolicy::standard().limits();
-    custom_limits.frame.max_signatures = 1;
-    let tight_sigs = Verifier::new(VerificationPolicy::standard().with_limits(custom_limits));
+    let mut custom_limits = VerificationPolicy::standard().frame_limits();
+    custom_limits.work.max_signatures = 1;
+    let tight_sigs = Verifier::new(VerificationPolicy::standard().with_frame_limits(custom_limits));
     let mut two_copies = icp_frame.clone();
     two_copies.extend_from_slice(&icp_frame);
     assert!(matches!(
@@ -556,7 +656,7 @@ fn unexpected_message_kind_sig_limit_and_nontransferable_precedence_rejected() -
 
     // UnexpectedMessageKind: Exn embedded inside a KEL stream MUST fail closed.
     let schema = Said::from_matter(digest(DigestCode::Blake3_256, b"embed-schema")?);
-    let attrs = SadBlock::new_unchecked(alloc::borrow::Cow::Borrowed("{}"));
+    let attrs = SadBlock::verbatim(alloc::borrow::Cow::Borrowed("{}"));
     let exn = Exn::ipex_apply(
         &aid,
         "2026-12-20T00:00:00.000000+00:00",
