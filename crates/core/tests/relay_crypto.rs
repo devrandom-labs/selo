@@ -35,6 +35,8 @@ use selo_core::{
     seal_push_teaser_with_signatures, seal_relay, seal_relay_with_signatures,
 };
 use selo_verify::{VerificationPolicy, VerifiedKel, Verifier};
+use serde::Deserialize;
+use serde::de::value::{BytesDeserializer, Error as ValueError};
 
 type TestOutcome = Result<(), Box<dyn core::error::Error>>;
 
@@ -1667,6 +1669,94 @@ fn push_teaser_exact_2048_byte_bound_and_oversized_refusal() -> TestOutcome {
 
 #[test]
 #[cfg_attr(miri, ignore)]
+fn a_presigned_teaser_one_byte_over_its_bound_is_refused_before_randomness_is_drawn() -> TestOutcome
+{
+    let mut rng = DeterministicTestRng::from_tag(b"presigned-teaser-bound");
+    let sender = incept_controller(KeyAlgorithm::Ed25519, 152)?;
+    let recipient = incept_controller(KeyAlgorithm::Ed25519, 153)?;
+    let keyring = XWingEncryptionKeyring::new(make_keypair(XWingKeyPurpose::PushTeaser, 154)?);
+    let ctx = make_context(
+        &sender.aid,
+        &recipient.aid,
+        b"presigned-teaser-bound",
+        WakeClass::UserActionRequired,
+    )?;
+    let over_by_one = vec![b'B'; MAX_PUSH_TEASER_WIRE_BYTES - MIN_SEALED_WIRE_BYTES + 1];
+    let transcript = envelope_signing_transcript(
+        XWingKeyPurpose::PushTeaser,
+        &ctx,
+        keyring.active_public_key(),
+        &over_by_one,
+    )?;
+    let signature = sender
+        .custody
+        .sign_indexed(transcript.as_slice(), 0, None)?;
+
+    let refused = seal_push_teaser_with_signatures(
+        &ctx,
+        keyring.active_public_key(),
+        &[signature],
+        &over_by_one,
+        &mut rng,
+    );
+
+    assert!(matches!(
+        refused,
+        Err(RelayCryptoError::PushTeaserTooLarge {
+            wire_bytes: 2_049,
+            max_bytes: MAX_PUSH_TEASER_WIRE_BYTES
+        })
+    ));
+    assert_eq!(rng.counter, 0);
+    Ok(())
+}
+
+#[test]
+#[cfg_attr(miri, ignore)]
+fn a_presigned_envelope_one_byte_over_its_bound_is_refused_before_randomness_is_drawn()
+-> TestOutcome {
+    let mut rng = DeterministicTestRng::from_tag(b"presigned-relay-bound");
+    let sender = incept_controller(KeyAlgorithm::Ed25519, 155)?;
+    let recipient = incept_controller(KeyAlgorithm::Ed25519, 156)?;
+    let keyring = XWingEncryptionKeyring::new(make_keypair(XWingKeyPurpose::RelayEnvelope, 157)?);
+    let ctx = make_context(
+        &sender.aid,
+        &recipient.aid,
+        b"presigned-relay-bound",
+        WakeClass::BackgroundSync,
+    )?;
+    let over_by_one = vec![b'B'; HIGH_ASSURANCE_MAX_FRAME_BYTES - MIN_SEALED_WIRE_BYTES + 1];
+    let transcript = envelope_signing_transcript(
+        XWingKeyPurpose::RelayEnvelope,
+        &ctx,
+        keyring.active_public_key(),
+        &over_by_one,
+    )?;
+    let signature = sender
+        .custody
+        .sign_indexed(transcript.as_slice(), 0, None)?;
+
+    let refused = seal_relay_with_signatures(
+        &ctx,
+        keyring.active_public_key(),
+        &[signature],
+        &over_by_one,
+        &mut rng,
+    );
+
+    assert!(matches!(
+        refused,
+        Err(RelayCryptoError::RelayEnvelopeTooLarge {
+            wire_bytes: 131_073,
+            max_bytes: 131_072
+        })
+    ));
+    assert_eq!(rng.counter, 0);
+    Ok(())
+}
+
+#[test]
+#[cfg_attr(miri, ignore)]
 fn sealed_wire_from_bytes_min_and_max_bounds() {
     assert!(matches!(
         SealedPushTeaser::from_bytes(Bytes::from(vec![0u8; MIN_SEALED_WIRE_BYTES - 1])),
@@ -2037,6 +2127,19 @@ fn sealed_frames_travel_as_one_cbor_byte_string() -> TestOutcome {
         ciborium::from_reader::<SealedPushTeaser, _>(teaser_cbor.as_slice())?,
         teaser
     );
+    Ok(())
+}
+
+#[test]
+#[cfg_attr(miri, ignore)]
+fn a_decoder_that_lends_the_frame_bytes_yields_the_same_frame() -> TestOutcome {
+    let (sealed, teaser) = sealed_pair(b"lent-bytes", 150)?;
+
+    let lent_relay: BytesDeserializer<'_, ValueError> = BytesDeserializer::new(sealed.as_bytes());
+    let lent_teaser: BytesDeserializer<'_, ValueError> = BytesDeserializer::new(teaser.as_bytes());
+
+    assert_eq!(SealedRelayEnvelope::deserialize(lent_relay)?, sealed);
+    assert_eq!(SealedPushTeaser::deserialize(lent_teaser)?, teaser);
     Ok(())
 }
 
