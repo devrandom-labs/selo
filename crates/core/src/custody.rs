@@ -2,15 +2,21 @@
 //! software implementation with `zeroize`/`secrecy`/`subtle` hygiene and P-256
 //! low-$S$ signature normalization (HLD §4.2).
 
+use alloc::boxed::Box;
 use alloc::string::String;
+use alloc::vec;
 use alloc::vec::Vec;
 use cesr::core::indexer::IndexerBuilder;
-use cesr::core::indexer::code::IndexedSigCode;
+use cesr::core::indexer::code::{IndexMode, IndexedSigCode};
 use cesr::core::matter::builder::MatterBuilder;
-use cesr::core::matter::code::{DigestCode, SignatureCode, VerKeyCode};
+use cesr::core::matter::code::{DigestCode, VerKeyCode};
 use cesr::core::primitives::{Cigar, Siger};
+use cesr::crypto::{
+    KeyError, MlDsaParameterSet, SEED_LEN, Salt, SignatureAlgorithm, SigningKeyMaterial,
+    SlhDsaParameterSet, Tier,
+};
 use core::fmt;
-use ed25519_dalek::Signer as _;
+use ed25519_dalek::SigningKey as Ed25519SigningKey;
 use keri_codec::Deserialize as _;
 use keri_events::{BasicPrefix, Digest, KeriEvent, RotationEvent, VerifyingKey};
 use secrecy::{ExposeSecret, SecretBox};
@@ -31,8 +37,12 @@ const GEN_DERIVATION_DOMAIN: &[u8] = b"selo-core.software-custody.gen.v1\0";
 const TICKET_KEY_DOMAIN: &[u8] = b"selo-core.software-custody.ticket-key.v1\0";
 const TICKET_MAC_DOMAIN: &[u8] = b"selo-core.software-custody.ticket.v1\0";
 const MAX_P256_DERIVATION_ATTEMPTS: u32 = 256;
+const WIDE_SEED_DOMAIN: &[u8] = b"selo-core.software-keypair.wide-seed.v1\0";
 
 /// Supported cryptographic signature algorithms for controller and infrastructure keys.
+///
+/// Every variant delegates key derivation, CESR codes and signing to the `cesr`
+/// [`SignatureAlgorithm`] it names through [`KeyAlgorithm::signature_algorithm`].
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
 #[non_exhaustive]
 pub enum KeyAlgorithm {
@@ -40,13 +50,42 @@ pub enum KeyAlgorithm {
     Ed25519,
     /// ECDSA over NIST P-256 (`secp256r1`) with mandatory low-$S$ normalization.
     Secp256r1,
+    /// ML-DSA-65 (FIPS 204), signed hedged.
+    MlDsa65,
+    /// ML-DSA-87 (FIPS 204), signed hedged.
+    MlDsa87,
+    /// SLH-DSA-SHAKE-128s (FIPS 205), signed hedged.
+    SlhDsaShake128s,
+    /// SLH-DSA-SHAKE-192s (FIPS 205), signed hedged.
+    SlhDsaShake192s,
+    /// SLH-DSA-SHAKE-256s (FIPS 205), signed hedged.
+    SlhDsaShake256s,
 }
 
 impl KeyAlgorithm {
+    /// The `cesr` signature algorithm that derives, encodes and signs for this key algorithm.
+    #[must_use]
+    pub const fn signature_algorithm(self) -> SignatureAlgorithm {
+        match self {
+            Self::Ed25519 => SignatureAlgorithm::Ed25519,
+            Self::Secp256r1 => SignatureAlgorithm::Secp256r1,
+            Self::MlDsa65 => SignatureAlgorithm::MlDsa(MlDsaParameterSet::MlDsa65),
+            Self::MlDsa87 => SignatureAlgorithm::MlDsa(MlDsaParameterSet::MlDsa87),
+            Self::SlhDsaShake128s => SignatureAlgorithm::SlhDsa(SlhDsaParameterSet::Shake128s),
+            Self::SlhDsaShake192s => SignatureAlgorithm::SlhDsa(SlhDsaParameterSet::Shake192s),
+            Self::SlhDsaShake256s => SignatureAlgorithm::SlhDsa(SlhDsaParameterSet::Shake256s),
+        }
+    }
+
     pub(crate) const fn domain_tag(self) -> u8 {
         match self {
             Self::Ed25519 => 1,
             Self::Secp256r1 => 2,
+            Self::MlDsa65 => 3,
+            Self::MlDsa87 => 4,
+            Self::SlhDsaShake128s => 5,
+            Self::SlhDsaShake192s => 6,
+            Self::SlhDsaShake256s => 7,
         }
     }
 
@@ -54,40 +93,50 @@ impl KeyAlgorithm {
         match tag {
             1 => Some(Self::Ed25519),
             2 => Some(Self::Secp256r1),
+            3 => Some(Self::MlDsa65),
+            4 => Some(Self::MlDsa87),
+            5 => Some(Self::SlhDsaShake128s),
+            6 => Some(Self::SlhDsaShake192s),
+            7 => Some(Self::SlhDsaShake256s),
             _ => None,
         }
     }
 
     const fn verkey_code(self, transferability: KeyTransferability) -> VerKeyCode {
-        match (self, transferability) {
-            (Self::Ed25519, KeyTransferability::Transferable) => VerKeyCode::Ed25519,
-            (Self::Ed25519, KeyTransferability::NonTransferable) => VerKeyCode::Ed25519N,
-            (Self::Secp256r1, KeyTransferability::Transferable) => VerKeyCode::ECDSA256r1,
-            (Self::Secp256r1, KeyTransferability::NonTransferable) => VerKeyCode::ECDSA256r1N,
+        match transferability {
+            KeyTransferability::Transferable => self.signature_algorithm().verkey_code(),
+            KeyTransferability::NonTransferable => {
+                self.signature_algorithm().nontransferable_verkey_code()
+            }
         }
     }
 
-    const fn signature_code(self) -> SignatureCode {
+    const fn wide_dual_index_code(self) -> IndexedSigCode {
         match self {
-            Self::Ed25519 => SignatureCode::Ed25519Sig,
-            Self::Secp256r1 => SignatureCode::ECDSA256r1Sig,
+            Self::Ed25519 => IndexedSigCode::Ed25519Big,
+            Self::Secp256r1 => IndexedSigCode::ECDSA256r1Big,
+            Self::MlDsa65 => IndexedSigCode::MlDsa65Big,
+            Self::MlDsa87 => IndexedSigCode::MlDsa87Big,
+            Self::SlhDsaShake128s => IndexedSigCode::SlhDsaShake128sBig,
+            Self::SlhDsaShake192s => IndexedSigCode::SlhDsaShake192sBig,
+            Self::SlhDsaShake256s => IndexedSigCode::SlhDsaShake256sBig,
         }
     }
 
+    // keripy `Signer.sign` picks the narrow dual-index code only when the prior-next
+    // index repeats the signing index and both fit; anything else is the wide code.
     const fn indexed_sig_code(self, index: u32, ondex: Option<u32>) -> IndexedSigCode {
-        match ondex {
-            None => match self {
-                Self::Ed25519 => IndexedSigCode::Ed25519Crt.for_index(index),
-                Self::Secp256r1 => IndexedSigCode::ECDSA256r1Crt.for_index(index),
-            },
-            Some(o) if o == index && index <= 63 => match self {
-                Self::Ed25519 => IndexedSigCode::Ed25519,
-                Self::Secp256r1 => IndexedSigCode::ECDSA256r1,
-            },
-            Some(_) => match self {
-                Self::Ed25519 => IndexedSigCode::Ed25519Big,
-                Self::Secp256r1 => IndexedSigCode::ECDSA256r1Big,
-            },
+        let algorithm = self.signature_algorithm();
+        let Some(prior_next_index) = ondex else {
+            return algorithm
+                .indexed_code(IndexMode::CurrentOnly)
+                .for_index(index);
+        };
+        let narrow = algorithm.indexed_code(IndexMode::Both);
+        if prior_next_index == index && index <= narrow.max_index() {
+            narrow
+        } else {
+            self.wide_dual_index_code()
         }
     }
 }
@@ -161,6 +210,24 @@ impl SecretSeed {
             return Err(CustodyError::InvalidSeed);
         }
         Ok(Self { inner: boxed })
+    }
+
+    /// Stretch `path` under the root `salt` into a seed with one Argon2id run at `tier` cost,
+    /// byte-identical to keripy `Salter.stretch`.
+    ///
+    /// This is the only Argon2id run a custody rooted in the seed ever pays: generations
+    /// derive from the seed by keyed `BLAKE3`, and signing uses the derived keys. Along
+    /// [`crate::SaltyStretcher::derivation_path`] the seed is the key that stretch policy
+    /// holds for the algorithms whose seed is 32 bytes (`Ed25519`, `Secp256r1`, `ML-DSA`).
+    ///
+    /// # Errors
+    /// Returns [`CustodyError::Stretch`] if Argon2id fails, or [`CustodyError::InvalidSeed`]
+    /// if the stretched seed is all-zero.
+    pub fn stretch(salt: &Salt, path: &str, tier: Tier) -> Result<Self, CustodyError> {
+        let mut stretched = salt
+            .stretch(path, tier)
+            .map_err(|source| CustodyError::Stretch { source })?;
+        Self::from_bytes(&mut stretched)
     }
 
     pub(crate) fn expose(&self) -> &[u8; 32] {
@@ -483,15 +550,30 @@ pub trait RotationCustody: Signer {
 }
 
 /// In-memory software signing key pair with [`SecretSeed`] zeroization and low-$S$ P-256 signing.
+///
+/// Every algorithm is rooted in one 32-byte [`SecretSeed`]. `Ed25519`, `Secp256r1` and
+/// `ML-DSA` use it as their seed; `SLH-DSA`, whose FIPS 205 seed `SK.seed‖SK.prf‖PK.seed` is
+/// `3n` bytes, takes that many bytes of keyed-`BLAKE3` extendable output over the root, bound
+/// to the parameter set. The signing key is derived once, at construction.
 pub struct SoftwareKeyPair {
     algorithm: KeyAlgorithm,
     transferability: KeyTransferability,
     seed: SecretSeed,
+    // Boxed: `cesr` holds an SLH-DSA private key inline, and a moved pair must not leave
+    // copies of it behind on the stack.
+    signing_key: Box<SigningKeyMaterial>,
     verifying_key: VerifyingKey<'static>,
     basic_prefix: BasicPrefix<'static>,
 }
 
 impl ZeroizeOnDrop for SoftwareKeyPair {}
+
+// `cesr` rebuilds the Ed25519 signing key from its seed for every signature; that key is
+// wiped only while `ed25519-dalek/zeroize` is on. The build stops here if it is not.
+const _: fn() = || {
+    fn wiped_on_drop<T: ZeroizeOnDrop>() {}
+    wiped_on_drop::<Ed25519SigningKey>();
+};
 
 impl fmt::Debug for SoftwareKeyPair {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
@@ -507,7 +589,8 @@ impl SoftwareKeyPair {
     /// Construct a transferable software key pair from `seed`.
     ///
     /// # Errors
-    /// Returns [`CustodyError`] if `seed` is an invalid P-256 scalar or CESR encoding fails.
+    /// Returns [`CustodyError::InvalidP256Scalar`] if `seed` is not a P-256 scalar, or
+    /// [`CustodyError::KeyDerivation`] if the key or its verifying key does not build.
     pub fn from_seed(algorithm: KeyAlgorithm, seed: SecretSeed) -> Result<Self, CustodyError> {
         Self::from_seed_with_transferability(algorithm, KeyTransferability::Transferable, seed)
     }
@@ -516,28 +599,24 @@ impl SoftwareKeyPair {
     /// (`NonTransferable` yields `B...` / `1AAI...` prefixes for infrastructure `NodeAid` bootstrap).
     ///
     /// # Errors
-    /// Returns [`CustodyError`] if `seed` is an invalid P-256 scalar or CESR encoding fails.
+    /// Returns [`CustodyError::InvalidP256Scalar`] if `seed` is not a P-256 scalar, or
+    /// [`CustodyError::KeyDerivation`] if the key or its verifying key does not build.
     pub fn from_seed_with_transferability(
         algorithm: KeyAlgorithm,
         transferability: KeyTransferability,
         seed: SecretSeed,
     ) -> Result<Self, CustodyError> {
-        let public_raw = derive_public_key_bytes(algorithm, &seed)?;
-        let code = algorithm.verkey_code(transferability);
-        let verfer = MatterBuilder::new()
-            .with_code(code)
-            .with_raw(public_raw)
-            .map_err(|source| CustodyError::KeyEncoding {
-                source: source.into(),
-            })?
-            .build()
-            .map_err(|source| CustodyError::KeyEncoding { source })?;
+        let signing_key = Box::new(derive_signing_key(algorithm, &seed)?);
+        let verfer = signing_key
+            .verfer(algorithm.verkey_code(transferability))
+            .map_err(|source| CustodyError::KeyDerivation { source })?;
         let verifying_key = VerifyingKey::from_matter(verfer.clone());
         let basic_prefix = BasicPrefix::from_matter(verfer);
         Ok(Self {
             algorithm,
             transferability,
             seed,
+            signing_key,
             verifying_key,
             basic_prefix,
         })
@@ -584,24 +663,25 @@ impl SoftwareKeyPair {
         self.seed
     }
 
-    fn sign_raw(&self, payload: &[u8]) -> Result<[u8; 64], CustodyError> {
-        let key_bytes = self.seed.expose();
-        match self.algorithm {
-            KeyAlgorithm::Ed25519 => {
-                let signing_key = ed25519_dalek::SigningKey::from_bytes(key_bytes);
-                Ok(signing_key.sign(payload).to_bytes())
+    // ML-DSA and SLH-DSA sign hedged, with fresh randomness per signature: the default of
+    // FIPS 204 Algorithm 2 (`rnd`) and FIPS 205 Algorithm 22 (`opt_rand`).
+    fn sign_raw(&self, payload: &[u8]) -> Result<Vec<u8>, CustodyError> {
+        match self.signing_key.as_ref() {
+            SigningKeyMaterial::Ed25519(key) => key.sign(payload).map(|cigar| cigar.raw().to_vec()),
+            SigningKeyMaterial::Secp256k1(key) => {
+                key.sign(payload).map(|cigar| cigar.raw().to_vec())
             }
-            KeyAlgorithm::Secp256r1 => {
-                let Ok(signing_key) = p256::ecdsa::SigningKey::from_slice(key_bytes) else {
-                    return Err(CustodyError::InvalidP256Scalar);
-                };
-                let sig: p256::ecdsa::Signature = signing_key.sign(payload);
-                let normalized = sig.normalize_s().unwrap_or(sig);
-                let mut out = [0u8; 64];
-                out.copy_from_slice(&normalized.to_bytes());
-                Ok(out)
+            SigningKeyMaterial::Secp256r1(key) => {
+                key.sign(payload).map(|cigar| cigar.raw().to_vec())
             }
+            SigningKeyMaterial::MlDsa(key) => key
+                .sign(payload)
+                .map(|signature| signature.as_bytes().to_vec()),
+            SigningKeyMaterial::SlhDsa(key) => key
+                .sign(payload)
+                .map(|signature| signature.as_bytes().to_vec()),
         }
+        .map_err(|source| CustodyError::Signing { source })
     }
 }
 
@@ -631,7 +711,7 @@ impl Signer for SoftwareKeyPair {
                 .map_err(|source| CustodyError::SignatureEncoding { source })?,
         };
         let indexer = with_index
-            .with_raw(raw.to_vec())
+            .with_raw(raw)
             .map_err(|source| CustodyError::SignatureEncoding { source })?;
         Ok(Siger::new(indexer).with_verfer(self.verifying_key.as_matter().clone()))
     }
@@ -639,8 +719,8 @@ impl Signer for SoftwareKeyPair {
     fn sign_unindexed(&self, payload: &[u8]) -> Result<Cigar<'static>, Self::Error> {
         let raw = self.sign_raw(payload)?;
         MatterBuilder::new()
-            .with_code(self.algorithm.signature_code())
-            .with_raw(raw.to_vec())
+            .with_code(self.algorithm.signature_algorithm().signature_code())
+            .with_raw(raw)
             .map_err(|source| CustodyError::KeyEncoding {
                 source: source.into(),
             })?
@@ -649,27 +729,26 @@ impl Signer for SoftwareKeyPair {
     }
 }
 
-fn derive_public_key_bytes(
+fn derive_signing_key(
     algorithm: KeyAlgorithm,
     seed: &SecretSeed,
-) -> Result<Vec<u8>, CustodyError> {
-    let key_bytes = seed.expose();
-    match algorithm {
-        KeyAlgorithm::Ed25519 => {
-            let signing_key = ed25519_dalek::SigningKey::from_bytes(key_bytes);
-            Ok(signing_key.verifying_key().to_bytes().to_vec())
-        }
-        KeyAlgorithm::Secp256r1 => {
-            let Ok(signing_key) = p256::ecdsa::SigningKey::from_slice(key_bytes) else {
-                return Err(CustodyError::InvalidP256Scalar);
-            };
-            Ok(signing_key
-                .verifying_key()
-                .to_encoded_point(true)
-                .as_bytes()
-                .to_vec())
-        }
-    }
+) -> Result<SigningKeyMaterial, CustodyError> {
+    let signature_algorithm = algorithm.signature_algorithm();
+    let seed_len = signature_algorithm.seed_len();
+    let derived = if seed_len == SEED_LEN {
+        SigningKeyMaterial::from_seed(signature_algorithm, seed.expose())
+    } else {
+        let mut hasher = Zeroizing::new(blake3::Hasher::new_keyed(seed.expose()));
+        hasher.update(WIDE_SEED_DOMAIN);
+        hasher.update(&[algorithm.domain_tag()]);
+        let mut wide_seed = Zeroizing::new(vec![0u8; seed_len]);
+        Zeroizing::new(hasher.finalize_xof()).fill(&mut wide_seed);
+        SigningKeyMaterial::from_seed(signature_algorithm, &wide_seed)
+    };
+    derived.map_err(|source| match (algorithm, source) {
+        (KeyAlgorithm::Secp256r1, KeyError::InvalidSeedBytes(_)) => CustodyError::InvalidP256Scalar,
+        (_, source) => CustodyError::KeyDerivation { source },
+    })
 }
 
 enum ActiveKeySlot {
@@ -1610,11 +1689,112 @@ fn update_len_prefixed(hasher: &mut blake3::Hasher, field: &[u8]) {
 
 #[cfg(test)]
 mod tests {
-    use super::SecretSeed;
+    use super::{KeyAlgorithm, SecretSeed};
     use crate::error::CustodyError;
     use alloc::boxed::Box;
+    use cesr::core::indexer::code::IndexedSigCode;
     use secrecy::{ExposeSecret, SecretBox};
     use zeroize::Zeroize;
+
+    struct AlgorithmCodes {
+        algorithm: KeyAlgorithm,
+        wire_tag: u8,
+        current_only: IndexedSigCode,
+        wide_current_only: IndexedSigCode,
+        narrow: IndexedSigCode,
+        wide: IndexedSigCode,
+    }
+
+    const ALGORITHM_CODES: [AlgorithmCodes; 7] = [
+        AlgorithmCodes {
+            algorithm: KeyAlgorithm::Ed25519,
+            wire_tag: 1,
+            current_only: IndexedSigCode::Ed25519Crt,
+            wide_current_only: IndexedSigCode::Ed25519BigCrt,
+            narrow: IndexedSigCode::Ed25519,
+            wide: IndexedSigCode::Ed25519Big,
+        },
+        AlgorithmCodes {
+            algorithm: KeyAlgorithm::Secp256r1,
+            wire_tag: 2,
+            current_only: IndexedSigCode::ECDSA256r1Crt,
+            wide_current_only: IndexedSigCode::ECDSA256r1BigCrt,
+            narrow: IndexedSigCode::ECDSA256r1,
+            wide: IndexedSigCode::ECDSA256r1Big,
+        },
+        AlgorithmCodes {
+            algorithm: KeyAlgorithm::MlDsa65,
+            wire_tag: 3,
+            current_only: IndexedSigCode::MlDsa65Crt,
+            wide_current_only: IndexedSigCode::MlDsa65BigCrt,
+            narrow: IndexedSigCode::MlDsa65,
+            wide: IndexedSigCode::MlDsa65Big,
+        },
+        AlgorithmCodes {
+            algorithm: KeyAlgorithm::MlDsa87,
+            wire_tag: 4,
+            current_only: IndexedSigCode::MlDsa87Crt,
+            wide_current_only: IndexedSigCode::MlDsa87BigCrt,
+            narrow: IndexedSigCode::MlDsa87,
+            wide: IndexedSigCode::MlDsa87Big,
+        },
+        AlgorithmCodes {
+            algorithm: KeyAlgorithm::SlhDsaShake128s,
+            wire_tag: 5,
+            current_only: IndexedSigCode::SlhDsaShake128sCrt,
+            wide_current_only: IndexedSigCode::SlhDsaShake128sBigCrt,
+            narrow: IndexedSigCode::SlhDsaShake128s,
+            wide: IndexedSigCode::SlhDsaShake128sBig,
+        },
+        AlgorithmCodes {
+            algorithm: KeyAlgorithm::SlhDsaShake192s,
+            wire_tag: 6,
+            current_only: IndexedSigCode::SlhDsaShake192sCrt,
+            wide_current_only: IndexedSigCode::SlhDsaShake192sBigCrt,
+            narrow: IndexedSigCode::SlhDsaShake192s,
+            wide: IndexedSigCode::SlhDsaShake192sBig,
+        },
+        AlgorithmCodes {
+            algorithm: KeyAlgorithm::SlhDsaShake256s,
+            wire_tag: 7,
+            current_only: IndexedSigCode::SlhDsaShake256sCrt,
+            wide_current_only: IndexedSigCode::SlhDsaShake256sBigCrt,
+            narrow: IndexedSigCode::SlhDsaShake256s,
+            wide: IndexedSigCode::SlhDsaShake256sBig,
+        },
+    ];
+
+    #[test]
+    fn every_algorithm_picks_the_indexed_code_its_indices_need() {
+        for codes in ALGORITHM_CODES {
+            let algorithm = codes.algorithm;
+            assert_eq!(algorithm.indexed_sig_code(0, None), codes.current_only);
+            assert_eq!(algorithm.indexed_sig_code(63, None), codes.current_only);
+            assert_eq!(
+                algorithm.indexed_sig_code(64, None),
+                codes.wide_current_only
+            );
+            assert_eq!(algorithm.indexed_sig_code(0, Some(0)), codes.narrow);
+            assert_eq!(algorithm.indexed_sig_code(63, Some(63)), codes.narrow);
+            assert_eq!(algorithm.indexed_sig_code(64, Some(64)), codes.wide);
+            assert_eq!(algorithm.indexed_sig_code(1, Some(0)), codes.wide);
+            assert_eq!(algorithm.indexed_sig_code(0, Some(1)), codes.wide);
+        }
+    }
+
+    #[test]
+    fn every_algorithm_keeps_its_wire_tag() {
+        for codes in ALGORITHM_CODES {
+            assert_eq!(codes.algorithm.domain_tag(), codes.wire_tag);
+            assert_eq!(
+                KeyAlgorithm::from_domain_tag(codes.wire_tag),
+                Some(codes.algorithm)
+            );
+        }
+        for unassigned in [0, 8, u8::MAX] {
+            assert_eq!(KeyAlgorithm::from_domain_tag(unassigned), None);
+        }
+    }
 
     #[test]
     fn secret_seed_from_secret_box_and_zeroize_clears_buffer()

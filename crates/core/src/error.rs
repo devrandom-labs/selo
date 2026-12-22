@@ -8,7 +8,7 @@ use alloc::boxed::Box;
 
 use cesr::core::indexer::error::IndexerValidationError;
 use cesr::core::matter::error::MatterBuildError;
-use cesr::crypto::DigestError;
+use cesr::crypto::{DigestError, KeyError, SaltError, SignatureError};
 use cesr_stream::ParseError;
 use hpke::HpkeError;
 use keri::Rejection;
@@ -161,6 +161,27 @@ pub enum CustodyError {
         /// Underlying digest error.
         #[source]
         source: DigestError,
+    },
+    /// Stretching a root salt into a seed failed.
+    #[error("stretching the root salt into a seed failed: {source}")]
+    Stretch {
+        /// Underlying Argon2id stretch failure.
+        #[source]
+        source: SaltError,
+    },
+    /// A signing key, or its verifying key, could not be derived from a seed.
+    #[error("deriving a signing key from its seed failed: {source}")]
+    KeyDerivation {
+        /// Underlying key derivation failure.
+        #[source]
+        source: KeyError,
+    },
+    /// The signing operation itself failed.
+    #[error("signing failed: {source}")]
+    Signing {
+        /// Underlying signing failure.
+        #[source]
+        source: SignatureError,
     },
 }
 

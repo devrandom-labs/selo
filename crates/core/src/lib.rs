@@ -36,6 +36,7 @@ use subtle::ConstantTimeEq;
 
 pub use argon2::Error as Argon2Error;
 pub use base64::DecodeError as Base64DecodeError;
+pub use cesr::crypto::{Salt, SaltError, Tier};
 pub use controller::{
     AnchoredInteraction, ControllerLedger, DelegatedInception, InceptedIdentity, InceptionConfig,
     NextKeyStrategy, RotationPlan, abandon_orphaned_rotation, abandon_rotation, delegate_incept,
@@ -59,6 +60,7 @@ pub use identifiers::{
     CommandSaid, ControllerAid, DelEvidenceSaid, DeviceNodeAid, EnvelopeSaid, EventSaid,
     InfraNodeAid, RoleIdentifierError, SenderAid, SequenceNo, SequenceOverflowError,
 };
+pub use keri::{PathConvention, SaltyStretcher, StretchedKey};
 pub use pre_verified::{PreVerifiedEvent, PreVerifiedEventError};
 pub use recovery::{
     Argon2Params, DEFAULT_ARGON2_ITERATIONS, DEFAULT_ARGON2_MEMORY_KIB, DEFAULT_ARGON2_PARALLELISM,

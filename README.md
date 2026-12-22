@@ -25,7 +25,7 @@ See [`docs/high-level-design.md`](docs/high-level-design.md) for the complete ar
 | Crate | Target | Depends On | Must NOT Depend On | Role |
 | :--- | :--- | :--- | :--- | :--- |
 | **[`selo-verify`](crates/verify)** | `#![no_std]` + `alloc`, `wasm32` | `cesr-rs`, `cesr-stream`, `keri-events`, `keri-codec`, `keri-rs` | `mnesis`, `tokio`, `bombay`, `zenoh`, `axum`, `fjall`, `sqlx` | Stateless verifier for KERI 1.0 and 2.00 key event logs (Ed25519, low-S ECDSA P-256, ML-DSA, SLH-DSA): witness thresholds, delegation, superseding recovery, receipts, signed discovery replies and queries, request timeliness, credential registries bound to a verified issuer log, and ACDC most-compact SAIDs. Pinned against `keripy` golden fixtures. |
-| **[`selo-core`](crates/core)** | `#![no_std]` + `alloc`, `wasm32` | `selo-verify`, `serde` | `mnesis`, `tokio`, `bombay`, `zenoh`, `axum`, `fjall`, `sqlx` | Role-branded identifiers (`ControllerAid`, `DeviceNodeAid`, `InfraNodeAid`, `EventSaid`, `CommandSaid`, …), validated `CesrFrame`, closed `WakeClass` enum, 2-phase `PendingRotation`, `Signer` port, `BLAKE3-512` pre-rotation commitments, recovery kit, and X-Wing HPKE relay and push-teaser encryption. |
+| **[`selo-core`](crates/core)** | `#![no_std]` + `alloc`, `wasm32` | `selo-verify`, `serde` | `mnesis`, `tokio`, `bombay`, `zenoh`, `axum`, `fjall`, `sqlx` | Role-branded identifiers (`ControllerAid`, `DeviceNodeAid`, `InfraNodeAid`, `EventSaid`, `CommandSaid`, …), validated `CesrFrame`, closed `WakeClass` enum, 2-phase `PendingRotation`, `Signer` port, software custody for Ed25519, low-S ECDSA P-256, ML-DSA-65/87 and SLH-DSA-SHAKE-128s/192s/256s rooted in one 32-byte seed (optionally stretched once from a `Salt` with keripy-compatible Argon2id), `BLAKE3-512` pre-rotation commitments, recovery kit, and X-Wing HPKE relay and push-teaser encryption. |
 | **[`selo-bombay`](crates/bombay)** | `std` | `selo-core`, `selo-verify`, `bombay-rs` (`remote`) | `axum`, `fjall`, `mnesis-postgres`, `sqlx` | Bombay `MeshIdentity` / `IdentityPort` adapter, the typed request, reply, and refusal contracts of the `selo.witness`, `selo.registrar`, `selo.relay`, and `selo.watcher` actor protocols over opaque `CesrFrame`s, and the `SeloTopic` publish/subscribe contracts. |
 | **[`selo-node`](crates/node)** | `std` (binary + lib) | `selo-core`, `selo-bombay`, `bombay-rs` (`durable`, `remote`), `mnesis-{fjall,postgres}` | `axum` | Single multi-role binary (`selo-node --role witness\|registrar\|relay\|watcher\|router\|all`). |
 
@@ -59,6 +59,32 @@ use cesr::core::version::CesrVersion;
 use selo_verify::{VerificationPolicy, Verifier};
 
 let verifier = Verifier::new(VerificationPolicy::standard().with_genus(CesrVersion::V2));
+```
+
+### Software Custody (`selo-core`, `#![no_std]` + `alloc`)
+
+A root salt is stretched once, when the identity enters custody. Every later key generation derives from the stretched seed, so signing never runs Argon2id again:
+
+```rust
+use selo_core::{
+    InceptionConfig, KeyAlgorithm, PathConvention, RotationPlan, Salt, SaltyStretcher,
+    SecretSeed, SoftwareCustody, Tier, incept,
+};
+
+let salt = Salt::generate()?;
+// The keripy path of the first key; `SaltyStretcher` holds the same key at this path.
+let path = SaltyStretcher::new(Salt::generate()?, Tier::Low, PathConvention::Keripy)
+    .derivation_path(0, 0);
+let seed = SecretSeed::stretch(&salt, &path, Tier::Low)?;
+
+let custody = SoftwareCustody::from_seed(KeyAlgorithm::Ed25519, seed)?;
+let identity = incept(&custody, &InceptionConfig::from_custody(&custody)?)?;
+```
+
+The key a rotation commits to may use another algorithm, so an Ed25519 identifier rotates into `KeyAlgorithm::MlDsa65`, `MlDsa87`, or an `SlhDsaShake*` key and keeps its AID:
+
+```rust
+let plan = RotationPlan::new(command_id, KeyAlgorithm::MlDsa65);
 ```
 
 ### Multi-Role Infrastructure Binary (`selo-node`)
