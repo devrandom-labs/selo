@@ -33,9 +33,11 @@ use sha2::Sha512;
 use subtle::{Choice, ConstantTimeEq};
 use zeroize::{Zeroize, ZeroizeOnDrop, Zeroizing};
 
-use crate::custody::{KeyAlgorithm, KeyTransferability, SecretSeed, SoftwareKeyPair};
 use crate::error::RecoveryError;
 use crate::identifiers::ControllerAid;
+use crate::key_algorithm::{KeyAlgorithm, KeyTransferability};
+use crate::secret_seed::SecretSeed;
+use crate::software_key_pair::SoftwareKeyPair;
 use crate::{
     CommitmentMatch, parse_blake3_512_digest_qb64, parse_identifier_qb64,
     verify_pre_rotation_commitment,
@@ -1697,7 +1699,7 @@ mod tests {
     use hpke::rand_core::{TryCryptoRng, TryRng};
 
     use super::*;
-    use crate::custody::SoftwareCustody;
+    use crate::software_custody::SoftwareCustody;
     use crate::{InceptionConfig, incept};
 
     struct DeterministicRng {

@@ -17,12 +17,16 @@ mod error;
 mod event_framing;
 mod frame;
 mod identifiers;
+mod key_algorithm;
 mod pre_verified;
 mod recovery;
 mod relay_crypto;
 mod rotation;
 mod sealed_inner;
 mod sealed_wire;
+mod secret_seed;
+mod software_custody;
+mod software_key_pair;
 mod sole_signer;
 mod xwing_keyring;
 mod xwing_keys;
@@ -43,10 +47,9 @@ pub use controller::{
     finalize_rotation, incept, interact, prepare_rotation,
 };
 pub use custody::{
-    AbandonOrder, AbandonReceipt, CustodyPhase, KeyAlgorithm, KeyTransferability, PromotionOrder,
-    PromotionReceipt, PromotionTicket, RotationCustody, SecretSeed, SignStagedOrder, Signer,
-    SoftwareCustody, SoftwareCustodyCheckpoint, SoftwareKeyPair, StageRotationOrder,
-    StagedAbandonTarget, StagedKeyMaterial,
+    AbandonOrder, AbandonReceipt, CustodyPhase, PromotionOrder, PromotionReceipt, PromotionTicket,
+    RotationCustody, SignStagedOrder, Signer, StageRotationOrder, StagedAbandonTarget,
+    StagedKeyMaterial,
 };
 pub use envelope_context::EnvelopeContext;
 pub use error::{
@@ -61,6 +64,7 @@ pub use identifiers::{
     InfraNodeAid, RoleIdentifierError, SenderAid, SequenceNo, SequenceOverflowError,
 };
 pub use keri::{PathConvention, SaltyStretcher, StretchedKey};
+pub use key_algorithm::{KeyAlgorithm, KeyTransferability};
 pub use pre_verified::{PreVerifiedEvent, PreVerifiedEventError};
 pub use recovery::{
     Argon2Params, DEFAULT_ARGON2_ITERATIONS, DEFAULT_ARGON2_MEMORY_KIB, DEFAULT_ARGON2_PARALLELISM,
@@ -89,6 +93,9 @@ pub use sealed_wire::{
     MAX_PUSH_TEASER_WIRE_BYTES, MIN_SEALED_WIRE_BYTES, SealedPushTeaser, SealedRelayEnvelope,
 };
 pub use secrecy::{ExposeSecret, SecretBox};
+pub use secret_seed::SecretSeed;
+pub use software_custody::{SoftwareCustody, SoftwareCustodyCheckpoint};
+pub use software_key_pair::SoftwareKeyPair;
 pub use xwing_keyring::{
     DecryptionKeySlot, RetirePreviousOutcome, XWingEncryptionKeyring, XWingKeySlot,
 };

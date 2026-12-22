@@ -17,14 +17,15 @@ use keri_events::{
 use selo_verify::VerifiedKel;
 
 use crate::custody::{
-    AbandonOrder, AbandonReceipt, KeyAlgorithm, PromotionOrder, RotationCustody, SignStagedOrder,
-    Signer, StageRotationOrder, StagedAbandonTarget, StagedKeyMaterial,
+    AbandonOrder, AbandonReceipt, PromotionOrder, RotationCustody, SignStagedOrder, Signer,
+    StageRotationOrder, StagedAbandonTarget, StagedKeyMaterial,
 };
 use crate::error::{ControllerError, RotationTransitionError};
 use crate::event_framing::{frame_with_single_sig, sign_and_frame_event};
 use crate::identifiers::{
     ControllerAid, DeviceNodeAid, EventSaid, SequenceNo, SequenceOverflowError,
 };
+use crate::key_algorithm::KeyAlgorithm;
 use crate::rotation::{
     FinalizedRotation, KelCommitProof, LastPromotedRotation, PendingRotation, PrepareOutcome,
     RotationCommandId, RotationKind, RotationLedger, RotationPhase,

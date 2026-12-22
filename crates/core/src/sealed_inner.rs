@@ -162,7 +162,10 @@ mod tests {
     use alloc::vec;
 
     use super::*;
-    use crate::custody::{KeyAlgorithm, SecretSeed, Signer, SoftwareKeyPair};
+    use crate::custody::Signer;
+    use crate::key_algorithm::KeyAlgorithm;
+    use crate::secret_seed::SecretSeed;
+    use crate::software_key_pair::SoftwareKeyPair;
 
     #[test]
     fn parse_inner_payload_rejects_malformed_headers() {

@@ -695,7 +695,7 @@ mod tests {
     use alloc::boxed::Box;
 
     use super::*;
-    use crate::custody::SecretSeed;
+    use crate::secret_seed::SecretSeed;
     use crate::xwing_keyring::{RetirePreviousOutcome, XWingKeySlot};
     use crate::xwing_keys::{XWingKeyId, XWingKeyPair};
 

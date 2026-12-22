@@ -17,8 +17,8 @@ use subtle::{Choice, ConstantTimeEq};
 use x25519_dalek::{PublicKey as X25519PublicKey, StaticSecret as X25519StaticSecret};
 use zeroize::{Zeroize, ZeroizeOnDrop, Zeroizing};
 
-use crate::custody::SecretSeed;
 use crate::error::RelayCryptoError;
+use crate::secret_seed::SecretSeed;
 
 /// Exact serialized byte length of an RFC X-Wing (`ML-KEM-768 + X25519`) public key.
 pub const XWING_PUBLIC_KEY_BYTES: usize = 1_216;
