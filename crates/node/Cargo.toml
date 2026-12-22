@@ -15,8 +15,12 @@ bombay = { workspace = true, features = ["durable", "remote"] }
 mnesis = { workspace = true }
 mnesis-store = { workspace = true }
 mnesis-fjall = { workspace = true }
-mnesis-postgres = { workspace = true }
+mnesis-postgres = { workspace = true, optional = true }
 thiserror = { workspace = true, features = ["std"] }
+
+[features]
+# The Postgres event store, for deployments that run one.
+postgres = ["dep:mnesis-postgres"]
 
 [lints]
 workspace = true
