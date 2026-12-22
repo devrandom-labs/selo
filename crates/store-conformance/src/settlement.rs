@@ -41,6 +41,9 @@ pub enum ConformanceError {
     /// A sample limit is out of bounds.
     #[error("a sample limit is out of bounds")]
     SampleLimit(#[from] WireBoundError),
+    /// A sample quota is zero.
+    #[error("a sample quota is zero")]
+    SampleQuota,
 }
 
 /// A rejected operation: the operation handed back, and why it was rejected.

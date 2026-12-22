@@ -2,9 +2,10 @@
 //!
 //! A law is one async function over a store contract of `selo-actors`. It runs the
 //! operations of one scenario on a fresh store and asserts the exact outcome of each. A
-//! backend proves itself by handing every law a fresh store: [`receipt_store_laws!`] stamps
-//! one test per law from a [`StoreFixture`].
+//! backend proves itself by handing every law a fresh store: [`receipt_store_laws!`] and
+//! [`escrow_store_laws!`] stamp one test per law from a [`StoreFixture`].
 
+pub mod escrow_store_laws;
 pub mod receipt_store_laws;
 mod samples;
 mod settlement;
@@ -12,6 +13,7 @@ mod settlement;
 use std::error::Error;
 use std::future::Future;
 
+pub use escrow_store_laws::escrow_law_limits;
 pub use samples::{controller, event_said, frame};
 pub use settlement::{ConformanceError, Refused, completed, rejected};
 
@@ -64,6 +66,28 @@ macro_rules! receipt_store_laws {
             supersession_naming_an_unrecorded_event_is_refused,
             range_is_ascending_bounded_and_scoped_to_its_subject,
             positions_order_numerically_up_to_the_largest_sequence_number,
+        }
+    };
+}
+
+/// Stamp one `#[tokio::test]` for each law of an escrow store, each on the fresh
+/// [`StoreFixture`] the future `$fresh` resolves to.
+///
+/// The store must be built with [`escrow_law_limits`].
+#[macro_export]
+macro_rules! escrow_store_laws {
+    ($fresh:expr) => {
+        $crate::law_tests! {
+            escrow_store_laws, $fresh;
+            parked_event_is_read_back_under_its_awaited_controller,
+            replayed_parking_keeps_the_first_and_spends_no_quota,
+            controller_quota_refuses_the_next_event_and_hands_it_back,
+            full_escrow_refuses_a_controller_under_its_quota,
+            parked_events_read_by_ascending_sequence_number_then_said,
+            released_event_is_gone_and_returns_its_quota,
+            eviction_removes_exactly_the_events_parked_for_their_time_to_live,
+            one_eviction_counts_every_expired_event_of_every_controller,
+            replayed_parking_keeps_the_first_parked_time,
         }
     };
 }

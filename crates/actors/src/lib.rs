@@ -6,9 +6,17 @@
 //! an actor names what it asks for and the node binds the backend that answers. This crate
 //! holds the contracts and the in-memory backends; the durable backends live in the node.
 
+mod escrow_store;
 mod in_memory_table;
 mod receipt_store;
 mod store_fault;
+mod store_instant;
+
+pub use escrow_store::{
+    EscrowEviction, EscrowLimits, EscrowParkRefusal, EscrowParking, EscrowRelease, EscrowSlot,
+    EscrowStore, EscrowTableCall, EvictExpired, InMemoryEscrowStore, InMemoryEscrowTable,
+    ParkEvent, ParkedEvent, ParkedEvents, ReadParked, ReleaseParked,
+};
 
 pub use receipt_store::{
     InMemoryReceiptStore, InMemoryReceiptTable, PlaceReceipt, ReadReceipt, ReadReceiptRange,
@@ -17,3 +25,4 @@ pub use receipt_store::{
     RecordedReceipt, SupersedeReceipt,
 };
 pub use store_fault::StoreFault;
+pub use store_instant::StoreInstant;

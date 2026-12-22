@@ -1,8 +1,9 @@
 //! The in-memory receipt store, held to the receipt-store laws on a running `App`, and the
 //! refusals only this backend gives: a store whose table actor retired.
 
+mod table_app;
+
 use std::error::Error;
-use std::future::Future;
 
 use bombay::ShutdownError;
 use bombay::prelude::*;
@@ -12,36 +13,9 @@ use selo_actors::{
 };
 use selo_core::SequenceNo;
 use selo_store_conformance::{StoreFixture, controller, event_said, frame, rejected};
+use table_app::{RunningTable, TableNotRegistered};
 
 type TestOutcome = Result<(), Box<dyn Error>>;
-
-/// The table actor's endpoint was not there to project.
-#[derive(Debug, thiserror::Error)]
-#[error("the receipt table was not registered as a single actor")]
-struct TableNotRegistered;
-
-/// A receipt store and the application that runs its table.
-struct RunningTable<Retire> {
-    store: InMemoryReceiptStore,
-    retire: Retire,
-}
-
-impl<Retire, Retiring> StoreFixture for RunningTable<Retire>
-where
-    Retire: FnOnce() -> Retiring,
-    Retiring: Future<Output = Result<(), ShutdownError>>,
-{
-    type Store = InMemoryReceiptStore;
-    type Failure = ShutdownError;
-
-    fn store(&mut self) -> &mut InMemoryReceiptStore {
-        &mut self.store
-    }
-
-    fn retire(self) -> impl Future<Output = Result<(), ShutdownError>> {
-        (self.retire)()
-    }
-}
 
 async fn running_table()
 -> Result<impl StoreFixture<Store = InMemoryReceiptStore, Failure = ShutdownError>, Box<dyn Error>>
