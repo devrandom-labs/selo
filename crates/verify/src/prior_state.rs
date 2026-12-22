@@ -255,13 +255,11 @@ fn judge_authenticated_pair(
     };
     let verdict = match contest_standing(prior, first.frame.event(), second.frame.event())? {
         ContestStanding::Same => SameSnFrameVerdict::Consistent,
-        ContestStanding::Supersedes => superseding_verdict(prior, second, ServedFrameSlot::Second),
+        ContestStanding::Supersedes => superseding_verdict(second, ServedFrameSlot::Second),
         ContestStanding::NeedsDelegationEvidence => SameSnFrameVerdict::DelegationEvidenceRequired,
         ContestStanding::Conflicts => {
             match contest_standing(prior, second.frame.event(), first.frame.event())? {
-                ContestStanding::Supersedes => {
-                    superseding_verdict(prior, first, ServedFrameSlot::First)
-                }
+                ContestStanding::Supersedes => superseding_verdict(first, ServedFrameSlot::First),
                 ContestStanding::NeedsDelegationEvidence => {
                     SameSnFrameVerdict::DelegationEvidenceRequired
                 }
@@ -275,16 +273,13 @@ fn judge_authenticated_pair(
 /// Verdict for `winner`, served in `slot`, superseding the other frame.
 ///
 /// A delegated rotation is authoritative only once its delegator seals it, and
-/// `prior` holds no delegator log. On a delegated state such a rotation is
-/// therefore never named the superseding frame here.
+/// no delegator log is at hand here, so such a rotation is never named the
+/// superseding frame.
 fn superseding_verdict(
-    prior: &KeyStateSnapshot,
     winner: &ControllerAuthenticatedFrame,
     slot: ServedFrameSlot,
 ) -> SameSnFrameVerdict {
-    let unanchored_delegated_rotation = prior.view().delegator().is_some()
-        && matches!(winner.frame.event(), KeriEvent::DelegatedRotation(_));
-    if unanchored_delegated_rotation {
+    if matches!(winner.frame.event(), KeriEvent::DelegatedRotation(_)) {
         SameSnFrameVerdict::DelegationEvidenceRequired
     } else {
         SameSnFrameVerdict::Supersedes { superseding: slot }

@@ -11,8 +11,8 @@ use kel_fixtures::{
     inception, interaction, parse_frame, rotation, sign_frame, sign_frame_at_indices, stream,
 };
 use keri::{DelegationError, KeyStateSnapshot, Rejection, StructuralError};
-use keri_codec::{ParsedFrameError, SerializedEvent};
-use keri_events::{Identifier, MessageType, Said};
+use keri_codec::{ParsedFrameError, RotationBuilder, SerializedEvent};
+use keri_events::{Digest, Identifier, MessageType, Said, SigningThreshold, ThresholdBitmaskError};
 use selo_verify::{SameSnFrameVerdict, ServedFrameSlot, VerificationPolicy, Verifier, VerifyError};
 
 type TestOutcome = Result<(), FixtureError>;
@@ -155,6 +155,84 @@ fn rotation_revealing_an_uncommitted_key_is_rejected() -> TestOutcome {
             ))
         ),
         "{outcome:?}"
+    );
+    Ok(())
+}
+
+/// A rotation of `head` that reveals its committed next key and commits to `after`
+/// under `next_threshold`.
+fn rotation_committing_under(
+    head: &AcceptedHead,
+    next_keys: Vec<Digest<'static>>,
+    next_threshold: SigningThreshold,
+) -> Result<SerializedEvent, FixtureError> {
+    Ok(RotationBuilder::new()
+        .prefix(head.aid.clone())
+        .prior_event_said(head.head_said.clone())
+        .keys(vec![head.next.verifying.clone()])
+        .prior_witnesses(vec![])
+        .sn(1)
+        .threshold(SigningThreshold::Simple(1))
+        .next_keys(next_keys)
+        .next_threshold(next_threshold)
+        .build()?)
+}
+
+#[test]
+fn rotation_committing_to_more_next_keys_than_a_threshold_can_index_is_rejected() -> TestOutcome {
+    let head = accepted_inception(SignatureAlgorithm::Ed25519)?;
+    let after = ed25519_key(0x33)?;
+    let rot = rotation_committing_under(
+        &head,
+        vec![after.commitment.clone(); 129],
+        SigningThreshold::Simple(1),
+    )?;
+    let frame = parse_frame(&sign_frame(&rot, &head.next)?)?;
+
+    let outcome = verifier().verify_against_prior_key_state(&head.snapshot, &frame);
+
+    assert!(
+        matches!(
+            outcome,
+            Err(VerifyError::Rejected(Rejection::SignerCapacity(
+                ThresholdBitmaskError::CapacityExceeded { count: 129 }
+            )))
+        ),
+        "{outcome:?}"
+    );
+    Ok(())
+}
+
+#[test]
+fn rotation_committing_to_as_many_next_keys_as_a_threshold_can_index_authenticates() -> TestOutcome
+{
+    let head = accepted_inception(SignatureAlgorithm::Ed25519)?;
+    let after = ed25519_key(0x33)?;
+    let rot = rotation_committing_under(
+        &head,
+        vec![after.commitment.clone(); 128],
+        SigningThreshold::Simple(1),
+    )?;
+    let frame = parse_frame(&sign_frame(&rot, &head.next)?)?;
+
+    let authenticated = verifier().verify_against_prior_key_state(&head.snapshot, &frame)?;
+
+    assert_eq!(authenticated.coordinate().said(), rot.said());
+    Ok(())
+}
+
+#[test]
+fn rotation_abandoning_the_identifier_authenticates_against_prior_state() -> TestOutcome {
+    let head = accepted_inception(SignatureAlgorithm::Ed25519)?;
+    let rot = rotation_committing_under(&head, vec![], SigningThreshold::Simple(0))?;
+    let frame = parse_frame(&sign_frame(&rot, &head.next)?)?;
+
+    let authenticated = verifier().verify_against_prior_key_state(&head.snapshot, &frame)?;
+
+    assert_eq!(authenticated.coordinate().said(), rot.said());
+    assert_eq!(
+        authenticated.frame().event().message_type(),
+        MessageType::Rot
     );
     Ok(())
 }
