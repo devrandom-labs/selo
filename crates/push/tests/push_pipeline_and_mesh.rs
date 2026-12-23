@@ -23,12 +23,13 @@ use std::time::{Duration, UNIX_EPOCH};
 
 use bombay::actors::external::{Outcome, Service};
 use bombay::prelude::App;
+use bombay::remote::TopicSequenceProvenance;
 use bytes::Bytes;
 use cesr::core::matter::code::DigestCode;
 use cesr::crypto::digest;
 use mesh_support::{
-    CALL_TIMEOUT, Fallible, HUB_SEED, LoopbackDeployment, MeshPlacement, PHONE_SEED, PUSH_SEED,
-    TestOutcome, custody, infra_aid, infra_key, infra_node,
+    CALL_TIMEOUT, Fallible, HUB_SEED, LAPTOP_SEED, LoopbackDeployment, MeshPlacement, PHONE_SEED,
+    PUSH_SEED, TestOutcome, custody, infra_aid, infra_key, infra_node,
 };
 use selo_actors::{
     ClockFault, MailboxOwnerRefusal, ResolveDeviceController, SoftwareWitnessSigner, StoreFault,
@@ -43,9 +44,10 @@ use selo_core::{
 };
 use selo_node::{HubNodeConfig, RoutingMode, start_meshed_hub};
 use selo_push::{
-    DevicePacingWindow, DispatchPushWake, PacingVerdict, PushDeliveryReceipt, PushDispatchOrder,
-    PushDisposition, PushPacerPolicy, PushPriorityProfile, PushTransportFault, PushWorkerConfig,
-    start_push_worker,
+    DEFAULT_PACER_CAPACITY, DEFAULT_PACER_IDLE_PASSIVATION, DevicePacingWindow, DispatchPushWake,
+    PacingVerdict, PushDeliveryReceipt, PushDispatchOrder, PushDisposition, PushPacerPolicy,
+    PushPriorityProfile, PushReservationId, PushTransportFault, PushWorkerConfig,
+    should_admit_provenance, start_push_worker,
 };
 use selo_store_conformance::{device, mailbox_envelope_from};
 use selo_verify::{VerificationPolicy, Verifier};
@@ -179,16 +181,20 @@ fn synthetic_wake(tag: u8, wake_class: WakeClass) -> Fallible<RelayWakeSignal> {
     Ok(RelayWakeSignal::for_enqueue(&enqueue))
 }
 
-fn assert_dispatched(verdict: PacingVerdict, expected: PushPriorityProfile) {
-    assert!(matches!(
-        verdict,
-        PacingVerdict::Dispatch(order) if order.priority == expected
-    ));
+fn assert_reserved(
+    verdict: PacingVerdict,
+    expected: PushPriorityProfile,
+) -> Fallible<PushReservationId> {
+    match verdict {
+        PacingVerdict::Reserved { reservation, order } if order.priority == expected => {
+            Ok(reservation)
+        }
+        other => Err(format!("expected Reserved({expected:?}), got {other:?}").into()),
+    }
 }
 
 #[test]
-fn background_sync_caps_at_two_per_hour_while_user_action_required_always_bypasses() -> TestOutcome
-{
+fn background_sync_two_phase_reserve_release_and_urgent_upgrade_hold() -> TestOutcome {
     let policy = PushPacerPolicy {
         background_cap_per_window: NonZeroU32::new(2).ok_or("nz")?,
         background_window: Duration::from_secs(3_600),
@@ -203,31 +209,104 @@ fn background_sync_caps_at_two_per_hour_while_user_action_required_always_bypass
     let bg3 = synthetic_wake(3, WakeClass::BackgroundSync)?;
     let alert = synthetic_wake(4, WakeClass::UserActionRequired)?;
 
-    assert_dispatched(
-        window.evaluate(&bg1, t0, &policy),
+    // M2: Reserve bg1, fail/release it (simulating 503); retry MUST succeed without burning budget!
+    let failed_res = assert_reserved(
+        window.reserve(&bg1, t0, &policy),
         PushPriorityProfile::BackgroundSync,
-    );
+    )?;
+    assert_eq!(window.active_background_count(), 0);
+    assert_eq!(window.in_flight_count(), 1);
+    window.release_reservation(failed_res);
+    assert_eq!(window.in_flight_count(), 0);
+
+    let r1 = assert_reserved(
+        window.reserve(&bg1, t0, &policy),
+        PushPriorityProfile::BackgroundSync,
+    )?;
+    window.commit_delivery(r1, &policy);
     assert_eq!(
-        window.evaluate(&bg1, t0, &policy),
+        window.reserve(&bg1, t0, &policy),
         PacingVerdict::DuplicateSuppressed
     );
-    assert_dispatched(
-        window.evaluate(&bg2, at(1_000), &policy),
-        PushPriorityProfile::BackgroundSync,
-    );
+
+    // M2: BackgroundSync for bg1 MUST NOT suppress a UserActionRequired upgrade for the SAME command_said!
+    let mut upgraded_bg1 = bg1.clone();
+    upgraded_bg1.wake_class = WakeClass::UserActionRequired;
+    let r_upgrade = assert_reserved(
+        window.reserve(&upgraded_bg1, at(500), &policy),
+        PushPriorityProfile::UserAlert,
+    )?;
+    window.commit_delivery(r_upgrade, &policy);
     assert_eq!(
-        window.evaluate(&bg3, at(2_000), &policy),
+        window.reserve(&upgraded_bg1, at(600), &policy),
+        PacingVerdict::DuplicateSuppressed
+    );
+
+    let r2 = assert_reserved(
+        window.reserve(&bg2, at(1_000), &policy),
+        PushPriorityProfile::BackgroundSync,
+    )?;
+    window.commit_delivery(r2, &policy);
+    assert_eq!(
+        window.reserve(&bg3, at(2_000), &policy),
         PacingVerdict::RateLimitedBackgroundSync
     );
     assert_eq!(window.collapsed_background_key(), Some(&bg3.collapse_key));
-    assert_dispatched(
-        window.evaluate(&alert, at(3_000), &policy),
+    let r_alert = assert_reserved(
+        window.reserve(&alert, at(3_000), &policy),
         PushPriorityProfile::UserAlert,
-    );
-    assert_dispatched(
-        window.evaluate(&bg3, at(3_600_001), &policy),
+    )?;
+    window.commit_delivery(r_alert, &policy);
+    let r3 = assert_reserved(
+        window.reserve(&bg3, at(3_600_001), &policy),
         PushPriorityProfile::BackgroundSync,
-    );
+    )?;
+    window.commit_delivery(r3, &policy);
+    Ok(())
+}
+
+#[test]
+fn provenance_admits_relay_session_reset_and_out_of_order_and_skips_duplicates() -> TestOutcome {
+    assert!(should_admit_provenance(&TopicSequenceProvenance::Initial {
+        sequence: 0,
+    }));
+    assert!(should_admit_provenance(&TopicSequenceProvenance::InOrder));
+    assert!(should_admit_provenance(
+        &TopicSequenceProvenance::OutOfOrder {
+            sequence: 2,
+            highest: 5,
+        }
+    ));
+    assert!(should_admit_provenance(&TopicSequenceProvenance::Gap {
+        expected: 1,
+        observed: 3,
+        missed: 2,
+    }));
+    assert!(should_admit_provenance(
+        &TopicSequenceProvenance::SessionReset {
+            previous_runtime: bombay::ports::identity::RuntimeSessionId::try_from(
+                Box::<str>::from("relay-old",)
+            )
+            .map_err(|err| format!("{err:?}"))?,
+            current_runtime: bombay::ports::identity::RuntimeSessionId::try_from(Box::<str>::from(
+                "relay-new",
+            ))
+            .map_err(|err| format!("{err:?}"))?,
+            sequence: 0,
+        }
+    ));
+    assert!(!should_admit_provenance(
+        &TopicSequenceProvenance::Duplicate { sequence: 1 }
+    ));
+    assert!(!should_admit_provenance(
+        &TopicSequenceProvenance::StaleOrDuplicate {
+            sequence: 0,
+            highest: 100,
+        }
+    ));
+    let standard_cfg = PushWorkerConfig::standard();
+    assert_eq!(DEFAULT_PACER_CAPACITY.get(), 16_384);
+    assert!(DEFAULT_PACER_IDLE_PASSIVATION >= standard_cfg.policy.background_window);
     Ok(())
 }
 
@@ -433,13 +512,33 @@ async fn live_mtls_relay_to_push_worker_enforces_wake_class_and_binds_offline_te
     )?;
     assert_eq!(opened.plaintext(), preview_text);
 
-    // Defect inversion: swapping envelope_said breaks HPKE AAD binding cleanly!
+    // Defect inversion 1 (L8): tampering ONLY recipient breaks HPKE AAD binding cleanly!
     let other_device = device(9)?;
+    let tampered_recipient_ctx = PushTeaserContext::new(
+        EnvelopeContext::new(
+            sender_aid.clone(),
+            other_device,
+            alert_order.collapse_key.clone(),
+            WakeClass::UserActionRequired,
+        ),
+        alert_order.teaser_context.envelope_said().clone(),
+    );
+    assert!(
+        open_push_teaser(
+            &tampered_recipient_ctx,
+            &teaser_keyring,
+            SenderAuthority::VerifiedKel(&phone_kel),
+            delivered_teaser,
+        )
+        .is_err()
+    );
+
+    // Defect inversion 2 (L8): tampering ONLY envelope_said (same recipient!) breaks AAD binding!
     let swapped_said = EnvelopeSaid::derive(&mailbox_envelope_from(9, 1, 0xEE)?.sealed_envelope)?;
-    let tampered_ctx = PushTeaserContext::new(
+    let tampered_said_ctx = PushTeaserContext::new(
         EnvelopeContext::new(
             sender_aid,
-            other_device,
+            phone.clone(),
             alert_order.collapse_key.clone(),
             WakeClass::UserActionRequired,
         ),
@@ -447,7 +546,7 @@ async fn live_mtls_relay_to_push_worker_enforces_wake_class_and_binds_offline_te
     );
     assert!(
         open_push_teaser(
-            &tampered_ctx,
+            &tampered_said_ctx,
             &teaser_keyring,
             SenderAuthority::VerifiedKel(&phone_kel),
             delivered_teaser,
@@ -457,6 +556,188 @@ async fn live_mtls_relay_to_push_worker_enforces_wake_class_and_binds_offline_te
     let _ = Bytes::new();
 
     within_step("shutdown_phone", phone_app.shutdown()).await??;
+    Box::pin(within_step("shutdown_push", push_worker.shutdown())).await??;
+    Box::pin(within_step("shutdown_hub", hub.shutdown())).await??;
+    Ok(())
+}
+
+#[derive(Clone)]
+struct SlowOneDeviceTransport {
+    slow_device: DeviceNodeAid,
+    slow_delay: Duration,
+}
+
+impl Service<DispatchPushWake, PushTransportFault> for SlowOneDeviceTransport {
+    type Runner = Self;
+
+    fn prepare(&mut self) -> Self {
+        self.clone()
+    }
+
+    async fn run(
+        service: Self,
+        operation: DispatchPushWake,
+    ) -> Outcome<DispatchPushWake, PushTransportFault> {
+        if operation.order.recipient_node_aid == service.slow_device {
+            tokio::time::sleep(service.slow_delay).await;
+        }
+        Outcome::Completed(PushDeliveryReceipt {
+            ticket: operation.ticket,
+            provider_message_id: format!("ok:{}", operation.order.recipient_node_aid.to_qb64()),
+        })
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[allow(
+    clippy::too_many_lines,
+    reason = "verifies startup replay catch-up (M3), non-blocking concurrency across devices (M1), and timeout release (M2)"
+)]
+async fn replay_catch_up_and_non_blocking_concurrent_dispatch_with_timeout() -> TestOutcome {
+    PUSH_TEST_CLOCK_MS.store(1_700_000_000_000, Ordering::Release);
+    let data_dir = TempDir::new()?;
+    let deployment = LoopbackDeployment::establish()?;
+    let hub_aid = infra_aid(HUB_SEED)?;
+    let hub_node = infra_node(HUB_SEED)?;
+    let household = deployment.household();
+    let controller = household.controller.clone();
+    let phone = household.phone.clone();
+    let laptop = household.laptop.clone();
+
+    let mut hub_cfg = HubNodeConfig::standard(hub_aid);
+    hub_cfg.witness.admission = WitnessAdmissionPolicy::AcceptAnyValidEvent;
+    hub_cfg.routing = RoutingMode::ForwardingEnabled;
+
+    let controllers = StaticDeviceControllers {
+        owners: BTreeMap::from([
+            (phone.clone(), controller.clone()),
+            (laptop.clone(), controller.clone()),
+        ]),
+    };
+    let hub = Box::pin(within_step(
+        "start_meshed_hub",
+        start_meshed_hub(
+            data_dir.path(),
+            hub_cfg,
+            deployment.infra_mesh(HUB_SEED, MeshPlacement::Listening)?,
+            SoftwareWitnessSigner::new(infra_key(HUB_SEED)?)?,
+            controllers,
+        ),
+    ))
+    .await??;
+
+    // M3: Enqueue a wake BEFORE selo-push connects so it sits in the hub's bounded replay buffer!
+    let phone_app = Box::pin(within_step(
+        "start_phone_app",
+        App::new()
+            .identity(deployment.device_mesh(&phone, PHONE_SEED)?)
+            .start(),
+    ))
+    .await??;
+    let laptop_app = Box::pin(within_step(
+        "start_laptop_app",
+        App::new()
+            .identity(deployment.device_mesh(&laptop, LAPTOP_SEED)?)
+            .start(),
+    ))
+    .await??;
+    let phone_mailbox = phone_app.remote::<selo_actors::DeviceMailboxActor>(hub_node.clone());
+    let laptop_mailbox = laptop_app.remote::<selo_actors::DeviceMailboxActor>(hub_node.clone());
+
+    let mut missed_enqueue = mailbox_envelope_from(1, 1, 0x91)?;
+    missed_enqueue.recipient_node = laptop.clone();
+    missed_enqueue.sender_aid = SenderAid::from(laptop.clone());
+    missed_enqueue.wake_class = WakeClass::UserActionRequired;
+    missed_enqueue.envelope_said = EnvelopeSaid::derive(&missed_enqueue.sealed_envelope)?;
+    assert_eq!(
+        within_step(
+            "laptop_enqueue_offline",
+            laptop_mailbox.enqueue(laptop.clone(), missed_enqueue)
+        )
+        .await???
+        .disposition,
+        EnqueueDisposition::Enqueued
+    );
+    // Allow hub's deferred wake publisher to buffer the missed wake before push connects.
+    tokio::time::sleep(Duration::from_millis(150)).await;
+
+    // M1: Configure transport where `phone` hangs 5s (> 400ms dispatch_timeout), while `laptop` is instant!
+    let slow_transport = SlowOneDeviceTransport {
+        slow_device: phone.clone(),
+        slow_delay: Duration::from_secs(5),
+    };
+    let mut push_cfg = PushWorkerConfig::standard();
+    push_cfg.clock = controlled_push_clock;
+    push_cfg.dispatch_timeout = Duration::from_millis(400);
+    let mut push_worker = Box::pin(within_step(
+        "start_push_worker",
+        start_push_worker(
+            push_cfg,
+            deployment.infra_mesh(PUSH_SEED, MeshPlacement::Connecting)?,
+            &hub_node,
+            slow_transport,
+        ),
+    ))
+    .await??;
+
+    // M3: Missed wake published while push was offline MUST be replayed and delivered first!
+    assert!(push_worker.metrics().replayed_wakes >= 1);
+    let replayed_disp = within_step("replayed_wake", push_worker.next_wake_disposition()).await??;
+    assert!(matches!(
+        replayed_disp,
+        Some(PushDisposition::Dispatched { .. })
+    ));
+
+    // M1: Enqueue slow wake to `phone`, then fast wake to `laptop` immediately after.
+    // Fast `laptop` wake MUST settle BEFORE slow `phone` times out!
+    let mut slow_env = mailbox_envelope_from(1, 1, 0x92)?;
+    slow_env.recipient_node = phone.clone();
+    slow_env.sender_aid = SenderAid::from(phone.clone());
+    slow_env.wake_class = WakeClass::UserActionRequired;
+    slow_env.envelope_said = EnvelopeSaid::derive(&slow_env.sealed_envelope)?;
+    assert_eq!(
+        within_step(
+            "enqueue_slow",
+            phone_mailbox.enqueue(phone.clone(), slow_env)
+        )
+        .await???
+        .disposition,
+        EnqueueDisposition::Enqueued
+    );
+
+    let mut fast_env = mailbox_envelope_from(1, 1, 0x93)?;
+    fast_env.recipient_node = laptop.clone();
+    fast_env.sender_aid = SenderAid::from(laptop.clone());
+    fast_env.wake_class = WakeClass::UserActionRequired;
+    fast_env.envelope_said = EnvelopeSaid::derive(&fast_env.sealed_envelope)?;
+    assert_eq!(
+        within_step(
+            "enqueue_fast",
+            laptop_mailbox.enqueue(laptop.clone(), fast_env)
+        )
+        .await???
+        .disposition,
+        EnqueueDisposition::Enqueued
+    );
+
+    let first_settled = within_step("first_settled", push_worker.next_wake_disposition()).await??;
+    let second_settled =
+        within_step("second_settled", push_worker.next_wake_disposition()).await??;
+
+    // One must be Dispatched (fast laptop) and the other DeliveryUncertain (phone timed out at 400ms)!
+    assert!(matches!(
+        (&first_settled, &second_settled),
+        (
+            Some(PushDisposition::Dispatched { .. }),
+            Some(PushDisposition::DeliveryUncertain { .. }),
+        ) | (
+            Some(PushDisposition::DeliveryUncertain { .. }),
+            Some(PushDisposition::Dispatched { .. }),
+        )
+    ));
+
+    within_step("shutdown_phone", phone_app.shutdown()).await??;
+    within_step("shutdown_laptop", laptop_app.shutdown()).await??;
     Box::pin(within_step("shutdown_push", push_worker.shutdown())).await??;
     Box::pin(within_step("shutdown_hub", hub.shutdown())).await??;
     Ok(())

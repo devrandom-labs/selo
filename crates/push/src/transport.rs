@@ -1,9 +1,12 @@
-//! Typed Bombay `Service` contract for outbound mobile push delivery (APNs / FCM).
+//! Typed Bombay `Service` contract for outbound mobile push delivery (APNs / FCM),
+//! including deadline-bounded transport execution ([`TimedPushTransport`]).
 
 use std::future::{Future, ready};
+use std::time::Duration;
 
 use bombay::actors::external::{Outcome, Service};
 use bombay::behavior::{Never, OwnedItem};
+use tokio::time::timeout;
 
 use crate::policy::PushDispatchOrder;
 
@@ -45,6 +48,14 @@ pub enum PushDeliveryRefusal {
     },
 }
 
+/// Outbound provider dispatch exceeded its configured deadline.
+#[derive(Clone, Copy, Debug, Eq, PartialEq, thiserror::Error)]
+#[error("outbound push provider timed out after {timeout:?}")]
+pub struct PushTimeoutError {
+    /// Deadline that elapsed before the provider answered.
+    pub timeout: Duration,
+}
+
 /// Transient transport fault leaving push delivery uncertain (network drop, timeout, 5xx).
 #[derive(Debug, thiserror::Error)]
 #[error("outbound push transport fault: {0}")]
@@ -72,6 +83,54 @@ pub trait PushTransport:
 impl<T> PushTransport for T where
     T: Service<DispatchPushWake, PushTransportFault> + Clone + Sync + 'static
 {
+}
+
+/// Transport decorator bounding every outbound provider call with `deadline` so a hung
+/// APNs/FCM connection settles cleanly as [`Outcome::Uncertain`] and releases its slot.
+#[derive(Clone, Debug)]
+pub struct TimedPushTransport<T> {
+    inner: T,
+    deadline: Duration,
+}
+
+impl<T> TimedPushTransport<T> {
+    /// Wrap `inner` with an upper-bound per-request `deadline`.
+    #[must_use]
+    pub const fn new(inner: T, deadline: Duration) -> Self {
+        Self { inner, deadline }
+    }
+}
+
+/// Prepared runner for [`TimedPushTransport`].
+pub struct TimedPushRunner<R> {
+    inner: R,
+    deadline: Duration,
+}
+
+impl<T: PushTransport> Service<DispatchPushWake, PushTransportFault> for TimedPushTransport<T> {
+    type Runner = TimedPushRunner<T::Runner>;
+
+    fn prepare(&mut self) -> Self::Runner {
+        TimedPushRunner {
+            inner: self.inner.prepare(),
+            deadline: self.deadline,
+        }
+    }
+
+    async fn run(
+        runner: Self::Runner,
+        operation: DispatchPushWake,
+    ) -> Outcome<DispatchPushWake, PushTransportFault> {
+        let deadline = runner.deadline;
+        let fallback_op = operation.clone();
+        match timeout(deadline, T::run(runner.inner, operation)).await {
+            Ok(outcome) => outcome,
+            Err(_elapsed) => Outcome::Uncertain {
+                operation: fallback_op,
+                reason: PushTransportFault::new(PushTimeoutError { timeout: deadline }),
+            },
+        }
+    }
 }
 
 /// Silent no-op push transport for local dry-runs and development smoke tests.

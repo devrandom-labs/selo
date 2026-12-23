@@ -1,7 +1,8 @@
-//! Pure sans-IO per-device [`WakeClass`] pacing, bounded command deduplication, and
-//! priority classification for mobile push notifications (HLD §5.3).
+//! Pure sans-IO per-device [`WakeClass`] pacing, two-phase reservation/commit,
+//! wake-class-aware command deduplication, and priority classification for mobile
+//! push notifications (HLD §5.3).
 
-use std::collections::{HashSet, VecDeque};
+use std::collections::{BTreeMap, VecDeque};
 use std::num::{NonZeroU32, NonZeroUsize};
 use std::time::Duration;
 
@@ -25,14 +26,14 @@ pub const DEFAULT_DEDUP_RING_CAPACITY: NonZeroUsize = match NonZeroUsize::new(25
 };
 
 /// Closed OS push priority profile derived from [`WakeClass`].
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd)]
 pub enum PushPriorityProfile {
-    /// Immediate visible alert (`apns-push-type: alert`, `apns-priority: 10`,
-    /// `mutable-content: 1`, Android FCM `HIGH`).
-    UserAlert,
     /// Best-effort rate-capped silent wake (`apns-push-type: background`,
     /// `apns-priority: 5`, `content-available: 1`, Android FCM `NORMAL`).
     BackgroundSync,
+    /// Immediate visible alert (`apns-push-type: alert`, `apns-priority: 10`,
+    /// `mutable-content: 1`, Android FCM `HIGH`).
+    UserAlert,
 }
 
 impl PushPriorityProfile {
@@ -104,23 +105,58 @@ impl PushDispatchOrder {
     }
 }
 
-/// Pure decision taken by [`DevicePacingWindow::evaluate`] for one incoming wake signal.
+/// Opaque token identifying one in-flight wake reservation held inside [`DevicePacingWindow`].
+#[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd)]
+pub struct PushReservationId(u64);
+
+impl PushReservationId {
+    /// Construct a reservation identifier from its counter value.
+    #[must_use]
+    pub const fn new(value: u64) -> Self {
+        Self(value)
+    }
+
+    /// Underlying numeric counter value.
+    #[must_use]
+    pub const fn value(self) -> u64 {
+        self.0
+    }
+}
+
+/// Pure decision taken by [`DevicePacingWindow::reserve`] for one incoming wake signal.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum PacingVerdict {
-    /// Forward `order` immediately to the outbound [`crate::PushTransport`].
-    Dispatch(Box<PushDispatchOrder>),
-    /// Suppress an already-dispatched `command_said` (at-least-once replay idempotency).
+    /// Reserve `reservation` and forward `order` to [`crate::PushTransport`];
+    /// caller MUST finalize with [`DevicePacingWindow::commit_delivery`] or
+    /// [`DevicePacingWindow::release_reservation`].
+    Reserved {
+        /// Token binding this dispatch to its pending quota/dedup slot.
+        reservation: PushReservationId,
+        /// Validated outbound push order.
+        order: Box<PushDispatchOrder>,
+    },
+    /// Suppress an already-dispatched (or in-flight) `command_said` at equal or higher priority.
     DuplicateSuppressed,
     /// Drop/coalesce a `BackgroundSync` wake because the device hit its rolling hourly cap.
     RateLimitedBackgroundSync,
 }
 
-/// Per-device rolling rate-limit and command-dedup window held inside [`crate::DevicePushPacer`].
+#[derive(Clone, Debug)]
+struct PendingWakeReservation {
+    command_said: CommandSaid,
+    priority: PushPriorityProfile,
+    reserved_at: StoreInstant,
+}
+
+/// Per-device rolling rate-limit and two-phase command-dedup window held inside
+/// [`crate::DevicePushPacer`].
 #[derive(Clone, Debug, Default)]
 pub struct DevicePacingWindow {
     recent_background: VecDeque<StoreInstant>,
-    seen_order: VecDeque<CommandSaid>,
-    seen_set: HashSet<CommandSaid>,
+    delivered_order: VecDeque<CommandSaid>,
+    delivered_level: BTreeMap<CommandSaid, PushPriorityProfile>,
+    in_flight: BTreeMap<PushReservationId, PendingWakeReservation>,
+    next_reservation: u64,
     collapsed_background_key: Option<CommandSaid>,
 }
 
@@ -131,54 +167,121 @@ impl DevicePacingWindow {
         Self::default()
     }
 
-    /// Evaluate `signal` at `now` under `policy`.
+    /// Reserve a dispatch slot for `signal` at `now` under `policy` without permanently
+    /// recording delivery until [`Self::commit_delivery`] is called.
     ///
-    /// - Duplicate `command_said` values inside the bounded dedup ring are suppressed.
-    /// - `WakeClass::UserActionRequired` always dispatches immediately (`UserAlert`).
-    /// - `WakeClass::BackgroundSync` dispatches only when fewer than
-    ///   `policy.background_cap_per_window` background wakes occurred within
-    ///   `policy.background_window`.
-    pub fn evaluate(
+    /// - A command already delivered or in-flight at equal or higher priority is suppressed;
+    ///   a prior `BackgroundSync` does NOT suppress a later `UserActionRequired` upgrade.
+    /// - `WakeClass::UserActionRequired` always reserves immediately (`UserAlert`).
+    /// - `WakeClass::BackgroundSync` reserves only when committed + in-flight background wakes
+    ///   within `policy.background_window` are strictly below `policy.background_cap_per_window`.
+    pub fn reserve(
         &mut self,
         signal: &RelayWakeSignal,
         now: StoreInstant,
         policy: &PushPacerPolicy,
     ) -> PacingVerdict {
-        if self.seen_set.contains(&signal.command_said) {
+        let priority = PushPriorityProfile::for_wake_class(signal.wake_class);
+        if self.is_already_covered(&signal.command_said, priority) {
             return PacingVerdict::DuplicateSuppressed;
         }
         self.prune_expired_background(now, policy.background_window);
 
-        match signal.wake_class {
-            WakeClass::UserActionRequired => {
-                self.record_seen(signal.command_said.clone(), policy.dedup_ring_capacity);
-                PacingVerdict::Dispatch(Box::new(PushDispatchOrder::from_signal(signal)))
+        if priority == PushPriorityProfile::BackgroundSync {
+            let cap = usize::try_from(policy.background_cap_per_window.get()).unwrap_or(usize::MAX);
+            let in_flight_bg = self
+                .in_flight
+                .values()
+                .filter(|pending| pending.priority == PushPriorityProfile::BackgroundSync)
+                .count();
+            let Some(active_total) = self.recent_background.len().checked_add(in_flight_bg) else {
+                self.collapsed_background_key = Some(signal.collapse_key.clone());
+                return PacingVerdict::RateLimitedBackgroundSync;
+            };
+            if active_total >= cap {
+                self.collapsed_background_key = Some(signal.collapse_key.clone());
+                return PacingVerdict::RateLimitedBackgroundSync;
             }
-            WakeClass::BackgroundSync => {
-                let cap =
-                    usize::try_from(policy.background_cap_per_window.get()).unwrap_or(usize::MAX);
-                if self.recent_background.len() >= cap {
-                    self.collapsed_background_key = Some(signal.collapse_key.clone());
-                    return PacingVerdict::RateLimitedBackgroundSync;
-                }
-                self.recent_background.push_back(now);
-                self.collapsed_background_key = None;
-                self.record_seen(signal.command_said.clone(), policy.dedup_ring_capacity);
-                PacingVerdict::Dispatch(Box::new(PushDispatchOrder::from_signal(signal)))
-            }
+            self.collapsed_background_key = None;
+        }
+
+        let Some(reservation) = self.allocate_reservation_id() else {
+            return PacingVerdict::RateLimitedBackgroundSync;
+        };
+        let _ = self.in_flight.insert(
+            reservation,
+            PendingWakeReservation {
+                command_said: signal.command_said.clone(),
+                priority,
+                reserved_at: now,
+            },
+        );
+        PacingVerdict::Reserved {
+            reservation,
+            order: Box::new(PushDispatchOrder::from_signal(signal)),
         }
     }
 
-    /// Number of `BackgroundSync` wakes currently active inside the rolling window.
+    /// Commit a previously reserved wake after the push provider authoritatively accepted it.
+    pub fn commit_delivery(&mut self, reservation: PushReservationId, policy: &PushPacerPolicy) {
+        let Some(pending) = self.in_flight.remove(&reservation) else {
+            return;
+        };
+        if pending.priority == PushPriorityProfile::BackgroundSync {
+            self.recent_background.push_back(pending.reserved_at);
+        }
+        self.record_delivered(
+            pending.command_said,
+            pending.priority,
+            policy.dedup_ring_capacity,
+        );
+    }
+
+    /// Release a previously reserved wake after a transport failure, timeout, or refusal so
+    /// a subsequent retry can proceed without consuming hourly background budget.
+    pub fn release_reservation(&mut self, reservation: PushReservationId) {
+        let _ = self.in_flight.remove(&reservation);
+    }
+
+    /// Number of committed `BackgroundSync` wakes currently active inside the rolling window.
     #[must_use]
     pub fn active_background_count(&self) -> usize {
         self.recent_background.len()
+    }
+
+    /// Number of in-flight push reservations awaiting provider settlement.
+    #[must_use]
+    pub fn in_flight_count(&self) -> usize {
+        self.in_flight.len()
     }
 
     /// Latest `collapse_key` coalesced while `BackgroundSync` was rate-limited, if any.
     #[must_use]
     pub const fn collapsed_background_key(&self) -> Option<&CommandSaid> {
         self.collapsed_background_key.as_ref()
+    }
+
+    fn is_already_covered(
+        &self,
+        command_said: &CommandSaid,
+        requested: PushPriorityProfile,
+    ) -> bool {
+        if self
+            .delivered_level
+            .get(command_said)
+            .is_some_and(|&level| level >= requested)
+        {
+            return true;
+        }
+        self.in_flight
+            .values()
+            .any(|pending| &pending.command_said == command_said && pending.priority >= requested)
+    }
+
+    fn allocate_reservation_id(&mut self) -> Option<PushReservationId> {
+        let issued = PushReservationId::new(self.next_reservation);
+        self.next_reservation = self.next_reservation.checked_add(1)?;
+        Some(issued)
     }
 
     fn prune_expired_background(&mut self, now: StoreInstant, window: Duration) {
@@ -194,12 +297,22 @@ impl DevicePacingWindow {
         }
     }
 
-    fn record_seen(&mut self, command_said: CommandSaid, capacity: NonZeroUsize) {
-        if self.seen_set.insert(command_said.clone()) {
-            self.seen_order.push_back(command_said);
-            while self.seen_order.len() > capacity.get() {
-                if let Some(evicted) = self.seen_order.pop_front() {
-                    let _ = self.seen_set.remove(&evicted);
+    fn record_delivered(
+        &mut self,
+        command_said: CommandSaid,
+        priority: PushPriorityProfile,
+        capacity: NonZeroUsize,
+    ) {
+        if let Some(existing) = self.delivered_level.get_mut(&command_said) {
+            if priority > *existing {
+                *existing = priority;
+            }
+        } else {
+            let _ = self.delivered_level.insert(command_said.clone(), priority);
+            self.delivered_order.push_back(command_said);
+            while self.delivered_order.len() > capacity.get() {
+                if let Some(evicted) = self.delivered_order.pop_front() {
+                    let _ = self.delivered_level.remove(&evicted);
                 }
             }
         }
