@@ -13,9 +13,11 @@ base64 = { workspace = true, features = ["std"] }
 bombay = { workspace = true, features = ["remote", "axum"] }
 bytes = { workspace = true }
 cesr = { workspace = true, features = ["core", "crypto", "std"] }
+getrandom = { workspace = true }
 keri = { workspace = true, features = ["std"] }
 keri-codec = { workspace = true, features = ["std"] }
 keri-events = { workspace = true, features = ["std"] }
+p256 = { version = "0.13.2", default-features = false, features = ["ecdsa"] }
 selo-actors = { workspace = true }
 selo-bombay = { workspace = true }
 selo-core = { workspace = true, features = ["std"] }
@@ -27,6 +29,7 @@ thiserror = { workspace = true, features = ["std"] }
 tokio = { workspace = true, features = ["rt", "rt-multi-thread", "macros", "time", "net"] }
 
 [dev-dependencies]
+cesr-stream = { workspace = true, features = ["std"] }
 p256 = { version = "0.13.2", default-features = false, features = ["ecdsa"] }
 selo-node = { path = "../node" }
 selo-store-conformance = { workspace = true }

@@ -4322,6 +4322,8 @@ dependencies = [
  "bombay-rs",
  "bytes",
  "cesr-rs 0.13.0",
+ "cesr-stream",
+ "getrandom 0.4.3",
  "keri-codec",
  "keri-events 0.7.0",
  "keri-rs",

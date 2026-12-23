@@ -1,9 +1,17 @@
-//! Stateless edge HTTP+CESR, OOBI, Blindable TEL, and OAuth 2.1 / `DPoP` / PKCE gateway
-//! (`selo-gateway`, HLD §6 & LLD §4.3.5).
+//! Stateless `selo-gateway` HTTP+CESR, OOBI, Blindable TEL, and OAuth 2.1 edge service
+//! (`HLD §2 & §6`).
 //!
-//! Runs strictly on Bombay's outbound-only `NetworkLayout::Client` via
-//! [`bombay::App::serve_client_ingress`] (`BA-13`) with zero `.expose()`d mesh actors
-//! and zero local database (`fjall`/`postgres`/`sqlx` forbidden).
+//! Runs strictly on Bombay `BA-13` `App::serve_client_ingress` (`NetworkLayout::Client`,
+//! zero `.expose()`d mesh actors, zero local database dependencies):
+//! - Raw HTTP+CESR ingress (`POST /cesr`) preserving split `CESR-ATTACHMENT` headers verbatim
+//!   and enforcing `Content-Type: application/cesr`;
+//! - OOBI witness resolution (`GET /oobi/{aid}/witness`) paging full KELs to completion across
+//!   the witness pool, verifying via `selo-verify`, and rejecting conflicts fail-closed;
+//! - Blindable State TEL (`rip`/`upd`/`bup` + `BLID`) verified against live witness anchors
+//!   before indexing, enforcing monotonic chains and offline [`verify_anchored_tel_timeliness`];
+//! - Authenticated OAuth 2.1 with OS-CSPRNG challenges, registered clients, mandatory `S256`
+//!   `PKCE`, `EdDSA` + hardware `ES256` (P-256) `DPoP` (`cnf.jkt` + `jti` replay cache),
+//!   `DPoP`-bound RFC 8693 delegated Token Exchange, and multi-sig threshold `OpenID4VP` 1.0.
 
 mod cesr_http;
 mod oauth;
@@ -12,19 +20,21 @@ mod tel;
 
 pub use cesr_http::{
     CESR_ATTACHMENT_HEADER, CESR_CONTENT_TYPE, CesrHttpError, combine_cesr_body_and_attachment,
-    verify_kram_timeliness,
+    validate_cesr_content_type,
 };
 pub use oauth::{
-    AuthorizationCodeIssue, AuthorizationCodeSpec, DpopProofClaims, DpopVerificationError,
+    AccessTokenMintRequest, AuthorizationCodeIssue, DpopProofClaims, DpopVerificationError,
     GatewayTokenSigner, JwkDocument, JwkEntry, OAuthError, OAuthLedgerActor, OpenIdConfiguration,
-    PkceChallengeMethod, PkceS256Challenge, PkceVerifier, TOKEN_EXCHANGE_GRANT_TYPE,
-    TokenExchangeSpec, TokenResponse, VpChallenge, VpSubmission, VpVerificationReceipt,
-    verify_dpop_proof,
+    PkceChallengeMethod, PkceS256Challenge, PkceVerifier, RedeemAuthorizationCode,
+    RegisteredClient, TOKEN_EXCHANGE_GRANT_TYPE, TokenResponse, VerifiedAuthorizationCodeSpec,
+    VerifiedTokenExchangeSpec, VpChallenge, VpSubmission, VpVerificationReceipt,
+    authorize_challenge_transcript, generate_random_token, token_exchange_transcript,
+    verify_dpop_proof, verify_keri_threshold_signatures, vp_challenge_transcript,
 };
 pub use router::{
     GatewayConfig, GatewayRouterState, GatewayServeError, build_gateway_router, serve_gateway,
 };
 pub use tel::{
     AnchoredTelStatusProof, TelEventRecord, TelProofError, TelRegistryActor, TelSubmission,
-    verify_anchored_tel_timeliness,
+    validate_and_build_tel_record, verify_anchored_tel_timeliness,
 };

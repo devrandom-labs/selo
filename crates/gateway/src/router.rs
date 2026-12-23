@@ -1,9 +1,12 @@
 //! Stateless Axum HTTP router and Bombay `BA-13` `App::serve_client_ingress` wiring
 //! for `selo-gateway` (outbound-only `NetworkLayout::Client`, zero `.expose()`d actors,
 //! zero local database).
+//!
+//! Resolves full, paged, `selo-verify`-verified KELs from the witness pool (rejecting
+//! truncated or conflicting witness logs fail-closed) and executes all cryptographic
+//! signature & delegation checks off the ephemeral [`OAuthLedgerActor`].
 
 use std::net::SocketAddr;
-use std::time::{SystemTime, UNIX_EPOCH};
 
 use base64::Engine as _;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
@@ -19,20 +22,34 @@ use bombay::remote::{MeshIdentity, RemoteFanOutRef, RemoteRef};
 use bytes::Bytes;
 use selo_actors::{RegistrarIngress, WitnessIngress};
 use selo_bombay::{
-    HandleResolution, KelRange, KelRangeLimit, KelRangeQuery, NormalizedHandle, WitnessAck,
+    HandleResolution, KelRangeLimit, KelRangeQuery, NormalizedHandle, RangeCompleteness, WitnessAck,
 };
-use selo_core::{ControllerAid, EventSaid, SequenceNo};
+use selo_core::{CesrFrame, ControllerAid, DeviceNodeAid, EventSaid, SequenceNo};
+use selo_verify::{VerificationPolicy, VerifiedKel, Verifier};
 use serde::{Deserialize, Serialize};
+use tokio::task::spawn_blocking;
 
 use crate::cesr_http::{
-    CESR_ATTACHMENT_HEADER, CESR_CONTENT_TYPE, combine_cesr_body_and_attachment,
+    CESR_ATTACHMENT_HEADER, CESR_CONTENT_TYPE, CesrHttpError, combine_cesr_body_and_attachment,
+    validate_cesr_content_type,
 };
 use crate::oauth::{
-    AuthorizationCodeSpec, GatewayTokenSigner, OAuthError, OAuthLedgerActor, PkceChallengeMethod,
-    PkceS256Challenge, RedeemAuthorizationCode, TOKEN_EXCHANGE_GRANT_TYPE, TokenExchangeSpec,
-    VpSubmission, verify_dpop_proof,
+    GatewayTokenSigner, OAuthError, OAuthLedgerActor, PkceChallengeMethod, PkceS256Challenge,
+    RedeemAuthorizationCode, RegisteredClient, TOKEN_EXCHANGE_GRANT_TYPE,
+    VerifiedAuthorizationCodeSpec, VerifiedTokenExchangeSpec, VpSubmission, VpVerificationReceipt,
+    authorize_challenge_transcript, current_unix_secs, token_exchange_transcript,
+    verify_dpop_proof, verify_keri_threshold_signatures, vp_challenge_transcript,
 };
-use crate::tel::{AnchoredTelStatusProof, TelRegistryActor, TelSubmission};
+use crate::tel::{
+    AnchoredTelStatusProof, TelProofError, TelRegistryActor, TelSubmission,
+    validate_and_build_tel_record,
+};
+
+/// Page size per witness KEL range request (`64` events per page).
+const KEL_PAGE_LIMIT: u16 = 64;
+
+/// Upper bound on pages fetched for a single KEL (`256 * 64 = 16,384` events).
+const MAX_KEL_PAGES: usize = 256;
 
 /// Configuration for a stateless `selo-gateway` edge node.
 #[derive(Clone)]
@@ -41,18 +58,35 @@ pub struct GatewayConfig {
     pub listen_addr: SocketAddr,
     /// Primary witness node for `POST /cesr` submissions.
     pub primary_witness: NodeAid,
-    /// Witness pool queried via read-only `RemoteFanOutRef<WitnessIngress>` for OOBI & TEL proofs.
+    /// Witness pool queried via read-only `RemoteFanOutRef<WitnessIngress>` for OOBI & KEL resolution.
     pub witness_pool: Vec<NodeAid>,
     /// Registrar node for `/handles/{handle}` resolution.
     pub registrar: NodeAid,
     /// Gateway `EdDSA` JWT issuer & signing key.
     pub token_signer: GatewayTokenSigner,
+    /// Registered OAuth 2.1 clients and their exact allowed redirect URIs.
+    pub registered_clients: Vec<RegisteredClient>,
+}
+
+/// Verified full KEL fetched to completion from the witness pool.
+struct ResolvedWitnessKel {
+    frames: Vec<CesrFrame>,
+    verified: VerifiedKel,
+    tip_said: EventSaid,
+}
+
+#[derive(Clone, Copy)]
+enum KelResolutionError {
+    NotFound,
+    Conflict,
+    Truncated,
+    BackendUnavailable,
 }
 
 /// Shared cloneable Axum state referencing strictly typed Bombay actor/remote handles.
 pub struct GatewayRouterState<Id: MeshIdentity + 'static> {
     witness: RemoteRef<WitnessIngress, Id>,
-    witness_pool: Option<RemoteFanOutRef<WitnessIngress, Id>>,
+    witness_pool: RemoteFanOutRef<WitnessIngress, Id>,
     registrar: RemoteRef<RegistrarIngress, Id>,
     oauth: ActorRef<OAuthLedgerActor>,
     tel: ActorRef<TelRegistryActor>,
@@ -77,7 +111,7 @@ impl<Id: MeshIdentity + 'static> GatewayRouterState<Id> {
     #[must_use]
     pub const fn new(
         witness: RemoteRef<WitnessIngress, Id>,
-        witness_pool: Option<RemoteFanOutRef<WitnessIngress, Id>>,
+        witness_pool: RemoteFanOutRef<WitnessIngress, Id>,
         registrar: RemoteRef<RegistrarIngress, Id>,
         oauth: ActorRef<OAuthLedgerActor>,
         tel: ActorRef<TelRegistryActor>,
@@ -93,77 +127,265 @@ impl<Id: MeshIdentity + 'static> GatewayRouterState<Id> {
         }
     }
 
-    async fn query_best_kel_range(&self, query: KelRangeQuery) -> Result<Option<KelRange>, String> {
-        if let Some(pool) = &self.witness_pool {
-            let outcome = pool
+    /// Page `subject`'s KEL frames to completion across the witness pool, rejecting
+    /// truncated or empty streams fail-closed.
+    async fn fetch_complete_kel_candidates(
+        &self,
+        subject: &ControllerAid,
+    ) -> Result<Vec<Vec<CesrFrame>>, KelResolutionError> {
+        let Ok(limit) = KelRangeLimit::new(KEL_PAGE_LIMIT) else {
+            return Err(KelResolutionError::BackendUnavailable);
+        };
+        let mut per_witness: Vec<Vec<CesrFrame>> = Vec::new();
+        let mut cursor = SequenceNo::new(0);
+        let mut completed = false;
+
+        for _page in 0..MAX_KEL_PAGES {
+            let query = KelRangeQuery {
+                subject: subject.clone(),
+                from_sn: cursor,
+                limit,
+            };
+            let outcome = self
+                .witness_pool
                 .query_kel_range(query)
                 .await
-                .map_err(|err| err.to_string())?;
-            return Ok(outcome
-                .replies
-                .into_iter()
-                .filter_map(|reply| reply.output.ok())
-                .max_by_key(|range| range.frames().frames().len()));
+                .map_err(|_err| KelResolutionError::BackendUnavailable)?;
+
+            if per_witness.is_empty() {
+                per_witness.resize_with(outcome.replies.len(), Vec::new);
+            }
+            let mut next_resume: Option<SequenceNo> = None;
+            for (slot, reply) in outcome.replies.into_iter().enumerate() {
+                let Ok(range) = reply.output else {
+                    continue;
+                };
+                if let Some(bucket) = per_witness.get_mut(slot) {
+                    bucket.extend(range.frames().frames().iter().cloned());
+                }
+                if let RangeCompleteness::More { resume_from } = range.completeness() {
+                    next_resume = match next_resume {
+                        Some(existing) if existing.value() <= resume_from.value() => Some(existing),
+                        _ => Some(resume_from),
+                    };
+                }
+            }
+            match next_resume {
+                Some(resume_from) if resume_from.value() > cursor.value() => {
+                    cursor = resume_from;
+                }
+                Some(_) => return Err(KelResolutionError::Truncated),
+                None => {
+                    completed = true;
+                    break;
+                }
+            }
         }
-        match self.witness.query_kel_range(query).await {
-            Ok(Ok(range)) => Ok(Some(range)),
-            Ok(Err(_refusal)) => Ok(None),
-            Err(err) => Err(err.to_string()),
+        if !completed {
+            return Err(KelResolutionError::Truncated);
+        }
+
+        let candidates: Vec<Vec<CesrFrame>> = per_witness
+            .into_iter()
+            .filter(|frames| !frames.is_empty())
+            .collect();
+        if candidates.is_empty() {
+            return Err(KelResolutionError::NotFound);
+        }
+        Ok(candidates)
+    }
+
+    /// Page `subject`'s KEL to completion across the witness pool, verify every returned
+    /// stream through `selo-verify` on the blocking pool, reject equivocating witness logs
+    /// or truncated streams fail-closed, and return the highest consistent verified KEL.
+    async fn resolve_verified_kel(
+        &self,
+        subject: &ControllerAid,
+    ) -> Result<ResolvedWitnessKel, KelResolutionError> {
+        let candidates = self.fetch_complete_kel_candidates(subject).await?;
+        let expected_subject = subject.clone();
+        spawn_blocking(move || select_consistent_verified_kel(&expected_subject, None, candidates))
+            .await
+            .map_err(|_join| KelResolutionError::BackendUnavailable)?
+    }
+
+    /// Page a delegated `subject`'s KEL (`dip`/`drt`) to completion across the witness pool
+    /// and verify every candidate against the authoritative `delegator_kel`.
+    async fn resolve_verified_delegated_kel(
+        &self,
+        subject: &ControllerAid,
+        delegator_kel: VerifiedKel,
+    ) -> Result<ResolvedWitnessKel, KelResolutionError> {
+        let candidates = self.fetch_complete_kel_candidates(subject).await?;
+        let expected_subject = subject.clone();
+        spawn_blocking(move || {
+            select_consistent_verified_kel(&expected_subject, Some(&delegator_kel), candidates)
+        })
+        .await
+        .map_err(|_join| KelResolutionError::BackendUnavailable)?
+    }
+}
+
+fn select_consistent_verified_kel(
+    expected_subject: &ControllerAid,
+    delegator_kel: Option<&VerifiedKel>,
+    candidates: Vec<Vec<CesrFrame>>,
+) -> Result<ResolvedWitnessKel, KelResolutionError> {
+    let verifier = Verifier::new(VerificationPolicy::standard());
+    let mut verified_candidates: Vec<(Vec<CesrFrame>, VerifiedKel)> = Vec::new();
+    for frames in candidates {
+        let mut raw_stream = Vec::new();
+        for frame in &frames {
+            raw_stream.extend_from_slice(frame.as_bytes());
+        }
+        let verified_result = match delegator_kel {
+            Some(root) => verifier.verify_delegated_kel_stream(&raw_stream, root),
+            None => verifier.verify_kel_stream(&raw_stream),
+        };
+        let Ok(kel_view) = verified_result else {
+            return Err(KelResolutionError::Conflict);
+        };
+        let Ok(prefix) = ControllerAid::new(kel_view.state().prefix().clone().into_static()) else {
+            return Err(KelResolutionError::Conflict);
+        };
+        if &prefix != expected_subject {
+            return Err(KelResolutionError::Conflict);
+        }
+        verified_candidates.push((frames, kel_view));
+    }
+
+    // Check pairwise prefix agreement across all witness responses; fail closed on equivocation.
+    for (idx, (_, left)) in verified_candidates.iter().enumerate() {
+        for (_, right) in verified_candidates.iter().skip(idx + 1) {
+            let shared = left.events().len().min(right.events().len());
+            for pos in 0..shared {
+                if left.events()[pos].coordinate().said() != right.events()[pos].coordinate().said()
+                {
+                    return Err(KelResolutionError::Conflict);
+                }
+            }
         }
     }
+
+    let (best_frames, best_kel) = verified_candidates
+        .into_iter()
+        .max_by_key(|(_, kel)| kel.events().len())
+        .ok_or(KelResolutionError::NotFound)?;
+    let tip = best_kel
+        .events()
+        .last()
+        .ok_or(KelResolutionError::NotFound)?;
+    let tip_said = EventSaid::new(tip.coordinate().said().clone());
+    Ok(ResolvedWitnessKel {
+        frames: best_frames,
+        verified: best_kel,
+        tip_said,
+    })
 }
 
 #[derive(Serialize)]
 struct GatewayErrorBody {
-    error: String,
+    error: &'static str,
 }
 
-fn error_response(status: StatusCode, message: impl Into<String>) -> Response {
-    (
-        status,
-        Json(GatewayErrorBody {
-            error: message.into(),
-        }),
-    )
-        .into_response()
+fn error_response(status: StatusCode, message: &'static str) -> Response {
+    (status, Json(GatewayErrorBody { error: message })).into_response()
+}
+
+fn kel_error_response(err: KelResolutionError) -> Response {
+    match err {
+        KelResolutionError::NotFound => error_response(StatusCode::NOT_FOUND, "AID not found"),
+        KelResolutionError::Conflict => {
+            error_response(StatusCode::BAD_GATEWAY, "witness pool KEL conflict")
+        }
+        KelResolutionError::Truncated => {
+            error_response(StatusCode::BAD_GATEWAY, "witness KEL stream truncated")
+        }
+        KelResolutionError::BackendUnavailable => {
+            error_response(StatusCode::BAD_GATEWAY, "witness pool unavailable")
+        }
+    }
 }
 
 fn oauth_error_response(err: &OAuthError) -> Response {
-    let status = match err {
-        OAuthError::Dpop(_) | OAuthError::InvalidVpSignature { .. } => StatusCode::UNAUTHORIZED,
-        OAuthError::InvalidDelegationProof { .. } => StatusCode::FORBIDDEN,
-        OAuthError::SigningFailed { .. } | OAuthError::ClockUnavailable => {
-            StatusCode::INTERNAL_SERVER_ERROR
+    match err {
+        OAuthError::Dpop(_) | OAuthError::InvalidProofSignature { .. } => {
+            error_response(StatusCode::UNAUTHORIZED, "authentication proof rejected")
         }
-        OAuthError::MissingOrInvalidPkceChallenge
+        OAuthError::InvalidDelegationProof { .. } | OAuthError::StaleKeyState => {
+            error_response(StatusCode::FORBIDDEN, "delegation or key state rejected")
+        }
+        OAuthError::CapacityExceeded => {
+            error_response(StatusCode::SERVICE_UNAVAILABLE, "gateway at capacity")
+        }
+        OAuthError::SigningFailed { .. }
+        | OAuthError::EntropyUnavailable { .. }
+        | OAuthError::ClockUnavailable => {
+            error_response(StatusCode::INTERNAL_SERVER_ERROR, "gateway internal error")
+        }
+        OAuthError::MissingOrInvalidPkceChallenge { .. }
         | OAuthError::UnsupportedCodeChallengeMethod { .. }
         | OAuthError::InvalidPkceVerifier
+        | OAuthError::UnregisteredClient
         | OAuthError::InvalidAuthorizationCode
         | OAuthError::AuthorizationBindingMismatch
-        | OAuthError::InvalidVpChallenge => StatusCode::BAD_REQUEST,
-    };
-    error_response(status, err.to_string())
+        | OAuthError::InvalidChallenge => {
+            error_response(StatusCode::BAD_REQUEST, "invalid OAuth request")
+        }
+    }
+}
+
+fn tel_error_response(err: &TelProofError) -> Response {
+    match err {
+        TelProofError::InvalidTelEvent { .. } | TelProofError::UnanchoredTimelinessProof { .. } => {
+            error_response(StatusCode::BAD_REQUEST, "invalid or unanchored TEL event")
+        }
+        TelProofError::RollbackOrForkRejected { .. } => {
+            error_response(StatusCode::CONFLICT, "TEL rollback or fork rejected")
+        }
+        TelProofError::NotFound { .. } => {
+            error_response(StatusCode::NOT_FOUND, "TEL status record not found")
+        }
+        TelProofError::CapacityExceeded => {
+            error_response(StatusCode::SERVICE_UNAVAILABLE, "TEL registry at capacity")
+        }
+    }
 }
 
 #[derive(Deserialize)]
 struct AuthorizeHttpRequest {
+    challenge_nonce: String,
     client_id: String,
     redirect_uri: String,
     subject_aid: String,
-    key_state_said: String,
+    #[serde(default)]
+    presented_tip_said: Option<String>,
+    #[serde(default)]
     code_challenge: Option<String>,
+    #[serde(default)]
     code_challenge_method: Option<String>,
+    signatures_qb64: Vec<String>,
 }
 
 #[derive(Deserialize)]
 struct TokenHttpRequest {
     grant_type: String,
+    #[serde(default)]
     code: Option<String>,
+    #[serde(default)]
     client_id: Option<String>,
+    #[serde(default)]
     redirect_uri: Option<String>,
+    #[serde(default)]
     code_verifier: Option<String>,
-    root_kel_b64: Option<String>,
-    delegate_kel_b64: Option<String>,
+    #[serde(default)]
+    challenge_nonce: Option<String>,
+    #[serde(default)]
+    root_aid: Option<String>,
+    #[serde(default)]
+    delegate_aid: Option<String>,
+    #[serde(default)]
+    delegate_signatures_qb64: Option<Vec<String>>,
 }
 
 #[derive(Deserialize)]
@@ -172,8 +394,9 @@ struct VpChallengeHttpRequest {
 }
 
 #[derive(Serialize)]
-struct CesrSubmitSummary {
+struct CesrSubmissionAck {
     status: &'static str,
+    #[serde(skip_serializing_if = "Option::is_none")]
     receipt_b64: Option<String>,
 }
 
@@ -189,66 +412,63 @@ async fn jwks_endpoint<Id: MeshIdentity + 'static>(
     Json(state.signer.jwks_document()).into_response()
 }
 
-async fn cesr_submit_endpoint<Id: MeshIdentity + 'static>(
+async fn post_cesr_endpoint<Id: MeshIdentity + 'static>(
     State(state): State<GatewayRouterState<Id>>,
     headers: HeaderMap,
     body: Bytes,
 ) -> Response {
-    let attachment = headers
-        .get(CESR_ATTACHMENT_HEADER)
-        .map(HeaderValue::as_bytes);
+    let content_type = headers
+        .get(header::CONTENT_TYPE)
+        .and_then(|val| val.to_str().ok());
+    if let Err(CesrHttpError::UnsupportedMediaType) = validate_cesr_content_type(content_type) {
+        return error_response(
+            StatusCode::UNSUPPORTED_MEDIA_TYPE,
+            "Content-Type must be application/cesr",
+        );
+    }
+
+    let mut attachments = headers.get_all(CESR_ATTACHMENT_HEADER).iter();
+    let attachment = attachments.next().map(HeaderValue::as_bytes);
+    if attachments.next().is_some() {
+        return error_response(StatusCode::BAD_REQUEST, "duplicate CESR-ATTACHMENT header");
+    }
+
     let frame = match combine_cesr_body_and_attachment(&body, attachment) {
         Ok(frame) => frame,
-        Err(err) => return error_response(StatusCode::BAD_REQUEST, err.to_string()),
+        Err(_err) => return error_response(StatusCode::BAD_REQUEST, "invalid CESR frame"),
     };
     match state.witness.submit(frame).await {
-        Ok(Ok(WitnessAck::Receipted { receipt })) => (
-            StatusCode::OK,
-            Json(CesrSubmitSummary {
-                status: "receipted",
-                receipt_b64: Some(URL_SAFE_NO_PAD.encode(receipt.as_bytes())),
-            }),
-        )
-            .into_response(),
+        Ok(Ok(WitnessAck::Receipted { receipt })) => Json(CesrSubmissionAck {
+            status: "receipted",
+            receipt_b64: Some(URL_SAFE_NO_PAD.encode(receipt.as_bytes())),
+        })
+        .into_response(),
         Ok(Ok(WitnessAck::Escrowed { .. })) => (
             StatusCode::ACCEPTED,
-            Json(CesrSubmitSummary {
+            Json(CesrSubmissionAck {
                 status: "escrowed",
                 receipt_b64: None,
             }),
         )
             .into_response(),
-        Ok(Err(refusal)) => error_response(StatusCode::CONFLICT, format!("{refusal:?}")),
-        Err(err) => error_response(StatusCode::BAD_GATEWAY, err.to_string()),
+        Ok(Err(_refusal)) => error_response(StatusCode::BAD_REQUEST, "witness refused event"),
+        Err(_err) => error_response(StatusCode::BAD_GATEWAY, "witness mesh unavailable"),
     }
 }
 
-async fn oobi_endpoint<Id: MeshIdentity + 'static>(
+async fn oobi_witness_endpoint<Id: MeshIdentity + 'static>(
     State(state): State<GatewayRouterState<Id>>,
-    HttpPath((aid_raw, role)): HttpPath<(String, String)>,
+    HttpPath(raw_aid): HttpPath<String>,
 ) -> Response {
-    if !matches!(role.as_str(), "witness" | "controller" | "agent") {
-        return error_response(StatusCode::BAD_REQUEST, "unsupported OOBI role");
-    }
-    let subject = match ControllerAid::parse(&aid_raw) {
-        Ok(aid) => aid,
-        Err(err) => return error_response(StatusCode::BAD_REQUEST, err.to_string()),
+    let Ok(subject) = ControllerAid::parse(&raw_aid) else {
+        return error_response(StatusCode::BAD_REQUEST, "invalid controller AID");
     };
-    let Ok(limit) = KelRangeLimit::new(64) else {
-        return error_response(StatusCode::INTERNAL_SERVER_ERROR, "invalid range limit");
-    };
-    let query = KelRangeQuery {
-        subject,
-        from_sn: SequenceNo::new(0),
-        limit,
-    };
-    let best_range = match state.query_best_kel_range(query).await {
-        Ok(Some(range)) => range,
-        Ok(None) => return error_response(StatusCode::NOT_FOUND, "AID not found on witness pool"),
-        Err(err) => return error_response(StatusCode::BAD_GATEWAY, err),
+    let resolved = match state.resolve_verified_kel(&subject).await {
+        Ok(resolved) => resolved,
+        Err(err) => return kel_error_response(err),
     };
     let mut stream = Vec::new();
-    for frame in best_range.frames().frames() {
+    for frame in &resolved.frames {
         stream.extend_from_slice(frame.as_bytes());
     }
     let mut response = Response::new(bombay::http::axum::body::Body::from(stream));
@@ -264,17 +484,16 @@ async fn resolve_handle_endpoint<Id: MeshIdentity + 'static>(
     State(state): State<GatewayRouterState<Id>>,
     HttpPath(raw_handle): HttpPath<String>,
 ) -> Response {
-    let handle = match NormalizedHandle::parse(&raw_handle) {
-        Ok(handle) => handle,
-        Err(err) => return error_response(StatusCode::BAD_REQUEST, err.to_string()),
+    let Ok(handle) = NormalizedHandle::parse(&raw_handle) else {
+        return error_response(StatusCode::BAD_REQUEST, "invalid handle syntax");
     };
     match state.registrar.resolve_handle(handle).await {
         Ok(Ok(HandleResolution::Claimed { record })) => Json(record).into_response(),
         Ok(Ok(HandleResolution::Unclaimed)) => {
             error_response(StatusCode::NOT_FOUND, "handle is not claimed")
         }
-        Ok(Err(refusal)) => error_response(StatusCode::BAD_REQUEST, format!("{refusal:?}")),
-        Err(err) => error_response(StatusCode::BAD_GATEWAY, err.to_string()),
+        Ok(Err(_refusal)) => error_response(StatusCode::BAD_REQUEST, "registrar refused query"),
+        Err(_err) => error_response(StatusCode::BAD_GATEWAY, "registrar mesh unavailable"),
     }
 }
 
@@ -282,10 +501,18 @@ async fn record_tel_endpoint<Id: MeshIdentity + 'static>(
     State(state): State<GatewayRouterState<Id>>,
     Json(submission): Json<TelSubmission>,
 ) -> Response {
-    match state.tel.record_tel_event(submission).await {
+    let resolved = match state.resolve_verified_kel(&submission.issuer_aid).await {
+        Ok(resolved) => resolved,
+        Err(err) => return kel_error_response(err),
+    };
+    let verified_record = match validate_and_build_tel_record(&submission, &resolved.verified) {
+        Ok(record) => record,
+        Err(err) => return tel_error_response(&err),
+    };
+    match state.tel.store_verified_tel_record(verified_record).await {
         Ok(Ok(record)) => (StatusCode::CREATED, Json(record)).into_response(),
-        Ok(Err(err)) => error_response(StatusCode::BAD_REQUEST, err.to_string()),
-        Err(err) => error_response(StatusCode::INTERNAL_SERVER_ERROR, err.to_string()),
+        Ok(Err(err)) => tel_error_response(&err),
+        Err(_err) => error_response(StatusCode::INTERNAL_SERVER_ERROR, "TEL actor unavailable"),
     }
 }
 
@@ -299,38 +526,25 @@ async fn tel_status_endpoint<Id: MeshIdentity + 'static>(
         .await
     {
         Ok(Ok(record)) => record,
-        Ok(Err(err)) => return error_response(StatusCode::NOT_FOUND, err.to_string()),
-        Err(err) => return error_response(StatusCode::INTERNAL_SERVER_ERROR, err.to_string()),
-    };
-    let Ok(limit) = KelRangeLimit::new(64) else {
-        return error_response(StatusCode::INTERNAL_SERVER_ERROR, "invalid range limit");
-    };
-    let query = KelRangeQuery {
-        subject: tel.issuer_aid.clone(),
-        from_sn: SequenceNo::new(0),
-        limit,
-    };
-    let kel_range = match state.query_best_kel_range(query).await {
-        Ok(Some(range)) => range,
-        Ok(None) => {
-            return error_response(
-                StatusCode::BAD_GATEWAY,
-                "issuer anchoring KEL not found on witness pool",
-            );
+        Ok(Err(err)) => return tel_error_response(&err),
+        Err(_err) => {
+            return error_response(StatusCode::INTERNAL_SERVER_ERROR, "TEL actor unavailable");
         }
-        Err(err) => return error_response(StatusCode::BAD_GATEWAY, err),
     };
-    let anchoring_kel_frames_b64 = kel_range
-        .frames()
-        .frames()
+    let resolved = match state.resolve_verified_kel(&tel.issuer_aid).await {
+        Ok(resolved) => resolved,
+        Err(err) => return kel_error_response(err),
+    };
+    let anchoring_kel_frames_b64 = resolved
+        .frames
         .iter()
         .map(|frame| URL_SAFE_NO_PAD.encode(frame.as_bytes()))
         .collect();
-    let proof = AnchoredTelStatusProof {
+    Json(AnchoredTelStatusProof {
         tel,
         anchoring_kel_frames_b64,
-    };
-    Json(proof).into_response()
+    })
+    .into_response()
 }
 
 async fn oauth_authorize_endpoint<Id: MeshIdentity + 'static>(
@@ -338,37 +552,178 @@ async fn oauth_authorize_endpoint<Id: MeshIdentity + 'static>(
     Json(req): Json<AuthorizeHttpRequest>,
 ) -> Response {
     let Some(raw_method) = req.code_challenge_method.as_deref() else {
-        return oauth_error_response(&OAuthError::MissingOrInvalidPkceChallenge);
+        return oauth_error_response(&OAuthError::MissingOrInvalidPkceChallenge {
+            reason: String::from("code_challenge_method missing"),
+        });
     };
     if let Err(err) = PkceChallengeMethod::parse(raw_method) {
         return oauth_error_response(&err);
     }
     let Some(raw_challenge) = req.code_challenge else {
-        return oauth_error_response(&OAuthError::MissingOrInvalidPkceChallenge);
+        return oauth_error_response(&OAuthError::MissingOrInvalidPkceChallenge {
+            reason: String::from("code_challenge missing"),
+        });
     };
     let pkce_challenge = match PkceS256Challenge::parse(raw_challenge) {
         Ok(challenge) => challenge,
         Err(err) => return oauth_error_response(&err),
     };
-    let subject = match ControllerAid::parse(&req.subject_aid) {
-        Ok(aid) => aid,
-        Err(err) => return error_response(StatusCode::BAD_REQUEST, err.to_string()),
+    let Ok(subject) = ControllerAid::parse(&req.subject_aid) else {
+        return error_response(StatusCode::BAD_REQUEST, "invalid subject AID");
     };
-    let key_state_said = match EventSaid::parse(&req.key_state_said) {
-        Ok(said) => said,
-        Err(err) => return error_response(StatusCode::BAD_REQUEST, err.to_string()),
+    match state
+        .oauth
+        .validate_client(req.client_id.clone(), Some(req.redirect_uri.clone()))
+        .await
+    {
+        Ok(Ok(())) => {}
+        Ok(Err(err)) => return oauth_error_response(&err),
+        Err(_err) => return error_response(StatusCode::INTERNAL_SERVER_ERROR, "OAuth unavailable"),
+    }
+
+    // H1/H4/H5: resolve authoritative KEL from witnesses and verify threshold signature off-actor!
+    let resolved = match state.resolve_verified_kel(&subject).await {
+        Ok(resolved) => resolved,
+        Err(err) => return kel_error_response(err),
     };
-    let spec = AuthorizationCodeSpec {
+    if let Some(claimed_tip) = req.presented_tip_said.as_deref()
+        && claimed_tip != resolved.tip_said.to_qb64()
+    {
+        return oauth_error_response(&OAuthError::StaleKeyState);
+    }
+    let transcript = authorize_challenge_transcript(
+        &req.challenge_nonce,
+        state.signer.issuer(),
+        &req.client_id,
+        &req.redirect_uri,
+        pkce_challenge.as_str(),
+        &req.subject_aid,
+    );
+    let sigs = req.signatures_qb64;
+    let verified_kel = resolved.verified;
+    let sig_check = spawn_blocking(move || {
+        verify_keri_threshold_signatures(&verified_kel, transcript.as_bytes(), &sigs)
+    })
+    .await;
+    match sig_check {
+        Ok(Ok(())) => {}
+        Ok(Err(err)) => return oauth_error_response(&err),
+        Err(_join) => {
+            return error_response(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "verification worker failed",
+            );
+        }
+    }
+
+    let spec = VerifiedAuthorizationCodeSpec {
+        challenge_nonce: req.challenge_nonce,
         client_id: req.client_id,
         redirect_uri: req.redirect_uri,
         subject,
-        key_state_said,
+        key_state_said: resolved.tip_said,
         pkce_challenge,
     };
-    match state.oauth.issue_authorization_code(spec).await {
+    match state
+        .oauth
+        .issue_authenticated_authorization_code(spec)
+        .await
+    {
         Ok(Ok(issued)) => Json(issued).into_response(),
         Ok(Err(err)) => oauth_error_response(&err),
-        Err(err) => error_response(StatusCode::INTERNAL_SERVER_ERROR, err.to_string()),
+        Err(_err) => error_response(StatusCode::INTERNAL_SERVER_ERROR, "OAuth unavailable"),
+    }
+}
+
+async fn handle_token_exchange<Id: MeshIdentity + 'static>(
+    state: &GatewayRouterState<Id>,
+    req: TokenHttpRequest,
+    dpop: crate::oauth::DpopProofClaims,
+) -> Response {
+    let (Some(client_id), Some(challenge_nonce), Some(raw_root), Some(raw_delegate), Some(sigs)) = (
+        req.client_id,
+        req.challenge_nonce,
+        req.root_aid,
+        req.delegate_aid,
+        req.delegate_signatures_qb64,
+    ) else {
+        return error_response(
+            StatusCode::BAD_REQUEST,
+            "token-exchange requires client_id, challenge_nonce, root_aid, delegate_aid, and delegate_signatures_qb64",
+        );
+    };
+    let Ok(root_aid) = ControllerAid::parse(&raw_root) else {
+        return error_response(StatusCode::BAD_REQUEST, "invalid root_aid");
+    };
+    let Ok(delegate_controller_aid) = ControllerAid::parse(&raw_delegate) else {
+        return error_response(StatusCode::BAD_REQUEST, "invalid delegate_aid");
+    };
+    let Ok(delegate_aid) = DeviceNodeAid::new(delegate_controller_aid.as_identifier().clone())
+    else {
+        return error_response(StatusCode::BAD_REQUEST, "invalid delegate device AID");
+    };
+    match state.oauth.validate_client(client_id.clone(), None).await {
+        Ok(Ok(())) => {}
+        Ok(Err(err)) => return oauth_error_response(&err),
+        Err(_err) => return error_response(StatusCode::INTERNAL_SERVER_ERROR, "OAuth unavailable"),
+    }
+
+    // H2/H4/H5: resolve BOTH authoritative KELs from witnesses, verify delegation chain, and
+    // verify delegate threshold signature binding dpop.jkt!
+    let root_resolved = match state.resolve_verified_kel(&root_aid).await {
+        Ok(resolved) => resolved,
+        Err(err) => return kel_error_response(err),
+    };
+    let delegate_resolved = match state
+        .resolve_verified_delegated_kel(&delegate_controller_aid, root_resolved.verified.clone())
+        .await
+    {
+        Ok(resolved) => resolved,
+        Err(err) => return kel_error_response(err),
+    };
+    let transcript = token_exchange_transcript(
+        &challenge_nonce,
+        state.signer.issuer(),
+        &client_id,
+        &dpop.jkt,
+        &raw_root,
+        &raw_delegate,
+    );
+    let root_kel = root_resolved.verified;
+    let delegate_kel = delegate_resolved.verified;
+    let proof_check = spawn_blocking(move || {
+        let verifier = Verifier::new(VerificationPolicy::standard());
+        let _chain = verifier
+            .verify_delegation_chain(&delegate_kel, &[&root_kel])
+            .map_err(|err| OAuthError::InvalidDelegationProof {
+                reason: err.to_string(),
+            })?;
+        verify_keri_threshold_signatures(&delegate_kel, transcript.as_bytes(), &sigs)
+    })
+    .await;
+    match proof_check {
+        Ok(Ok(())) => {}
+        Ok(Err(err)) => return oauth_error_response(&err),
+        Err(_join) => {
+            return error_response(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "verification worker failed",
+            );
+        }
+    }
+
+    let spec = VerifiedTokenExchangeSpec {
+        challenge_nonce,
+        client_id,
+        root_aid,
+        key_state_said: root_resolved.tip_said,
+        delegate_aid,
+        dpop,
+    };
+    match state.oauth.complete_delegated_token_exchange(spec).await {
+        Ok(Ok(token)) => Json(token).into_response(),
+        Ok(Err(err)) => oauth_error_response(&err),
+        Err(_err) => error_response(StatusCode::INTERNAL_SERVER_ERROR, "OAuth unavailable"),
     }
 }
 
@@ -377,81 +732,55 @@ async fn oauth_token_endpoint<Id: MeshIdentity + 'static>(
     headers: HeaderMap,
     Json(req): Json<TokenHttpRequest>,
 ) -> Response {
-    let now_unix = match SystemTime::now().duration_since(UNIX_EPOCH) {
-        Ok(elapsed) => elapsed.as_secs(),
-        Err(_) => return oauth_error_response(&OAuthError::ClockUnavailable),
-    };
     let Some(dpop_raw) = headers.get("dpop").and_then(|val| val.to_str().ok()) else {
-        return error_response(StatusCode::UNAUTHORIZED, "missing mandatory DPoP header");
+        return error_response(StatusCode::UNAUTHORIZED, "missing DPoP header");
     };
-    let token_uri = format!(
-        "{}/oauth/token",
-        state.signer.issuer().trim_end_matches('/')
-    );
-    let dpop = match verify_dpop_proof(dpop_raw, "POST", &token_uri, now_unix) {
+    let now = match current_unix_secs() {
+        Ok(now) => now,
+        Err(err) => return oauth_error_response(&err),
+    };
+    let expected_uri = format!("{}/oauth/token", state.signer.issuer());
+    let dpop = match verify_dpop_proof(dpop_raw, "POST", &expected_uri, now) {
         Ok(claims) => claims,
         Err(err) => return oauth_error_response(&OAuthError::Dpop(err)),
     };
 
-    if req.grant_type == "authorization_code" {
-        let (Some(code), Some(client_id), Some(redirect_uri), Some(code_verifier)) =
-            (req.code, req.client_id, req.redirect_uri, req.code_verifier)
-        else {
-            return error_response(
-                StatusCode::BAD_REQUEST,
-                "authorization_code grant requires code, client_id, redirect_uri, and code_verifier",
-            );
-        };
-        let redeem = RedeemAuthorizationCode {
-            code,
-            client_id,
-            redirect_uri,
-            code_verifier,
-            dpop,
-        };
-        return match state.oauth.redeem_authorization_code(redeem).await {
-            Ok(Ok(token)) => Json(token).into_response(),
-            Ok(Err(err)) => oauth_error_response(&err),
-            Err(err) => error_response(StatusCode::INTERNAL_SERVER_ERROR, err.to_string()),
-        };
+    match req.grant_type.as_str() {
+        "authorization_code" => {
+            let (Some(code), Some(client_id), Some(redirect_uri), Some(code_verifier)) =
+                (req.code, req.client_id, req.redirect_uri, req.code_verifier)
+            else {
+                return error_response(
+                    StatusCode::BAD_REQUEST,
+                    "authorization_code grant requires code, client_id, redirect_uri, and code_verifier",
+                );
+            };
+            let redeem = RedeemAuthorizationCode {
+                code,
+                client_id,
+                redirect_uri,
+                code_verifier,
+                dpop,
+            };
+            match state.oauth.redeem_authorization_code(redeem).await {
+                Ok(Ok(token)) => Json(token).into_response(),
+                Ok(Err(err)) => oauth_error_response(&err),
+                Err(_err) => error_response(StatusCode::INTERNAL_SERVER_ERROR, "OAuth unavailable"),
+            }
+        }
+        TOKEN_EXCHANGE_GRANT_TYPE => handle_token_exchange(&state, req, dpop).await,
+        _ => error_response(StatusCode::BAD_REQUEST, "unsupported grant_type"),
     }
-
-    if req.grant_type == TOKEN_EXCHANGE_GRANT_TYPE {
-        let (Some(root_b64), Some(delegate_b64)) = (req.root_kel_b64, req.delegate_kel_b64) else {
-            return error_response(
-                StatusCode::BAD_REQUEST,
-                "token-exchange grant requires root_kel_b64 and delegate_kel_b64",
-            );
-        };
-        let (Ok(root_kel_cesr), Ok(delegate_kel_cesr)) = (
-            URL_SAFE_NO_PAD.decode(root_b64.as_bytes()),
-            URL_SAFE_NO_PAD.decode(delegate_b64.as_bytes()),
-        ) else {
-            return error_response(StatusCode::BAD_REQUEST, "invalid base64url KEL stream");
-        };
-        let spec = TokenExchangeSpec {
-            root_kel_cesr,
-            delegate_kel_cesr,
-            dpop,
-        };
-        return match state.oauth.exchange_delegated_token(spec).await {
-            Ok(Ok(token)) => Json(token).into_response(),
-            Ok(Err(err)) => oauth_error_response(&err),
-            Err(err) => error_response(StatusCode::INTERNAL_SERVER_ERROR, err.to_string()),
-        };
-    }
-
-    error_response(StatusCode::BAD_REQUEST, "unsupported OAuth grant_type")
 }
 
 async fn vp_challenge_endpoint<Id: MeshIdentity + 'static>(
     State(state): State<GatewayRouterState<Id>>,
     Json(req): Json<VpChallengeHttpRequest>,
 ) -> Response {
-    match state.oauth.issue_vp_challenge(req.audience).await {
+    match state.oauth.issue_challenge(req.audience).await {
         Ok(Ok(challenge)) => Json(challenge).into_response(),
         Ok(Err(err)) => oauth_error_response(&err),
-        Err(err) => error_response(StatusCode::INTERNAL_SERVER_ERROR, err.to_string()),
+        Err(_err) => error_response(StatusCode::INTERNAL_SERVER_ERROR, "OAuth unavailable"),
     }
 }
 
@@ -459,14 +788,58 @@ async fn vp_verify_endpoint<Id: MeshIdentity + 'static>(
     State(state): State<GatewayRouterState<Id>>,
     Json(submission): Json<VpSubmission>,
 ) -> Response {
-    match state.oauth.verify_vp_submission(submission).await {
-        Ok(Ok(receipt)) => Json(receipt).into_response(),
+    let Ok(presenter) = ControllerAid::parse(&submission.presenter_aid) else {
+        return error_response(StatusCode::BAD_REQUEST, "invalid presenter AID");
+    };
+    let resolved = match state.resolve_verified_kel(&presenter).await {
+        Ok(resolved) => resolved,
+        Err(err) => return kel_error_response(err),
+    };
+    if let Some(claimed_tip) = submission.presented_tip_said.as_deref()
+        && claimed_tip != resolved.tip_said.to_qb64()
+    {
+        return oauth_error_response(&OAuthError::StaleKeyState);
+    }
+
+    let transcript = vp_challenge_transcript(
+        &submission.nonce,
+        &submission.audience,
+        &submission.presenter_aid,
+    );
+    let sigs = submission.signatures_qb64;
+    let verified_kel = resolved.verified;
+    let sig_check = spawn_blocking(move || {
+        verify_keri_threshold_signatures(&verified_kel, transcript.as_bytes(), &sigs)
+    })
+    .await;
+    match sig_check {
+        Ok(Ok(())) => {}
+        Ok(Err(err)) => return oauth_error_response(&err),
+        Err(_join) => {
+            return error_response(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "verification worker failed",
+            );
+        }
+    }
+
+    match state
+        .oauth
+        .consume_vp_challenge(submission.nonce.clone(), submission.audience)
+        .await
+    {
+        Ok(Ok(())) => Json(VpVerificationReceipt {
+            presenter_aid: submission.presenter_aid,
+            key_state_said: resolved.tip_said.to_qb64(),
+            nonce: submission.nonce,
+        })
+        .into_response(),
         Ok(Err(err)) => oauth_error_response(&err),
-        Err(err) => error_response(StatusCode::INTERNAL_SERVER_ERROR, err.to_string()),
+        Err(_err) => error_response(StatusCode::INTERNAL_SERVER_ERROR, "OAuth unavailable"),
     }
 }
 
-/// Build the complete Axum [`Router`] for `selo-gateway`.
+/// Build the stateless Axum [`Router`] for `selo-gateway`.
 pub fn build_gateway_router<Id: MeshIdentity + 'static>(state: GatewayRouterState<Id>) -> Router {
     Router::new()
         .route(
@@ -474,8 +847,8 @@ pub fn build_gateway_router<Id: MeshIdentity + 'static>(state: GatewayRouterStat
             get(openid_config_endpoint::<Id>),
         )
         .route("/.well-known/jwks.json", get(jwks_endpoint::<Id>))
-        .route("/cesr", post(cesr_submit_endpoint::<Id>))
-        .route("/oobi/{aid}/{role}", get(oobi_endpoint::<Id>))
+        .route("/cesr", post(post_cesr_endpoint::<Id>))
+        .route("/oobi/{aid}/witness", get(oobi_witness_endpoint::<Id>))
         .route("/handles/{handle}", get(resolve_handle_endpoint::<Id>))
         .route("/tel/events", post(record_tel_endpoint::<Id>))
         .route(
@@ -489,18 +862,23 @@ pub fn build_gateway_router<Id: MeshIdentity + 'static>(state: GatewayRouterStat
         .with_state(state)
 }
 
-/// Failure starting or serving [`serve_gateway`].
+/// Failure starting or serving `selo-gateway` over Bombay `BA-13` `App::serve_client_ingress`.
 #[derive(Debug, thiserror::Error)]
 pub enum GatewayServeError {
-    /// Bombay `App::serve_client_ingress` bind, layout, startup, serving, or shutdown failed.
-    #[error("Bombay client ingress serve failed: {0}")]
+    /// Witness pool configuration was invalid (empty or duplicate entries after normalization).
+    #[error("gateway witness pool configuration invalid: {reason}")]
+    InvalidWitnessPool {
+        /// Diagnostic description.
+        reason: String,
+    },
+    /// Bombay client-ingress server failed to start, bind, enforce `NetworkLayout::Client`,
+    /// or shut down cleanly.
+    #[error("Bombay client-ingress server error: {0}")]
     Serve(#[from] ServeError),
 }
 
-/// Run stateless `selo-gateway` via Bombay `BA-13` [`App::serve_client_ingress`].
-///
-/// Compile-time guaranteed to expose zero mesh actors (`NoExposedActors`) and runtime
-/// verified to join the mesh strictly as `NetworkLayout::Client`.
+/// Run the stateless `selo-gateway` HTTP edge using Bombay `BA-13`
+/// [`App::serve_client_ingress`].
 ///
 /// # Errors
 /// Returns [`GatewayServeError`] if `witness_pool` is empty, `identity` is not
@@ -515,6 +893,7 @@ where
         witness_pool,
         registrar,
         token_signer,
+        registered_clients,
     } = config;
     let mut pool_targets = Vec::new();
     for target in witness_pool {
@@ -523,16 +902,27 @@ where
         }
     }
     if pool_targets.is_empty() {
-        pool_targets.push(primary_witness.clone());
+        return Err(GatewayServeError::InvalidWitnessPool {
+            reason: String::from("witness_pool must contain at least one witness NodeAid"),
+        });
     }
     let signer_for_router = token_signer.clone();
     let app = App::new()
         .identity(identity)
-        .actor(OAuthLedgerActor::new(token_signer))
+        .actor(OAuthLedgerActor::new(token_signer, registered_clients))
         .actor(TelRegistryActor::default());
     app.serve_client_ingress(listen_addr, move |running| {
         let witness = running.remote::<WitnessIngress>(primary_witness);
-        let pool = running.remote_fan_out::<WitnessIngress>(pool_targets).ok();
+        let Ok(pool) = running.remote_fan_out::<WitnessIngress>(pool_targets) else {
+            // `pool_targets` was deduplicated and validated non-empty above; return fail-closed
+            // 503 router if the runtime ever rejects fan-out setup.
+            return Router::new().fallback(|| async {
+                error_response(
+                    StatusCode::SERVICE_UNAVAILABLE,
+                    "gateway witness fan-out unavailable",
+                )
+            });
+        };
         let registrar_ref = running.remote::<RegistrarIngress>(registrar);
         let oauth = running.actor::<OAuthLedgerActor, _>();
         let tel = running.actor::<TelRegistryActor, _>();

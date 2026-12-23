@@ -48,6 +48,7 @@ bombay = { package = "bombay-rs", version = "0.20.0" }
 base64 = { version = "0.22.1", default-features = false, features = ["alloc"] }
 bytes = { version = "1.12", default-features = false }
 ciborium = { version = "0.2.2", default-features = false }
+getrandom = "0.4"
 serde = { version = "1", default-features = false, features = ["derive", "alloc"] }
 serde_bytes = { version = "0.11.19", default-features = false, features = ["alloc"] }
 smallvec = { version = "1.16.2", default-features = false }
