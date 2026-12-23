@@ -6,7 +6,8 @@
 //! controller, and [`TopicReceiptAnnouncer`] publishes [`WitnessReceipted`] strictly after
 //! the receipt is durably kept in [`crate::ReceiptStore`].
 
-use std::collections::{BTreeSet, VecDeque};
+use std::collections::VecDeque;
+use std::io;
 use std::sync::Arc;
 
 use bombay::actors::external::{Outcome, Service};
@@ -25,8 +26,8 @@ use crate::witness_receipting::{
     WitnessKelEvent, WitnessTicket, WitnessedKelEvent, WitnessingRefusal, WitnessingUncertainty,
 };
 
-/// Maximum distinct controllers cascaded through one causal escrow drain pass.
-const MAX_CASCADE_CONTROLLERS: usize = 16;
+/// Maximum drain passes executed within one causal escrow wake operation.
+const MAX_CASCADE_PASSES: usize = 16;
 
 /// Announce that this witness durably persisted its receipt for a committed key event.
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -187,7 +188,6 @@ where
     async fn announce_and_cascade(
         &mut self,
         frame: &selo_core::CesrFrame,
-        visited: &mut BTreeSet<ControllerAid>,
         queue: &mut VecDeque<ControllerAid>,
     ) {
         let Ok(parsed) = parse_key_event(frame) else {
@@ -207,10 +207,16 @@ where
             AnnounceWitnessReceipt { notice },
         )
         .await;
-        if visited.len() < MAX_CASCADE_CONTROLLERS && visited.insert(subject.clone()) {
+        if !queue.contains(&subject) {
             queue.push_back(subject);
         }
     }
+}
+
+fn checked_inc(value: usize) -> Result<usize, StoreFault> {
+    value
+        .checked_add(1)
+        .ok_or_else(|| StoreFault::new(io::Error::other("escrow drain counter overflow")))
 }
 
 impl<Escrow, Witness, Announcer> Service<WakeEscrowedForAid, StoreFault>
@@ -231,11 +237,18 @@ where
         operation: WakeEscrowedForAid,
     ) -> Outcome<WakeEscrowedForAid, StoreFault> {
         let mut queue = VecDeque::from([operation.awaited.clone()]);
-        let mut visited = BTreeSet::from([operation.awaited.clone()]);
         let mut report = EscrowWakeReport::default();
         let mut next_ticket: u64 = 0;
+        let mut passes: usize = 0;
 
         while let Some(awaited) = queue.pop_front() {
+            if passes >= MAX_CASCADE_PASSES {
+                break;
+            }
+            passes = match checked_inc(passes) {
+                Ok(next) => next,
+                Err(reason) => return Outcome::Uncertain { operation, reason },
+            };
             let parked = match asked(&mut drainer.escrow, ReadParked { awaited }).await {
                 Outcome::Completed(list) => list.events,
                 Outcome::Rejected { reason, .. } => return Outcome::Rejected { operation, reason },
@@ -246,7 +259,13 @@ where
 
             for event in parked {
                 let ticket = WitnessTicket::new(next_ticket);
-                next_ticket = next_ticket.checked_add(1).unwrap_or(next_ticket);
+                let Some(bumped_ticket) = next_ticket.checked_add(1) else {
+                    return Outcome::Uncertain {
+                        operation,
+                        reason: StoreFault::new(io::Error::other("escrow drain ticket overflow")),
+                    };
+                };
+                next_ticket = bumped_ticket;
                 let frame = event.frame;
                 let resubmit = WitnessKelEvent {
                     ticket,
@@ -260,11 +279,11 @@ where
                     }) => {
                         let _released =
                             asked(&mut drainer.escrow, ReleaseParked { slot: event.slot }).await;
-                        report.receipted =
-                            report.receipted.checked_add(1).unwrap_or(report.receipted);
-                        drainer
-                            .announce_and_cascade(&frame, &mut visited, &mut queue)
-                            .await;
+                        report.receipted = match checked_inc(report.receipted) {
+                            Ok(next) => next,
+                            Err(reason) => return Outcome::Uncertain { operation, reason },
+                        };
+                        drainer.announce_and_cascade(&frame, &mut queue).await;
                     }
                     Outcome::Rejected {
                         reason: WitnessingRefusal::Commit(KelCommitRefusal::Rejected(ref rej)),
@@ -272,8 +291,10 @@ where
                     } if is_terminal_event_rejection(rej) => {
                         let _released =
                             asked(&mut drainer.escrow, ReleaseParked { slot: event.slot }).await;
-                        report.discarded =
-                            report.discarded.checked_add(1).unwrap_or(report.discarded);
+                        report.discarded = match checked_inc(report.discarded) {
+                            Ok(next) => next,
+                            Err(reason) => return Outcome::Uncertain { operation, reason },
+                        };
                     }
                     Outcome::Completed(WitnessedKelEvent {
                         ack: WitnessAck::Escrowed { .. },
@@ -281,10 +302,10 @@ where
                     })
                     | Outcome::Rejected { .. }
                     | Outcome::Uncertain { .. } => {
-                        report.still_parked = report
-                            .still_parked
-                            .checked_add(1)
-                            .unwrap_or(report.still_parked);
+                        report.still_parked = match checked_inc(report.still_parked) {
+                            Ok(next) => next,
+                            Err(reason) => return Outcome::Uncertain { operation, reason },
+                        };
                     }
                 }
             }

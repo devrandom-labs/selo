@@ -71,6 +71,8 @@ macro_rules! receipt_store_laws {
             positions_order_numerically_up_to_the_largest_sequence_number,
             stale_branch_generation_is_refused_on_vacated_later_position,
             delayed_supersession_preserves_newer_branch_receipts_at_later_positions,
+            recovery_landing_on_empty_position_discards_older_branch_receipts,
+            delayed_generation_one_supersession_preserves_generation_two_receipts,
         }
     };
 }
@@ -93,6 +95,7 @@ macro_rules! escrow_store_laws {
             eviction_removes_exactly_the_events_parked_for_their_time_to_live,
             one_eviction_counts_every_expired_event_of_every_controller,
             replayed_parking_keeps_the_first_parked_time,
+            unanchored_delegations_cap_at_half_controller_quota_leaving_room_for_controller,
         }
     };
 }

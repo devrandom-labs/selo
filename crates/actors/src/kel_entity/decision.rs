@@ -1,10 +1,10 @@
 //! The decision a key event log takes on one submitted event.
 
 use keri::{Authority, Disposition, EvidenceKind, KeyState, KeyStateSnapshot, Rejection};
-use keri_events::KeriEvent;
+use keri_events::{KeriEvent, VerifyingKey};
 use mnesis::{Events, events};
 use selo_bombay::EscrowCause;
-use selo_core::PreVerifiedEvent;
+use selo_core::{CommitmentMatch, PreVerifiedEvent, verify_pre_rotation_commitment};
 
 use super::SubmitKelEvent;
 use super::admission::{ReceiptStanding, admit};
@@ -128,9 +128,27 @@ fn validated_state(
     }
 }
 
-/// Verify controller signatures before parking an out-of-order event in escrow so
-/// unauthenticated or junk-signed submissions can neither exhaust escrow quotas nor
-/// poison `(awaited, sn, SAID)` slots (`Sharp Edge #3`).
+/// Verify whether `rot_keys` opens `prior`'s pre-rotation commitment (`prior.next_keys()`).
+fn opens_prior_next_keys(prior: &KeyStateSnapshot, rot_keys: &[VerifyingKey]) -> bool {
+    let prior_next = prior.view().next_keys();
+    rot_keys.iter().any(|revealed| {
+        prior_next.iter().any(|commitment| {
+            matches!(
+                verify_pre_rotation_commitment(revealed, commitment),
+                Ok(CommitmentMatch::Matched)
+            )
+        })
+    })
+}
+
+/// Verify controller authority before parking an out-of-order event in escrow so
+/// unauthenticated submissions can neither exhaust escrow quotas nor poison
+/// `(awaited, sn, SAID)` slots (`Sharp Edge #3`).
+///
+/// - Interactions (`ixn`) must verify against `prior.view().keys()` + `prior.view().threshold()`.
+/// - Out-of-order rotations (`rot`/`drt` at `sn > head + 1`) must reveal keys that open
+///   `prior.view().next_keys()` and satisfy the rotation's signing threshold; arbitrary
+///   attacker self-signed rotations are refused immediately before touching escrow.
 fn verify_out_of_order_signatures(
     prior: Option<&KeyStateSnapshot>,
     event: &PreVerifiedEvent,
@@ -139,19 +157,6 @@ fn verify_out_of_order_signatures(
     let body = event.frame().body();
     let sigs = event.frame().controller_sigs();
     match event.frame().event() {
-        KeriEvent::Rotation(rot) => {
-            Authority::new(rot.keys(), rot.threshold())
-                .verify(body, sigs)
-                .map_err(KelRejection::Refused)?;
-            Ok(rejection)
-        }
-        KeriEvent::DelegatedRotation(drt) => {
-            let rot = drt.rotation();
-            Authority::new(rot.keys(), rot.threshold())
-                .verify(body, sigs)
-                .map_err(KelRejection::Refused)?;
-            Ok(rejection)
-        }
         KeriEvent::Interaction(_) => {
             let Some(prior_state) = prior else {
                 return Err(KelRejection::Refused(rejection));
@@ -162,8 +167,57 @@ fn verify_out_of_order_signatures(
                 .map_err(KelRejection::Refused)?;
             Ok(rejection)
         }
+        KeriEvent::Rotation(rot) => {
+            let Some(prior_state) = prior else {
+                return Err(KelRejection::Refused(rejection));
+            };
+            if !opens_prior_next_keys(prior_state, rot.keys()) {
+                return Err(KelRejection::Refused(rejection));
+            }
+            Authority::new(rot.keys(), rot.threshold())
+                .verify(body, sigs)
+                .map_err(KelRejection::Refused)?;
+            Ok(rejection)
+        }
+        KeriEvent::DelegatedRotation(drt) => {
+            let Some(prior_state) = prior else {
+                return Err(KelRejection::Refused(rejection));
+            };
+            let rot = drt.rotation();
+            if !opens_prior_next_keys(prior_state, rot.keys()) {
+                return Err(KelRejection::Refused(rejection));
+            }
+            Authority::new(rot.keys(), rot.threshold())
+                .verify(body, sigs)
+                .map_err(KelRejection::Refused)?;
+            Ok(rejection)
+        }
         KeriEvent::Inception(_) | KeriEvent::DelegatedInception(_) => Ok(rejection),
     }
+}
+
+/// Verify that a next-in-line rotation reporting `Awaiting(Signatures)` actually exposes
+/// keys committed in `prior.next_keys()`, preventing attackers from parking arbitrary
+/// self-signed rotations under `PartialSignatures` (`Sharp Edge #3`).
+fn verify_partial_signature_authority(
+    prior: Option<&KeyStateSnapshot>,
+    event: &PreVerifiedEvent,
+    rejection: Rejection,
+) -> Result<Rejection, KelRejection> {
+    let rot_keys = match event.frame().event() {
+        KeriEvent::Rotation(rot) => rot.keys(),
+        KeriEvent::DelegatedRotation(drt) => drt.rotation().keys(),
+        KeriEvent::Inception(_) | KeriEvent::DelegatedInception(_) | KeriEvent::Interaction(_) => {
+            return Ok(rejection);
+        }
+    };
+    let Some(prior_state) = prior else {
+        return Err(KelRejection::Refused(rejection));
+    };
+    if !opens_prior_next_keys(prior_state, rot_keys) {
+        return Err(KelRejection::Refused(rejection));
+    }
+    Ok(rejection)
 }
 
 /// Check witness admission before parking an unanchored delegation or out-of-order
@@ -201,7 +255,9 @@ fn receipt_shortfall(
             (EscrowCause::OutOfOrder, awaited)
         }
         Disposition::Awaiting(EvidenceKind::Signatures) => {
-            (EscrowCause::PartialSignatures, rejection)
+            let awaited = verify_partial_signature_authority(prior, event, rejection)?;
+            check_escrow_designation(prior, event, submission)?;
+            (EscrowCause::PartialSignatures, awaited)
         }
         Disposition::Awaiting(EvidenceKind::DelegationEvidence) => {
             check_escrow_designation(prior, event, submission)?;

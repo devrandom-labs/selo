@@ -4,6 +4,7 @@
 use std::collections::BTreeMap;
 use std::convert::Infallible;
 use std::io;
+use std::num::NonZeroUsize;
 
 use bombay::MailboxCapacity;
 use bombay::actors::external::{AsyncRequest, Outcome, Service};
@@ -152,7 +153,9 @@ pub fn paginate_committed_log(log: &KelAggregateState, query: &KelRangeQuery) ->
         }
         bytes_used = updated;
         frames.push(record.frame.clone());
-        next_index = next_index.saturating_add(1);
+        next_index = next_index
+            .checked_add(1)
+            .ok_or(WitnessRefusal::Unavailable)?;
     }
     if frames.is_empty() {
         return Err(WitnessRefusal::Unavailable);
@@ -168,9 +171,12 @@ pub fn paginate_committed_log(log: &KelAggregateState, query: &KelRangeQuery) ->
     KelRange::new(batch, completeness).map_err(|_range| WitnessRefusal::Unavailable)
 }
 
-/// Resolves live controller key states directly from a witness's [`ReadKelLog`] backend.
+/// Resolves controller key states directly from a single local witness's [`ReadKelLog`]
+/// backend.
 ///
-/// Plugs directly into [`crate::RegistrarBackend`] when Witness and Registrar share one node.
+/// Intended for single-box personal Desktop hubs where Witness and Registrar share one
+/// trust domain. Multi-witness cloud Registrars should plug in [`WitnessQuorumKeyStates`]
+/// backed by a witness pool.
 #[derive(Clone, Debug)]
 pub struct KelReadKeyStates<Reader> {
     reader: Reader,
@@ -257,21 +263,26 @@ type WitnessQueryEvent = EventLayer<QuerySettled, User<MailAddr, WitnessRangeReq
 
 /// Multi-witness quorum [`ResolveControllerKeyState`] resolver (`Sharp Edge #4`).
 ///
-/// Queries every configured witness reader, verifies each returned KEL stream's signatures
-/// and witness receipt threshold (`toad`) with [`selo_verify::Verifier`], selects the
-/// highest verified sequence number across the pool (never allowing a lagging or removed
+/// Queries every configured witness reader, requires at least `min_quorum_witnesses`
+/// witnesses to return a valid witness-receipted KEL verified by [`selo_verify::Verifier`],
+/// selects the highest verified sequence number across the pool (never allowing a lagging
 /// witness to pin stale pre-rotation keys), and refuses fail-closed if two witnesses serve
 /// conflicting quorum-verified histories at the same sequence number.
 #[derive(Clone, Debug)]
 pub struct WitnessQuorumKeyStates<Reader> {
     witnesses: Vec<Reader>,
+    min_quorum_witnesses: NonZeroUsize,
 }
 
 impl<Reader> WitnessQuorumKeyStates<Reader> {
-    /// Resolve controller key states across `witnesses`.
+    /// Resolve controller key states across `witnesses`, requiring at least
+    /// `min_quorum_witnesses` verified witness responses.
     #[must_use]
-    pub const fn new(witnesses: Vec<Reader>) -> Self {
-        Self { witnesses }
+    pub const fn new(witnesses: Vec<Reader>, min_quorum_witnesses: NonZeroUsize) -> Self {
+        Self {
+            witnesses,
+            min_quorum_witnesses,
+        }
     }
 }
 
@@ -316,6 +327,7 @@ where
         operation: ResolveControllerKeyState,
     ) -> Outcome<ResolveControllerKeyState, StoreFault> {
         let mut freshest: Option<VerifiedKel> = None;
+        let mut verified_responses: usize = 0;
         let mut last_fault: Option<StoreFault> = None;
 
         for reader in &mut resolver.witnesses {
@@ -356,6 +368,26 @@ where
             } else {
                 freshest = Some(verified);
             }
+            verified_responses = match verified_responses.checked_add(1) {
+                Some(count) => count,
+                None => {
+                    return Outcome::Uncertain {
+                        operation,
+                        reason: StoreFault::new(io::Error::other("witness count overflow")),
+                    };
+                }
+            };
+        }
+
+        if verified_responses < resolver.min_quorum_witnesses.get() {
+            return Outcome::Uncertain {
+                operation,
+                reason: last_fault.unwrap_or_else(|| {
+                    StoreFault::new(io::Error::other(
+                        "fewer than minimum quorum witnesses returned a verified KEL",
+                    ))
+                }),
+            };
         }
 
         match freshest {

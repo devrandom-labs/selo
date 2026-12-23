@@ -424,3 +424,48 @@ pub async fn replayed_parking_keeps_the_first_parked_time<Store: EscrowStore>(
     evicts(store, at(TIME_TO_LIVE_MILLIS), 1).await?;
     holds(store, ALICE, Vec::new()).await
 }
+
+/// Unanchored delegations parked under one awaited controller cap at half of its
+/// per-controller quota (minimum one), leaving room for the controller's own out-of-order
+/// events.
+///
+/// # Errors
+/// Returns the [`ConformanceError`] of the first operation that did not settle as required.
+///
+/// # Panics
+/// Panics, showing both values, when an operation completes with another value than the
+/// one the law requires.
+pub async fn unanchored_delegations_cap_at_half_controller_quota_leaving_room_for_controller<
+    Store: EscrowStore,
+>(
+    store: &mut Store,
+) -> Result<(), ConformanceError> {
+    let first_dip = ParkedEvent {
+        cause: EscrowCause::UnanchoredDelegation,
+        ..event(ALICE, 0, 40)?
+    };
+    let second_dip = ParkedEvent {
+        cause: EscrowCause::UnanchoredDelegation,
+        ..event(ALICE, 0, 41)?
+    };
+    let own_first = event(ALICE, 2, 42)?;
+    let own_second = event(ALICE, 3, 43)?;
+
+    parks(store, &first_dip).await?;
+    let refused = rejected(
+        store,
+        ParkEvent {
+            event: second_dip,
+            parked_at: at(0),
+        },
+    )
+    .await?;
+    let EscrowParkRefusal::ControllerQuotaExceeded { limit } = refused.reason else {
+        return Err(other_refusal(&refused.reason));
+    };
+    assert_eq!(limit.get(), (PER_CONTROLLER / 2).max(1));
+
+    parks(store, &own_first).await?;
+    parks(store, &own_second).await?;
+    holds(store, ALICE, vec![first_dip, own_first, own_second]).await
+}

@@ -247,12 +247,22 @@ where
                         )),
                     };
                 };
-                let min_rev = u64::try_from(evidence.sn.value()).unwrap_or(u64::MAX);
+                let Some(min_authority_revision) = u64::try_from(evidence.sn.value())
+                    .ok()
+                    .and_then(|sn| sn.checked_add(1))
+                else {
+                    return Outcome::Rejected {
+                        operation,
+                        reason: StoreFault::new(std::io::Error::other(
+                            "duplicity sequence number exceeds eviction authority revision range",
+                        )),
+                    };
+                };
                 let eviction = asked(
                     &mut coordinator.evictor,
                     EvictController {
                         controller: operation.subject,
-                        min_authority_revision: min_rev.saturating_add(1),
+                        min_authority_revision,
                     },
                 )
                 .await;

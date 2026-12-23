@@ -287,10 +287,32 @@ where
                 reason: reason @ ReceiptPlacementRefusal::StaleBranchGeneration { .. },
             } => {
                 // The log advanced to a newer supersession branch while this receipt was in
-                // flight: re-check the log so a superseded submitter receives the authoritative
-                // duplicity/invalid-event refusal instead of an opaque unavailability error.
-                let _still_held = self.commit(&operation.coordinate.subject, frame).await?;
-                Err(refused(WitnessingRefusal::Receipt(reason)))
+                // flight: re-check the log. If this event was superseded/truncated, `commit`
+                // returns the authoritative refusal; if this event is still live (recovery
+                // happened at a higher sn), retry once with the log's current branch generation.
+                let Committing::Committed(still_held) =
+                    self.commit(&operation.coordinate.subject, frame).await?
+                else {
+                    return Err(refused(WitnessingRefusal::Receipt(reason)));
+                };
+                let retry = PlaceReceipt {
+                    branch_generation: still_held.log_branch_generation(),
+                    ..operation
+                };
+                match asked(&mut self.receipts, retry).await {
+                    Outcome::Completed(ReceiptPlacement::Stored) => Ok(signed.receipt),
+                    Outcome::Completed(ReceiptPlacement::AlreadyStored { receipt }) => Ok(receipt),
+                    Outcome::Rejected {
+                        operation,
+                        reason: ReceiptPlacementRefusal::OtherEventRecorded { recorded },
+                    } => self.supersede(operation, recorded, frame).await,
+                    Outcome::Rejected { reason, .. } => {
+                        Err(refused(WitnessingRefusal::Receipt(reason)))
+                    }
+                    Outcome::Uncertain { reason, .. } => {
+                        Err(uncertain(WitnessingUncertainty::Receipt(reason)))
+                    }
+                }
             }
             Outcome::Rejected { reason, .. } => Err(refused(WitnessingRefusal::Receipt(reason))),
             Outcome::Uncertain { reason, .. } => {

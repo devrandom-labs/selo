@@ -98,12 +98,23 @@ impl FjallReceiptStore {
                     &placement.receipt,
                 ))
                 .map_err(refused_before_writing)?;
-                writing.insert(&self.receipts, key, record);
                 if placement.branch_generation > current_generation {
                     let encoded_gen = written_record(&placement.branch_generation)
                         .map_err(refused_before_writing)?;
+                    let discarded = Self::older_positions_after(
+                        &writing,
+                        &self.receipts,
+                        &covered.subject,
+                        &key,
+                        placement.branch_generation,
+                    )
+                    .map_err(refused_before_writing)?;
                     writing.insert(&self.receipts, gen_key, encoded_gen);
+                    for obsolete in discarded {
+                        writing.remove(&self.receipts, obsolete);
+                    }
                 }
+                writing.insert(&self.receipts, key, record);
                 commit(writing)?;
                 Ok(ReceiptPlacement::Stored)
             }
@@ -111,7 +122,18 @@ impl FjallReceiptStore {
                 if placement.branch_generation > current_generation {
                     let encoded_gen = written_record(&placement.branch_generation)
                         .map_err(refused_before_writing)?;
+                    let discarded = Self::older_positions_after(
+                        &writing,
+                        &self.receipts,
+                        &covered.subject,
+                        &key,
+                        placement.branch_generation,
+                    )
+                    .map_err(refused_before_writing)?;
                     writing.insert(&self.receipts, gen_key, encoded_gen);
+                    for obsolete in discarded {
+                        writing.remove(&self.receipts, obsolete);
+                    }
                     commit(writing)?;
                 }
                 Ok(ReceiptPlacement::AlreadyStored {
@@ -126,6 +148,28 @@ impl FjallReceiptStore {
         }
     }
 
+    fn older_positions_after(
+        writing: &fjall::SingleWriterWriteTx,
+        receipts: &SingleWriterTxKeyspace,
+        subject: &ControllerAid,
+        from_key: &[u8],
+        cutoff_generation: u64,
+    ) -> Result<Vec<fjall::UserKey>, SideTableFault> {
+        let later = (
+            Bound::Excluded(from_key.to_vec()),
+            Bound::Included(position_key(subject, LAST_POSITION)),
+        );
+        let mut discarded = Vec::new();
+        for position in writing.range(receipts, later) {
+            let (entry_key, raw_value) = position.into_inner().map_err(SideTableFault::Engine)?;
+            let stored: StoredReceipt = read_stored(&raw_value)?;
+            if stored.branch_generation < cutoff_generation {
+                discarded.push(entry_key);
+            }
+        }
+        Ok(discarded)
+    }
+
     fn supersede(
         &self,
         supersession: &SupersedeReceipt,
@@ -137,14 +181,6 @@ impl FjallReceiptStore {
         let current_generation: u64 = read_record(&writing, &self.receipts, &gen_key)
             .map_err(refused_before_writing)?
             .unwrap_or(0);
-        if supersession.branch_generation < current_generation {
-            return Err(WriteHalt::Refused(
-                ReceiptSupersessionRefusal::StaleBranchGeneration {
-                    current: current_generation,
-                    offered: supersession.branch_generation,
-                },
-            ));
-        }
         let held: Option<StoredReceipt> =
             read_record(&writing, &self.receipts, &key).map_err(refused_before_writing)?;
         let Some(held) = held else {
@@ -180,21 +216,14 @@ impl FjallReceiptStore {
         .map_err(refused_before_writing)?;
         let next_generation = current_generation.max(supersession.branch_generation);
         let encoded_gen = written_record(&next_generation).map_err(refused_before_writing)?;
-        let later = (
-            Bound::Excluded(key.clone()),
-            Bound::Included(position_key(&superseding.subject, LAST_POSITION)),
-        );
-        let mut discarded = Vec::new();
-        for position in writing.range(&self.receipts, later) {
-            let (entry_key, raw_value) = position
-                .into_inner()
-                .map_err(SideTableFault::Engine)
-                .map_err(refused_before_writing)?;
-            let stored: StoredReceipt = read_stored(&raw_value).map_err(refused_before_writing)?;
-            if stored.branch_generation < supersession.branch_generation {
-                discarded.push(entry_key);
-            }
-        }
+        let discarded = Self::older_positions_after(
+            &writing,
+            &self.receipts,
+            &superseding.subject,
+            &key,
+            supersession.branch_generation,
+        )
+        .map_err(refused_before_writing)?;
         writing.insert(&self.receipts, key, record);
         writing.insert(&self.receipts, gen_key, encoded_gen);
         for position in discarded {

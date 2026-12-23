@@ -53,6 +53,7 @@ pub struct CommittedKelProof {
     witness: Arc<InfraNodeAid>,
     witness_index: Option<u32>,
     branch_generation: u64,
+    log_branch_generation: u64,
 }
 
 impl CommittedKelProof {
@@ -78,7 +79,10 @@ impl CommittedKelProof {
                 frame: record.frame.clone(),
                 witness: Arc::clone(witness),
                 witness_index: log.witness_index_at(asked.sn, witness),
-                branch_generation: log.branch_generation(),
+                branch_generation: log
+                    .record_branch_generation_at(asked.sn)
+                    .unwrap_or_else(|| log.branch_generation()),
+                log_branch_generation: log.branch_generation(),
             }),
             held => Err(KelProofRefusal::NotCommitted {
                 recorded: held.map(|record| record.event_said.clone()),
@@ -110,9 +114,15 @@ impl CommittedKelProof {
         self.witness_index
     }
 
-    /// Supersession branch generation at which the hosted log proved this event committed.
+    /// Supersession branch generation at which this event was committed.
     #[must_use]
     pub const fn branch_generation(&self) -> u64 {
         self.branch_generation
+    }
+
+    /// Current supersession branch generation of the hosted log when this proof was issued.
+    #[must_use]
+    pub const fn log_branch_generation(&self) -> u64 {
+        self.log_branch_generation
     }
 }

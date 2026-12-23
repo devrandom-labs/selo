@@ -10,6 +10,7 @@
 use std::convert::Infallible;
 use std::future::Future;
 use std::path::Path;
+use std::pin::Pin;
 use std::sync::Arc;
 
 use bombay::actors::external::Service;
@@ -27,8 +28,8 @@ use selo_actors::{
     HandleEntity, HostedDirectoryAllowlists, KelCborCodec, KelEntity, KelReadHandle,
     KelReadKeyStates, MailboxBackend, MailboxWorker, RegistrarBackend, RegistrarIngress,
     RegistrarWorker, ResolveDeviceController, StoreFault, WatcherBackend, WatcherIngress,
-    WatcherWorker, WitnessActor, WitnessAdmissionPolicy, WitnessIngress, WitnessKelQuery,
-    WitnessQueryWorker, WitnessSigner,
+    WatcherWorker, WitnessActor, WitnessIngress, WitnessKelQuery, WitnessQueryWorker,
+    WitnessSigner,
 };
 use selo_bombay::{RelayWakeSignal, SeloTopic, WitnessReceipted};
 use selo_core::{DeviceNodeAid, InfraNodeAid};
@@ -77,16 +78,15 @@ pub struct HubNodeConfig {
 impl HubNodeConfig {
     /// Standard defaults for a multi-role hub whose witness identity is `witness_aid`.
     ///
-    /// Combined hubs host `Registrar` beside `Witness`, so witness admission defaults to
-    /// [`WitnessAdmissionPolicy::AcceptAnyValidEvent`] to ensure rotations that move a
-    /// controller off this witness still advance the hub's KEL when carrying quorum
-    /// receipts from the new witness set (`Sharp Edge #4`).
+    /// Witness admission defaults fail-closed to
+    /// [`selo_actors::WitnessAdmissionPolicy::DesignatedWitnessOnly`] so non-designated
+    /// throwaway inceptions and delegations cannot consume witness storage or escrow quota.
+    /// Multi-witness deployments whose registrar must track rotations off this hub should
+    /// pair the registrar with [`selo_actors::WitnessQuorumKeyStates`] across the witness pool.
     #[must_use]
     pub fn standard(witness_aid: InfraNodeAid) -> Self {
-        let mut witness = WitnessRoleConfig::standard(witness_aid);
-        witness.admission = WitnessAdmissionPolicy::AcceptAnyValidEvent;
         Self {
-            witness,
+            witness: WitnessRoleConfig::standard(witness_aid),
             registrar: RegistrarRoleConfig::standard(),
             relay: RelayRoleConfig::standard(),
             watcher: WatcherRoleConfig::standard(),
@@ -130,6 +130,31 @@ pub enum HubShutdownError {
     /// Closing the durable Fjall event store failed.
     #[error("durable store close failed: {0}")]
     Storage(#[from] NodeStorageFault),
+    /// Both Bombay shutdown and durable Fjall close failed; neither error is discarded.
+    #[error(
+        "Bombay application shutdown failed ({app}) and durable store close failed ({storage})"
+    )]
+    AppAndStorage {
+        /// Error from actor/mesh retirement.
+        app: Box<ShutdownError>,
+        /// Error from closing the Fjall store.
+        storage: Box<NodeStorageFault>,
+    },
+}
+
+fn combine_shutdown_results(
+    app_result: Result<(), ShutdownError>,
+    storage_result: Result<(), NodeStorageFault>,
+) -> Result<(), HubShutdownError> {
+    match (app_result, storage_result) {
+        (Ok(()), Ok(())) => Ok(()),
+        (Err(app), Ok(())) => Err(HubShutdownError::App(app)),
+        (Ok(()), Err(storage)) => Err(HubShutdownError::Storage(storage)),
+        (Err(app), Err(storage)) => Err(HubShutdownError::AppAndStorage {
+            app: Box::new(app),
+            storage: Box::new(storage),
+        }),
+    }
 }
 
 /// Sealed static lifecycle capability implemented for a started hub's [`bombay::RunningApp`].
@@ -137,14 +162,22 @@ pub trait HubLifecycle: Send {
     /// Obtain a [`StopHandle`] requesting graceful hub stop.
     fn stop_handle(&self) -> StopHandle;
     /// Await a stop request, actor termination, or [`bombay::durable::StoreFaultEscalation::FailClosedShutdown`].
+    ///
+    /// Cancel-safe: dropping the returned future before completion preserves the underlying
+    /// stop watch so a subsequent call in `tokio::select!` continues waiting cleanly.
     fn wait_stopped(&mut self) -> impl Future<Output = ()> + Send;
     /// Drain and retire every actor (and mesh session, if meshed) in reverse registration order.
     fn shutdown_app(self) -> impl Future<Output = Result<(), ShutdownError>> + Send;
 }
 
+enum StopWatch<Stopped> {
+    Running(Pin<Box<Stopped>>),
+    Stopped,
+}
+
 struct AppLifecycle<Stopped, Shut> {
     stop_handle: StopHandle,
-    stopped: Option<Stopped>,
+    stopped: StopWatch<Stopped>,
     shutdown: Shut,
 }
 
@@ -159,8 +192,9 @@ where
     }
 
     async fn wait_stopped(&mut self) {
-        if let Some(stopped) = self.stopped.take() {
-            stopped.await;
+        if let StopWatch::Running(stopped) = &mut self.stopped {
+            stopped.as_mut().await;
+            self.stopped = StopWatch::Stopped;
         }
     }
 
@@ -290,9 +324,7 @@ impl<S: HubLifecycle> LocalHubNode<S> {
         drop(duplicities);
         let app_result = app.shutdown_app().await;
         let storage_result = durability.close().await;
-        app_result?;
-        storage_result?;
-        Ok(())
+        combine_shutdown_results(app_result, storage_result)
     }
 }
 
@@ -432,9 +464,7 @@ impl<S: HubLifecycle, Id: MeshIdentity + 'static> MeshedHubNode<S, Id> {
         drop(duplicities);
         let app_result = app.shutdown_app().await;
         let storage_result = durability.close().await;
-        app_result?;
-        storage_result?;
-        Ok(())
+        combine_shutdown_results(app_result, storage_result)
     }
 }
 
@@ -457,8 +487,6 @@ where
     Signer: WitnessSigner + Clone + Sync + 'static,
     Controllers: Service<ResolveDeviceController, StoreFault> + Clone + Sync + 'static,
 {
-    let durability = NodeDurability::open(data_dir).await?;
-    let store_config = durability.store_config();
     let kel_host = kel_hosting(
         config.witness.snapshot_cadence,
         config.witness.idle_passivate_after,
@@ -466,6 +494,8 @@ where
     let handle_host = handle_hosting(config.registrar.idle_passivate_after)?;
     let directory_host = bada_directory_hosting(config.registrar.idle_passivate_after)?;
     let duplicity_host = duplicity_hosting(config.watcher.idle_passivate_after)?;
+    let durability = NodeDurability::open(data_dir).await?;
+    let store_config = durability.store_config();
 
     let receipts = durability.side_tables().receipts();
     let escrow = durability
@@ -566,7 +596,14 @@ where
         })
         .actor_with(|ctx| WatcherIngress::new(ctx.actor::<StopOnShutdown<WatcherWorker>, _>()))
         .start()
-        .await?;
+        .await;
+    let app = match app {
+        Ok(app) => app,
+        Err(err) => {
+            let _ = durability.close().await;
+            return Err(HubStartupError::App(err));
+        }
+    };
 
     let witness_ingress = app.actor::<WitnessIngress, _>();
     let registrar_ingress = app.actor::<RegistrarIngress, _>();
@@ -579,12 +616,12 @@ where
     let duplicities = app.entities::<DuplicityEntity, _>();
 
     let stop_handle = app.stop_handle();
-    let stopped = app.stopped();
+    let stopped = Box::pin(app.stopped());
 
     Ok(LocalHubNode {
         app: AppLifecycle {
             stop_handle,
-            stopped: Some(stopped),
+            stopped: StopWatch::Running(stopped),
             shutdown: move || app.shutdown(),
         },
         durability,
@@ -624,8 +661,6 @@ where
     Signer: WitnessSigner + Clone + Sync + 'static,
     Controllers: Service<ResolveDeviceController, StoreFault> + Clone + Sync + 'static,
 {
-    let durability = NodeDurability::open(data_dir).await?;
-    let store_config = durability.store_config();
     let kel_host = kel_hosting(
         config.witness.snapshot_cadence,
         config.witness.idle_passivate_after,
@@ -633,6 +668,8 @@ where
     let handle_host = handle_hosting(config.registrar.idle_passivate_after)?;
     let directory_host = bada_directory_hosting(config.registrar.idle_passivate_after)?;
     let duplicity_host = duplicity_hosting(config.watcher.idle_passivate_after)?;
+    let durability = NodeDurability::open(data_dir).await?;
+    let store_config = durability.store_config();
 
     let receipts = durability.side_tables().receipts();
     let escrow = durability
@@ -743,7 +780,14 @@ where
             WatcherIngress::new(ctx.actor::<StopOnShutdown<WatcherWorker>, _>()).expose()
         })
         .start()
-        .await?;
+        .await;
+    let app = match app {
+        Ok(app) => app,
+        Err(err) => {
+            let _ = durability.close().await;
+            return Err(HubStartupError::App(err));
+        }
+    };
 
     let topic_setup = async {
         let gated = TopicPublisherConfig::standard()
@@ -805,12 +849,12 @@ where
     let duplicities = app.entities::<DuplicityEntity, _>();
     let mesh_control = app.mesh_control();
     let stop_handle = app.stop_handle();
-    let stopped = app.stopped();
+    let stopped = Box::pin(app.stopped());
 
     Ok(MeshedHubNode {
         app: AppLifecycle {
             stop_handle,
-            stopped: Some(stopped),
+            stopped: StopWatch::Running(stopped),
             shutdown: move || app.shutdown(),
         },
         durability,

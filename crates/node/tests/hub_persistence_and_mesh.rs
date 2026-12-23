@@ -708,3 +708,35 @@ async fn live_mtls_mesh_hub_end_to_end_witness_registrar_keyed_relay_watcher_and
     Box::pin(within(hub.shutdown())).await??;
     Ok(())
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn local_hub_wait_stopped_is_cancel_safe_in_select() -> TestOutcome {
+    let data_dir = TempDir::new()?;
+    let witness_key = infra_key(HUB_SEED)?;
+    let witness_aid = infra_aid(HUB_SEED)?;
+    let controllers = StaticDeviceControllers {
+        owners: BTreeMap::new(),
+    };
+    let mut hub = Box::pin(within(start_local_hub(
+        data_dir.path(),
+        HubNodeConfig::standard(witness_aid),
+        SoftwareWitnessSigner::new(witness_key)?,
+        controllers,
+    )))
+    .await??;
+
+    // Cancel wait_stopped() mid-flight in tokio::select!; the hub must keep running cleanly.
+    let cancelled = tokio::select! {
+        () = hub.wait_stopped() => false,
+        () = tokio::time::sleep(Duration::from_millis(20)) => true,
+    };
+    assert!(cancelled, "hub should still be running after select cancel");
+
+    // Request graceful stop and confirm a subsequent wait_stopped() still observes it.
+    let stop_handle = hub.stop_handle();
+    stop_handle.stop();
+    within(hub.wait_stopped()).await?;
+
+    Box::pin(within(hub.shutdown())).await??;
+    Ok(())
+}

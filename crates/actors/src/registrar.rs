@@ -2,8 +2,10 @@
 //! direct [`HostedDirectoryAllowlists`] lookup over [`BadaDirectoryEntity`].
 //!
 //! `RegistrarIngress` serves `selo.registrar` over `wire = "binary"`:
-//! - `claim_handle` and `publish_directory` fetch the controller's live witness-quorum
-//!   [`KeyStateSnapshot`] via [`ResolveControllerKeyState`] (refusing delegated controllers
+//! - `claim_handle` and `publish_directory` fetch the controller's current verified
+//!   [`KeyStateSnapshot`] via [`ResolveControllerKeyState`] (backed by single-hub
+//!   [`crate::KelReadKeyStates`] on personal hubs or multi-witness
+//!   [`crate::WitnessQuorumKeyStates`] on cloud registrars, refusing delegated controllers
 //!   and stale/rotated keys), then commit through [`HandleEntity`] or [`BadaDirectoryEntity`]
 //!   with automatic [`EntityError::Uncertain`] recovery;
 //! - `resolve_handle` and `resolve_trusted_senders` take `&self`, giving `OperationMutability::ReadOnly`
@@ -51,7 +53,8 @@ pub type HandleResolutionAnswer = Result<HandleResolution, RegistrarRefusal>;
 /// Answer to [`RegistrarIngress::resolve_trusted_senders`].
 pub type TrustedSendersAnswer = Result<Vec<SenderAid>, RegistrarRefusal>;
 
-/// Look up the current witness-quorum [`KeyStateSnapshot`] of a controller.
+/// Look up the current verified [`KeyStateSnapshot`] of a controller from the configured
+/// key-state backend (single-hub local log or multi-witness quorum pool).
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct ResolveControllerKeyState {
     /// Controller whose witness-attested current key state is required.

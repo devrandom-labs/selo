@@ -11,7 +11,7 @@ mod kel_fixtures;
 
 use std::error::Error;
 use std::future::Future;
-use std::num::NonZeroU32;
+use std::num::{NonZeroU32, NonZeroUsize};
 use std::pin::Pin;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -921,11 +921,25 @@ async fn h2_throwaway_delegations_rejected_or_capped_leaving_controller_quota_in
     tables.shutdown().await
 }
 
+async fn commit_to_gate(
+    gate: &mut KelCommitGate<Entities<KelEntity, InMemoryStore, KelCborCodec>>,
+    subject: &ControllerAid,
+    frame: CesrFrame,
+) {
+    let _ = run_service(
+        gate,
+        selo_actors::CommitKelEvent {
+            subject: subject.clone(),
+            frame,
+        },
+    )
+    .await;
+}
+
 #[tokio::test]
 async fn h3_quorum_key_states_prefers_freshest_verified_witness_and_refuses_conflicts()
 -> TestOutcome {
-    let w1 = witness_key(121)?;
-    let w2 = witness_key(122)?;
+    let (w1, w2) = (witness_key(121)?, witness_key(122)?);
     let (k0, k1, k2) = (
         controller_key(123)?,
         controller_key(124)?,
@@ -951,7 +965,6 @@ async fn h3_quorum_key_states_prefers_freshest_verified_witness_and_refuses_conf
 
     let lag_tables = WitnessTables::start(default_limits()?).await?;
     let fresh_tables = WitnessTables::start(default_limits()?).await?;
-
     let mut lag_gate = KelCommitGate::new(
         lag_tables.logs.clone(),
         WitnessCommitTerms {
@@ -969,49 +982,329 @@ async fn h3_quorum_key_states_prefers_freshest_verified_witness_and_refuses_conf
         },
     );
 
-    // Witness 1 only has sn = 0 (stale pre-rotation key k0); Witness 2 has sn = 0..=1 (k1).
-    let _ = run_service(
-        &mut lag_gate,
-        selo_actors::CommitKelEvent {
-            subject: subject.clone(),
-            frame: icp_frame.clone(),
-        },
-    )
-    .await;
-    let _ = run_service(
-        &mut fresh_gate,
-        selo_actors::CommitKelEvent {
-            subject: subject.clone(),
-            frame: icp_frame,
-        },
-    )
-    .await;
-    let _ = run_service(
-        &mut fresh_gate,
-        selo_actors::CommitKelEvent {
-            subject: subject.clone(),
-            frame: rot_frame,
-        },
-    )
-    .await;
+    commit_to_gate(&mut lag_gate, &subject, icp_frame.clone()).await;
+    commit_to_gate(&mut fresh_gate, &subject, icp_frame).await;
+    commit_to_gate(&mut fresh_gate, &subject, rot_frame).await;
 
-    let mut quorum = WitnessQuorumKeyStates::new(vec![
-        KelReadHandle::new(lag_tables.logs.clone(), w1.aid),
-        KelReadHandle::new(fresh_tables.logs.clone(), w2.aid),
-    ]);
-    let resolved = run_service(
-        &mut quorum,
-        ResolveControllerKeyState {
-            controller: subject,
-        },
-    )
-    .await;
-    let Outcome::Completed(snapshot) = resolved else {
+    let two = NonZeroUsize::new(2).ok_or("nz")?;
+    let req = ResolveControllerKeyState {
+        controller: subject.clone(),
+    };
+    let mut single_witness_quorum = WitnessQuorumKeyStates::new(
+        vec![KelReadHandle::new(lag_tables.logs.clone(), w1.aid.clone())],
+        two,
+    );
+    assert!(matches!(
+        run_service(&mut single_witness_quorum, req.clone()).await,
+        Outcome::Uncertain { .. }
+    ));
+
+    let mut quorum = WitnessQuorumKeyStates::new(
+        vec![
+            KelReadHandle::new(lag_tables.logs.clone(), w1.aid.clone()),
+            KelReadHandle::new(fresh_tables.logs.clone(), w2.aid.clone()),
+        ],
+        two,
+    );
+    let Outcome::Completed(snapshot) = run_service(&mut quorum, req.clone()).await else {
         return Err("expected freshest quorum key state".into());
     };
     assert_eq!(snapshot.view().sn().value(), 1);
     assert_eq!(snapshot.view().keys(), &[k1.verifying]);
 
+    // Conflicting quorum-verified history at sn = 1 on witness 1 must fail closed (Rejected).
+    let conflicting_ixn = interaction(&icp, &subject, 1, vec![digest_seal(b"fork-at-1")?])?;
+    let conflicting_frame =
+        signed_frame(&conflicting_ixn, &k0, &[w1.receipt(&conflicting_ixn, 0)?])?;
+    commit_to_gate(&mut lag_gate, &subject, conflicting_frame).await;
+    assert!(matches!(
+        run_service(&mut quorum, req).await,
+        Outcome::Rejected { .. }
+    ));
+
     lag_tables.shutdown().await?;
     fresh_tables.shutdown().await
+}
+
+#[tokio::test]
+async fn h1_fake_next_rotation_and_out_of_order_rotation_refused_before_escrow() -> TestOutcome {
+    let witness = witness_key(141)?;
+    let (k0, k1, attacker_k1, attacker_k2) = (
+        controller_key(142)?,
+        controller_key(143)?,
+        controller_key(144)?,
+        controller_key(145)?,
+    );
+    let icp = inception(&k0, &k1, WitnessSet::of(&[&witness], 1))?;
+    let subject = subject_of(&icp);
+
+    // Fake next-in-line rotation (sn = 1) using an attacker key that does NOT open prior.next_keys().
+    let fake_next_rot = rotation(RotationSpec {
+        subject: &subject,
+        prior: icp.said(),
+        sn: 1,
+        revealed: &attacker_k1,
+        next: &attacker_k2,
+        prior_witnesses: vec![witness.prefix()],
+        removed_witnesses: vec![],
+        witness_threshold: 1,
+    })?;
+    // Self-signed out-of-order rotation (sn = 2 > head + 1) using arbitrary attacker keys.
+    let ooo_rot = rotation(RotationSpec {
+        subject: &subject,
+        prior: fake_next_rot.said(),
+        sn: 2,
+        revealed: &attacker_k2,
+        next: &attacker_k1,
+        prior_witnesses: vec![witness.prefix()],
+        removed_witnesses: vec![],
+        witness_threshold: 1,
+    })?;
+
+    let tables = WitnessTables::start(default_limits()?).await?;
+    let mut receipting = WitnessReceipting {
+        gate: KelCommitGate::new(
+            tables.logs.clone(),
+            WitnessCommitTerms {
+                witness: witness.aid.clone(),
+                admission: WitnessAdmissionPolicy::DesignatedWitnessOnly,
+                event_limit: KelEventLimit::new(NonZeroU32::new(16).ok_or("nz")?),
+            },
+        ),
+        signer: SoftwareWitnessSigner::new(witness_pair(141)?)?,
+        receipts: tables.receipts.clone(),
+        escrow: tables.escrow.clone(),
+    };
+
+    assert!(matches!(
+        run_service(
+            &mut receipting,
+            submit_event(1, signed_frame(&icp, &k0, &[])?)
+        )
+        .await,
+        Outcome::Completed(WitnessedKelEvent {
+            ack: WitnessAck::Receipted { .. },
+            ..
+        })
+    ));
+
+    let fake_next = run_service(
+        &mut receipting,
+        submit_event(2, signed_frame(&fake_next_rot, &attacker_k1, &[])?),
+    )
+    .await;
+    assert!(matches!(
+        fake_next,
+        Outcome::Rejected { ref reason, .. } if reason.to_wire() == WitnessRefusal::InvalidEvent
+    ));
+
+    let ooo = run_service(
+        &mut receipting,
+        submit_event(3, signed_frame(&ooo_rot, &attacker_k2, &[])?),
+    )
+    .await;
+    assert!(matches!(
+        ooo,
+        Outcome::Rejected { ref reason, .. } if reason.to_wire() == WitnessRefusal::InvalidEvent
+    ));
+
+    tables.shutdown().await
+}
+
+async fn submit_ack<W>(
+    witness: &mut W,
+    ticket: u64,
+    frame: CesrFrame,
+) -> Result<WitnessAck, Box<dyn Error>>
+where
+    W: Service<WitnessKelEvent, selo_actors::WitnessingUncertainty>,
+{
+    match run_service(witness, submit_event(ticket, frame)).await {
+        Outcome::Completed(done) => Ok(done.ack),
+        Outcome::Rejected { reason, .. } => Err(format!("witness rejected: {reason:?}").into()),
+        Outcome::Uncertain { reason, .. } => Err(format!("witness uncertain: {reason:?}").into()),
+    }
+}
+
+#[tokio::test]
+async fn m3_same_controller_dip_and_ixn2_both_drain_in_single_cascade() -> TestOutcome {
+    let witness = witness_key(151)?;
+    let (k0, k1) = (controller_key(152)?, controller_key(153)?);
+    let (child_k0, child_k1) = (controller_key(154)?, controller_key(155)?);
+    let icp = inception(&k0, &k1, WitnessSet::of(&[&witness], 1))?;
+    let parent_aid = subject_of(&icp);
+    let dip = delegated_inception(
+        &parent_aid,
+        &child_k0,
+        &child_k1,
+        WitnessSet::of(&[&witness], 1),
+    )?;
+    let child_aid = subject_of(&dip);
+    let ixn1 = interaction(&icp, &parent_aid, 1, vec![digest_seal(b"plain-sn1")?])?;
+    let ixn2_anchor = interaction(&ixn1, &parent_aid, 2, vec![event_seal(&dip, &child_aid, 0)])?;
+
+    let tables = WitnessTables::start(default_limits()?).await?;
+    let base_receipting = WitnessReceipting {
+        gate: KelCommitGate::new(
+            tables.logs.clone(),
+            WitnessCommitTerms {
+                witness: witness.aid.clone(),
+                admission: WitnessAdmissionPolicy::DesignatedWitnessOnly,
+                event_limit: KelEventLimit::new(NonZeroU32::MAX),
+            },
+        ),
+        signer: SoftwareWitnessSigner::new(witness_pair(151)?)?,
+        receipts: tables.receipts.clone(),
+        escrow: tables.escrow.clone(),
+    };
+    let notices = NoticeRecorder {
+        log: tables.notices.clone(),
+    };
+    let mut publishing = PublishingWitnessReceipting {
+        inner: base_receipting.clone(),
+        witness: witness.aid.clone(),
+        receipt_announcements: notices.clone(),
+        escrow_wake: EscrowDrainer {
+            escrow: tables.escrow.clone(),
+            witness: base_receipting,
+            witness_aid: witness.aid.clone(),
+            receipt_announcements: notices,
+        },
+    };
+
+    assert!(matches!(
+        submit_ack(&mut publishing, 1, signed_frame(&icp, &k0, &[])?).await?,
+        WitnessAck::Receipted { .. }
+    ));
+    // Park both dip (sn=0) and ixn2_anchor (sn=2) under parent_aid; dip sorts before ixn2!
+    assert_eq!(
+        submit_ack(&mut publishing, 2, signed_frame(&dip, &child_k0, &[])?).await?,
+        WitnessAck::Escrowed {
+            cause: EscrowCause::UnanchoredDelegation,
+        }
+    );
+    assert_eq!(
+        submit_ack(&mut publishing, 3, signed_frame(&ixn2_anchor, &k0, &[])?).await?,
+        WitnessAck::Escrowed {
+            cause: EscrowCause::OutOfOrder,
+        }
+    );
+    // Submitting ixn1 drains ixn2_anchor on pass 1 and re-drains parent_aid on pass 2 for dip!
+    assert!(matches!(
+        submit_ack(&mut publishing, 4, signed_frame(&ixn1, &k0, &[])?).await?,
+        WitnessAck::Receipted { .. }
+    ));
+
+    let mut rcpt = tables.receipts.clone();
+    assert_receipt_present(
+        &mut rcpt,
+        parent_aid,
+        2,
+        EventSaid::new(ixn2_anchor.said().clone()),
+    )
+    .await?;
+    assert_receipt_present(&mut rcpt, child_aid, 0, EventSaid::new(dip.said().clone())).await?;
+    assert_eq!(within(tables.notices.notices()).await??.len(), 4);
+
+    tables.shutdown().await
+}
+
+#[tokio::test]
+async fn h4_live_event_stalled_during_higher_sn_recovery_retries_and_succeeds() -> TestOutcome {
+    let witness = witness_key(161)?;
+    let (k0, k1, k2) = (
+        controller_key(162)?,
+        controller_key(163)?,
+        controller_key(164)?,
+    );
+    let icp = inception(&k0, &k1, WitnessSet::of(&[&witness], 1))?;
+    let subject = subject_of(&icp);
+    let ixn1 = interaction(&icp, &subject, 1, vec![digest_seal(b"live-sn1")?])?;
+    let ixn2 = interaction(&ixn1, &subject, 2, vec![digest_seal(b"superseded-sn2")?])?;
+    let rot2_prime = rotation(RotationSpec {
+        subject: &subject,
+        prior: ixn1.said(),
+        sn: 2,
+        revealed: &k1,
+        next: &k2,
+        prior_witnesses: vec![witness.prefix()],
+        removed_witnesses: vec![],
+        witness_threshold: 1,
+    })?;
+    let ixn1_said = EventSaid::new(ixn1.said().clone());
+
+    let tables = WitnessTables::start(default_limits()?).await?;
+    let stalled = Arc::new(Notify::new());
+    let release = Arc::new(Notify::new());
+    let receipting = WitnessReceipting {
+        gate: KelCommitGate::new(
+            tables.logs.clone(),
+            WitnessCommitTerms {
+                witness: witness.aid.clone(),
+                admission: WitnessAdmissionPolicy::DesignatedWitnessOnly,
+                event_limit: KelEventLimit::new(NonZeroU32::MAX),
+            },
+        ),
+        signer: SoftwareWitnessSigner::new(witness_pair(161)?)?,
+        receipts: StallingReceiptStore {
+            inner: tables.receipts.clone(),
+            stall_event: ixn1_said.clone(),
+            stalled: Arc::clone(&stalled),
+            release: Arc::clone(&release),
+            hit_once: Arc::new(AtomicBool::new(false)),
+        },
+        escrow: tables.escrow.clone(),
+    };
+    let capacity = MailboxCapacity::new(8)?;
+    let witness_app = Box::pin(within(
+        App::new()
+            .mailbox_capacity(capacity)
+            .actor(
+                WitnessActor::new(capacity)
+                    .stop_on_shutdown()
+                    .with_interpreter(move || receipting.clone()),
+            )
+            .actor_with(|ctx| {
+                WitnessIngress::new(ctx.actor::<StopOnShutdown<WitnessActor>, _>(), fixed_clock)
+            })
+            .start(),
+    ))
+    .await??;
+    let ingress = witness_app.actor::<WitnessIngress, _>();
+
+    assert!(matches!(
+        within(ingress.submit(signed_frame(&icp, &k0, &[])?)).await??,
+        Ok(WitnessAck::Receipted { .. })
+    ));
+
+    // Start ixn1 (sn=1); commits at gen=0, signs, then stalls before PlaceReceipt.
+    let ingress_ixn1 = ingress.clone();
+    let ixn1_frame = signed_frame(&ixn1, &k0, &[])?;
+    let task_ixn1 = tokio::spawn(async move { ingress_ixn1.submit(ixn1_frame).await });
+    within(stalled.notified()).await?;
+
+    // Commit ixn2 (sn=2) and then Rule A recovery rot2' (sn=2), bumping branch_generation to 1
+    // while leaving ixn1 (sn=1) live!
+    assert!(matches!(
+        within(ingress.submit(signed_frame(&ixn2, &k0, &[])?)).await??,
+        Ok(WitnessAck::Receipted { .. })
+    ));
+    assert!(matches!(
+        within(ingress.submit(signed_frame(&rot2_prime, &k1, &[])?)).await??,
+        Ok(WitnessAck::Receipted { .. })
+    ));
+
+    // Release ixn1: PlaceReceipt hits StaleBranchGeneration, re-checks KelCommitGate, sees ixn1
+    // is still live at log_branch_generation = 1, retries PlaceReceipt, and succeeds!
+    release.notify_one();
+    assert!(matches!(
+        within(task_ixn1).await???,
+        Ok(WitnessAck::Receipted { .. })
+    ));
+
+    let mut reader = tables.receipts.clone();
+    assert_receipt_present(&mut reader, subject, 1, ixn1_said).await?;
+
+    within(witness_app.shutdown()).await??;
+    tables.shutdown().await
 }

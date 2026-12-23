@@ -98,6 +98,7 @@ impl InMemoryReceiptTable {
         if outcome.is_ok() && placement.branch_generation > current {
             self.generations
                 .insert(covered.subject.clone(), placement.branch_generation);
+            self.discard_older_after(&ReceiptPosition::of(covered), placement.branch_generation);
         }
         outcome
     }
@@ -109,12 +110,6 @@ impl InMemoryReceiptTable {
             .get(&superseding.subject)
             .copied()
             .unwrap_or(0);
-        if supersession.branch_generation < current {
-            return Err(ReceiptSupersessionRefusal::StaleBranchGeneration {
-                current,
-                offered: supersession.branch_generation,
-            });
-        }
         let position = ReceiptPosition::of(superseding);
         let Some(held) = self.receipts.get_mut(&position) else {
             return Err(ReceiptSupersessionRefusal::NothingRecorded);

@@ -36,6 +36,7 @@ struct GoverningWitnesses {
 struct KelLog {
     key_state: Option<KeyStateSnapshot>,
     records: Vec<CommittedKelRecord>,
+    record_generations: Vec<u64>,
     governing: Vec<GoverningWitnesses>,
     branch_generation: u64,
     health: KelLogHealth,
@@ -79,6 +80,7 @@ impl KelLog {
             return;
         };
         self.records.truncate(kept);
+        self.record_generations.truncate(kept);
         self.governing.retain(|set| set.since < transition.from_sn);
         self.key_state = rewound;
         self.branch_generation = next_generation;
@@ -110,6 +112,7 @@ impl KelLog {
             });
         }
         self.records.push(record.clone());
+        self.record_generations.push(self.branch_generation);
         self.key_state = Some(next);
     }
 }
@@ -217,6 +220,7 @@ impl AggregateState for KelAggregateState {
             log: Arc::new(KelLog {
                 key_state: None,
                 records: Vec::new(),
+                record_generations: Vec::new(),
                 governing: Vec::new(),
                 branch_generation: 0,
                 health: KelLogHealth::Sound,
@@ -254,8 +258,30 @@ impl KelAggregateState {
         self.log.branch_generation
     }
 
-    pub(super) fn with_branch_generation(mut self, branch_generation: u64) -> Self {
-        Arc::make_mut(&mut self.log).branch_generation = branch_generation;
+    /// The branch generation at which the record at `sn` was committed.
+    #[must_use]
+    pub fn record_branch_generation_at(&self, sn: SequenceNo) -> Option<u64> {
+        usize::try_from(sn.value())
+            .ok()
+            .and_then(|index| self.log.record_generations.get(index).copied())
+    }
+
+    pub(super) fn record_generations(&self) -> &[u64] {
+        &self.log.record_generations
+    }
+
+    pub(super) fn restore_generations(
+        mut self,
+        branch_generation: u64,
+        record_generations: Vec<u64>,
+    ) -> Self {
+        let log = Arc::make_mut(&mut self.log);
+        log.branch_generation = branch_generation;
+        if record_generations.len() == log.records.len() {
+            log.record_generations = record_generations;
+        } else {
+            log.record_generations = vec![branch_generation; log.records.len()];
+        }
         self
     }
 

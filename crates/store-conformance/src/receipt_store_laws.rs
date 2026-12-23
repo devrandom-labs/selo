@@ -587,3 +587,73 @@ pub async fn delayed_supersession_preserves_newer_branch_receipts_at_later_posit
     holds_receipt(store, &live_new_branch, &live_receipt).await?;
     holds(store, &obsolete_old_branch, ReceiptLookup::Absent).await
 }
+
+/// A recovery landing on an empty position still advances the subject's branch generation
+/// and discards obsolete older-branch receipts at later positions (`Sharp Edge #1`).
+///
+/// # Errors
+/// Returns the [`ConformanceError`] of the first operation that did not settle as required.
+///
+/// # Panics
+/// Panics, showing both values, when an operation completes with another value than the
+/// one the law requires.
+pub async fn recovery_landing_on_empty_position_discards_older_branch_receipts<
+    Store: ReceiptStore,
+>(
+    store: &mut Store,
+) -> Result<(), ConformanceError> {
+    let old_later = coordinate(ALICE, 2, 12)?;
+    let recovery = coordinate(ALICE, 1, 15)?;
+    let recovery_receipt = frame(0xC1)?;
+
+    // Only sn = 2 had been receipted before the recovery landed at sn = 1.
+    stores(store, &old_later, &frame(0xA2)?).await?;
+    stores_at(store, &recovery, 1, &recovery_receipt).await?;
+
+    holds_receipt(store, &recovery, &recovery_receipt).await?;
+    holds(store, &old_later, ReceiptLookup::Absent).await
+}
+
+/// A delayed generation-1 supersession landing after a generation-2 recovery preserves both
+/// generation-1 and generation-2 receipts at later positions while still superseding
+/// generation-0 (`Sharp Edge #1` multi-generation race).
+///
+/// # Errors
+/// Returns the [`ConformanceError`] of the first operation that did not settle as required.
+///
+/// # Panics
+/// Panics, showing both values, when an operation completes with another value than the
+/// one the law requires.
+pub async fn delayed_generation_one_supersession_preserves_generation_two_receipts<
+    Store: ReceiptStore,
+>(
+    store: &mut Store,
+) -> Result<(), ConformanceError> {
+    let gen0_sn1 = coordinate(ALICE, 1, 11)?;
+    let gen1_sn1 = coordinate(ALICE, 1, 15)?;
+    let gen1_sn2 = coordinate(ALICE, 2, 16)?;
+    let gen2_sn3 = coordinate(ALICE, 3, 17)?;
+    let gen1_sn1_receipt = frame(0xC1)?;
+    let gen1_sn2_receipt = frame(0xC2)?;
+    let gen2_sn3_receipt = frame(0xD3)?;
+
+    stores(store, &gen0_sn1, &frame(0xA1)?).await?;
+    stores_at(store, &gen1_sn2, 1, &gen1_sn2_receipt).await?;
+    stores_at(store, &gen2_sn3, 2, &gen2_sn3_receipt).await?;
+
+    supersedes(
+        store,
+        SupersedeReceipt {
+            coordinate: gen1_sn1.clone(),
+            branch_generation: 1,
+            superseded: gen0_sn1.event_said,
+            receipt: gen1_sn1_receipt.clone(),
+        },
+        ReceiptSupersession::Superseded,
+    )
+    .await?;
+
+    holds_receipt(store, &gen1_sn1, &gen1_sn1_receipt).await?;
+    holds_receipt(store, &gen1_sn2, &gen1_sn2_receipt).await?;
+    holds_receipt(store, &gen2_sn3, &gen2_sn3_receipt).await
+}
