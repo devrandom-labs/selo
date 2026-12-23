@@ -293,6 +293,7 @@
             just
             nixfmt
             pkg-config
+            postgresql
             fenix.packages.${system}.rust-analyzer
           ];
         };

@@ -10,6 +10,8 @@ mod fjall_escrow;
 mod fjall_receipts;
 mod fjall_relay;
 mod hub;
+#[cfg(feature = "postgres")]
+pub mod postgres;
 pub mod registrar;
 pub mod relay;
 mod side_tables;
@@ -43,8 +45,8 @@ pub use watcher::WatcherRoleConfig;
 pub use witness::{
     DEFAULT_ESCROW_LIMITS, DEFAULT_ESCROW_SWEEP_INTERVAL, DEFAULT_KEL_EVENT_LIMIT,
     DEFAULT_WITNESS_IN_FLIGHT, EscrowSweepActions, EscrowSweepActor, EscrowSweepCommand,
-    EscrowSweepCounters, EscrowSweeperHandle, FjallWitnessService, PeriodicEscrowSweeper,
-    WitnessRoleConfig, fjall_witness_service,
+    EscrowSweepCounters, EscrowSweeperHandle, FjallWitnessService, NodeWitnessService,
+    PeriodicEscrowSweeper, WitnessRoleConfig, compose_witness_service, fjall_witness_service,
 };
 
 /// Operational roles selectable via `selo-node --role <role>[,<role>...]`.

@@ -39,6 +39,7 @@ mnesis-fjall = "0.8.0"
 fjall = { version = "3.1", features = ["bytes_1"] }
 tempfile = "3"
 mnesis-postgres = "0.8.0"
+sqlx = { version = "0.9.1", default-features = false, features = ["runtime-tokio", "postgres", "tls-rustls-ring-native-roots"] }
 
 # Actor & mTLS Zenoh mesh runtime (AGPL-3.0-only)
 bombay = { package = "bombay-rs", version = "0.20.0" }

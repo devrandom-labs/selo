@@ -4363,6 +4363,7 @@ dependencies = [
  "selo-store-conformance",
  "selo-verify",
  "serde",
+ "sqlx",
  "tempfile",
  "thiserror",
  "tokio",

@@ -18,8 +18,9 @@ fjall = { workspace = true }
 mnesis = { workspace = true }
 mnesis-store = { workspace = true }
 mnesis-fjall = { workspace = true, features = ["snapshot"] }
-mnesis-postgres = { workspace = true, optional = true }
+mnesis-postgres = { workspace = true, features = ["snapshot"], optional = true }
 serde = { workspace = true, features = ["std", "derive"] }
+sqlx = { workspace = true, optional = true }
 thiserror = { workspace = true, features = ["std"] }
 tokio = { workspace = true, features = ["rt"] }
 
@@ -36,7 +37,7 @@ tokio = { workspace = true, features = ["macros", "rt-multi-thread", "sync", "ti
 
 [features]
 # The Postgres event store, for deployments that run one.
-postgres = ["dep:mnesis-postgres"]
+postgres = ["dep:mnesis-postgres", "dep:sqlx"]
 
 [lints]
 workspace = true

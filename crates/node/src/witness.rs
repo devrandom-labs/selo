@@ -297,32 +297,40 @@ impl Behavior for EscrowSweepActor {
     }
 }
 
+/// Generic type alias for a [`WitnessReceipting`] service with causal escrow draining
+/// and post-receipt topic announcement over any backend `Receipts` and `Escrow`.
+pub type NodeWitnessService<Logs, Signer, Receipts, Escrow, Announcer> =
+    PublishingWitnessReceipting<
+        WitnessReceipting<KelCommitGate<Logs>, Signer, Receipts, Escrow>,
+        Announcer,
+        EscrowDrainer<
+            Escrow,
+            WitnessReceipting<KelCommitGate<Logs>, Signer, Receipts, Escrow>,
+            Announcer,
+        >,
+    >;
+
 /// Type alias for a Fjall-backed [`WitnessReceipting`] service with causal escrow draining
 /// and post-receipt topic announcement.
-pub type FjallWitnessService<Logs, Signer, Announcer> = PublishingWitnessReceipting<
-    WitnessReceipting<KelCommitGate<Logs>, Signer, FjallReceiptStore, FjallEscrowStore>,
-    Announcer,
-    EscrowDrainer<
-        FjallEscrowStore,
-        WitnessReceipting<KelCommitGate<Logs>, Signer, FjallReceiptStore, FjallEscrowStore>,
-        Announcer,
-    >,
->;
+pub type FjallWitnessService<Logs, Signer, Announcer> =
+    NodeWitnessService<Logs, Signer, FjallReceiptStore, FjallEscrowStore, Announcer>;
 
 /// Compose the witness commit -> sign -> keep/park -> publish -> causal-escrow-wake pipeline
-/// on top of Fjall-backed [`HostedKelLogs`], [`FjallReceiptStore`], and [`FjallEscrowStore`].
+/// on top of any durable [`HostedKelLogs`], receipt store, and escrow store.
 #[must_use]
-pub fn fjall_witness_service<Logs, Signer, Announcer>(
+pub fn compose_witness_service<Logs, Signer, Receipts, Escrow, Announcer>(
     logs: Logs,
     signer: Signer,
-    receipts: FjallReceiptStore,
-    escrow: FjallEscrowStore,
+    receipts: Receipts,
+    escrow: Escrow,
     receipt_announcements: Announcer,
     config: &WitnessRoleConfig,
-) -> FjallWitnessService<Logs, Signer, Announcer>
+) -> NodeWitnessService<Logs, Signer, Receipts, Escrow, Announcer>
 where
     Logs: HostedKelLogs + Clone + 'static,
     Signer: WitnessSigner + Clone + 'static,
+    Receipts: Clone + 'static,
+    Escrow: Clone + 'static,
     Announcer: Service<AnnounceWitnessReceipt, StoreFault> + Clone + 'static,
 {
     let inner = WitnessReceipting {
@@ -343,4 +351,30 @@ where
         receipt_announcements,
         escrow_wake,
     }
+}
+
+/// Compose the witness commit -> sign -> keep/park -> publish -> causal-escrow-wake pipeline
+/// on top of Fjall-backed [`HostedKelLogs`], [`FjallReceiptStore`], and [`FjallEscrowStore`].
+#[must_use]
+pub fn fjall_witness_service<Logs, Signer, Announcer>(
+    logs: Logs,
+    signer: Signer,
+    receipts: FjallReceiptStore,
+    escrow: FjallEscrowStore,
+    receipt_announcements: Announcer,
+    config: &WitnessRoleConfig,
+) -> FjallWitnessService<Logs, Signer, Announcer>
+where
+    Logs: HostedKelLogs + Clone + 'static,
+    Signer: WitnessSigner + Clone + 'static,
+    Announcer: Service<AnnounceWitnessReceipt, StoreFault> + Clone + 'static,
+{
+    compose_witness_service(
+        logs,
+        signer,
+        receipts,
+        escrow,
+        receipt_announcements,
+        config,
+    )
 }
