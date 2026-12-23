@@ -1,6 +1,6 @@
 //! Pure Bombay actors for two-phase per-device wake pacing (`DevicePushPacer`),
-//! bounded concurrent outbound push dispatch (`PushDispatchWorker`), and non-blocking
-//! disposition collection (`PushOutcomeCollector`).
+//! bounded concurrent outbound push dispatch with bounded transient retry
+//! (`PushDispatchWorker`), and cancel-safe disposition collection (`PushOutcomeCollector`).
 
 use std::collections::{BTreeMap, VecDeque};
 
@@ -10,9 +10,10 @@ use bombay::behavior::{
     Actions, ActiveTurn, Behavior, BehaviorActed, BehaviorBase, EventLayer, InitializationTurn,
     InterpreterRequests, MessageProtocol, Never, NoBirths, SendLayer, User,
 };
-use bombay::prelude::{ActorRef, Answer, MailAddr, ReplyHandle};
+use bombay::prelude::{ActorRef, Answer, MailAddr, ReplyHandle, StopOnShutdown, VirtualActors};
 use selo_actors::{ClockFault, StoreInstant};
 use selo_bombay::RelayWakeSignal;
+use selo_core::{CommandSaid, DeviceNodeAid};
 
 use crate::policy::{
     DevicePacingWindow, PacingVerdict, PushDispatchOrder, PushPacerPolicy, PushReservationId,
@@ -23,6 +24,9 @@ use crate::transport::{
 
 /// Clock function reading wall-clock instants for rolling `BackgroundSync` rate limits.
 pub type PushClock = fn() -> Result<StoreInstant, ClockFault>;
+
+/// Default number of automatic retries on transient [`Outcome::Uncertain`] transport faults.
+pub const DEFAULT_MAX_DISPATCH_RETRIES: u8 = 2;
 
 /// Distinguishes one in-flight outbound push dispatch inside [`PushDispatchWorker`].
 #[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd)]
@@ -65,6 +69,17 @@ pub enum PushDisposition {
     ClockUnavailable,
 }
 
+/// Settled wake disposition paired with its target device and command identity.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct SettledPushWake {
+    /// Target mobile device `NodeAid`.
+    pub recipient: DeviceNodeAid,
+    /// Command identifier of the wake signal.
+    pub command_said: CommandSaid,
+    /// Final disposition after pacing, dispatch, and any bounded transient retries.
+    pub disposition: PushDisposition,
+}
+
 /// Result of reserving one wake inside [`DevicePushPacer`] before outbound dispatch.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum PacingReservationOutcome {
@@ -98,33 +113,75 @@ pub enum PushDispatchSettlement {
     },
 }
 
-/// Pure Bombay actor collecting settled [`PushDisposition`]s from concurrent dispatches
-/// so slow provider calls for one device never block urgent wakes for another.
+/// Monotonically sequenced settlement returned by [`PushOutcomeCollector::peek_after`]
+/// so callers remain 100% cancel-safe across `tokio::select!` and timeouts.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct SequencedSettlement {
+    /// Monotonic collector sequence number.
+    pub seq: u64,
+    /// Settled wake disposition.
+    pub wake: SettledPushWake,
+}
+
+/// Cancel-safe pure Bombay actor collecting [`SettledPushWake`] outcomes from concurrent
+/// dispatches.
+///
+/// `record` ALWAYS queues the settled wake into `ready` with a monotonic sequence number
+/// and wakes parked `wait_non_empty` callers. Callers inspect items via idempotent
+/// `peek_after(ack_up_to)` and advance `ack_up_to` only synchronously after `.await`
+/// returns — cancelling ANY future inside `tokio::select!` or `tokio::time::timeout`
+/// NEVER drops or loses a settled wake!
 #[derive(Default)]
 pub struct PushOutcomeCollector {
-    ready: VecDeque<PushDisposition>,
-    waiter: Option<ReplyHandle<PushDisposition>>,
+    next_seq: u64,
+    ready: VecDeque<SequencedSettlement>,
+    waiters: Vec<ReplyHandle<()>>,
+}
+
+impl PushOutcomeCollector {
+    fn prune_acked(&mut self, ack_up_to: Option<u64>) {
+        if let Some(acked) = ack_up_to {
+            while self.ready.front().is_some_and(|entry| entry.seq <= acked) {
+                let _ = self.ready.pop_front();
+            }
+        }
+    }
 }
 
 #[bombay::actor]
 impl PushOutcomeCollector {
-    /// Record a settled disposition, immediately waking a waiting consumer if present.
-    pub fn record(&mut self, disposition: PushDisposition, reply: ReplyHandle<()>) -> Answer {
-        if let Some(waiter) = self.waiter.take() {
-            Answer::batch(vec![waiter.stage(disposition), reply.stage(())])
-        } else {
-            self.ready.push_back(disposition);
-            reply.stage(())
+    /// Enqueue `settled` durably in memory and wake any parked `wait_non_empty` callers.
+    pub fn record(&mut self, settled: SettledPushWake, reply: ReplyHandle<()>) -> Answer {
+        let seq = self.next_seq;
+        if let Some(next) = self.next_seq.checked_add(1) {
+            self.next_seq = next;
         }
+        self.ready
+            .push_back(SequencedSettlement { seq, wake: settled });
+        let mut answers = Vec::new();
+        for waiter in self.waiters.drain(..) {
+            answers.push(waiter.stage(()));
+        }
+        answers.push(reply.stage(()));
+        Answer::batch(answers)
     }
 
-    /// Take the next settled disposition without blocking other actors.
-    pub fn next_settled(&mut self, reply: ReplyHandle<PushDisposition>) -> Answer {
-        if let Some(disposition) = self.ready.pop_front() {
-            reply.stage(disposition)
-        } else {
-            self.waiter = Some(reply);
+    /// Discard any settlements with `seq <= ack_up_to` and peek the next unacknowledged
+    /// [`SequencedSettlement`] without removing it (100% idempotent and cancel-safe).
+    pub fn peek_after(&mut self, ack_up_to: Option<u64>) -> Option<SequencedSettlement> {
+        self.prune_acked(ack_up_to);
+        self.ready.front().cloned()
+    }
+
+    /// Wait until `ready` contains at least one settlement with `seq > ack_up_to`
+    /// (notification-only; cancelling this call never consumes or drops a settlement).
+    pub fn wait_non_empty(&mut self, ack_up_to: Option<u64>, reply: ReplyHandle<()>) -> Answer {
+        self.prune_acked(ack_up_to);
+        if self.ready.is_empty() {
+            self.waiters.push(reply);
             Answer::deferred()
+        } else {
+            reply.stage(())
         }
     }
 }
@@ -132,20 +189,28 @@ impl PushOutcomeCollector {
 /// Request sent to [`PushDispatchWorker`] to execute one reserved outbound push order.
 #[derive(Debug)]
 pub struct PushDispatchOrderRequest {
+    /// Target mobile device `NodeAid`.
+    pub recipient: DeviceNodeAid,
+    /// Command identifier of the wake signal.
+    pub command_said: CommandSaid,
     /// Validated outbound push order.
     pub order: PushDispatchOrder,
     /// Owning device pacer whose reservation must be committed or released on settlement.
     pub pacer: ActorRef<DevicePushPacer>,
     /// Reservation token held in `pacer`.
     pub reservation: PushReservationId,
-    /// Collector receiving the settled [`PushDisposition`].
+    /// Collector receiving the final [`SettledPushWake`].
     pub collector: ActorRef<PushOutcomeCollector>,
 }
 
 struct PendingDispatch {
+    recipient: DeviceNodeAid,
+    command_said: CommandSaid,
+    order: PushDispatchOrder,
     pacer: ActorRef<DevicePushPacer>,
     reservation: PushReservationId,
     collector: ActorRef<PushOutcomeCollector>,
+    retries_remaining: u8,
 }
 
 #[derive(Debug)]
@@ -169,6 +234,10 @@ impl PushTicketCounter {
 
 type PushSettled = Outcome<DispatchPushWake, PushTransportFault>;
 type PushWorkerEvent = EventLayer<PushSettled, User<MailAddr, PushDispatchOrderRequest>>;
+type PushWorkerSends = SendLayer<
+    InterpreterRequests<AsyncRequest<DispatchPushWake, PushTransportFault>>,
+    InterpreterRequests<Answer>,
+>;
 
 fn settle_effect(pending: PendingDispatch, outcome: PushDispatchSettlement) -> Answer {
     Answer::effect(async move {
@@ -178,24 +247,35 @@ fn settle_effect(pending: PendingDispatch, outcome: PushDispatchSettlement) -> A
                 reason: format!("device pacer retired before settling dispatch: {err}"),
             },
         };
-        let _ = pending.collector.record(disposition).await;
+        let _ = pending
+            .collector
+            .record(SettledPushWake {
+                recipient: pending.recipient,
+                command_said: pending.command_said,
+                disposition,
+            })
+            .await;
     })
 }
 
 /// Pure Bombay behavior executing bounded concurrent [`DispatchPushWake`] operations
-/// through a [`crate::PushTransport`] `Service` interpreter.
+/// through a [`crate::PushTransport`] `Service` interpreter, with bounded automatic
+/// retries on transient [`Outcome::Uncertain`] faults.
 pub struct PushDispatchWorker {
     in_flight: MailboxCapacity,
+    max_retries: u8,
     tickets: PushTicketCounter,
     awaiting: BTreeMap<PushTicket, PendingDispatch>,
 }
 
 impl PushDispatchWorker {
-    /// Create a worker allowing at most `in_flight` concurrent outbound push dispatches.
+    /// Create a worker allowing at most `in_flight` concurrent outbound push dispatches
+    /// and retrying transient uncertain transport faults up to `max_retries` times.
     #[must_use]
-    pub const fn new(in_flight: MailboxCapacity) -> Self {
+    pub const fn new(in_flight: MailboxCapacity, max_retries: u8) -> Self {
         Self {
             in_flight,
+            max_retries,
             tickets: PushTicketCounter::starting_at(0),
             awaiting: BTreeMap::new(),
         }
@@ -203,15 +283,21 @@ impl PushDispatchWorker {
 
     fn admit(&mut self, request: PushDispatchOrderRequest) -> Result<DispatchPushWake, Answer> {
         let PushDispatchOrderRequest {
+            recipient,
+            command_said,
             order,
             pacer,
             reservation,
             collector,
         } = request;
         let pending = PendingDispatch {
+            recipient,
+            command_said,
+            order: order.clone(),
             pacer,
             reservation,
             collector,
+            retries_remaining: self.max_retries,
         };
         if self.awaiting.len() >= self.in_flight.get() {
             return Err(settle_effect(
@@ -233,24 +319,53 @@ impl PushDispatchWorker {
         Ok(DispatchPushWake { ticket, order })
     }
 
-    fn answer(&mut self, settled: PushSettled) -> Option<Answer> {
-        let (ticket, settlement) = match settled {
+    fn handle_settled(
+        &mut self,
+        settled: PushSettled,
+    ) -> Actions<MailAddr, Never, PushWorkerSends, NoBirths> {
+        let actions = Actions::cont();
+        match settled {
             Outcome::Completed(receipt) => {
-                (receipt.ticket, PushDispatchSettlement::Delivered(receipt))
+                let Some(pending) = self.awaiting.remove(&receipt.ticket) else {
+                    return actions;
+                };
+                actions.with_send(settle_effect(
+                    pending,
+                    PushDispatchSettlement::Delivered(receipt),
+                ))
             }
             Outcome::Rejected { operation, reason } => {
-                (operation.ticket, PushDispatchSettlement::Refused(reason))
+                let Some(pending) = self.awaiting.remove(&operation.ticket) else {
+                    return actions;
+                };
+                actions.with_send(settle_effect(
+                    pending,
+                    PushDispatchSettlement::Refused(reason),
+                ))
             }
-            Outcome::Uncertain { operation, reason } => (
-                operation.ticket,
-                PushDispatchSettlement::Uncertain {
-                    reason: reason.to_string(),
-                },
-            ),
-        };
-        self.awaiting
-            .remove(&ticket)
-            .map(|pending| settle_effect(pending, settlement))
+            Outcome::Uncertain { operation, reason } => {
+                let Some(mut pending) = self.awaiting.remove(&operation.ticket) else {
+                    return actions;
+                };
+                if let Some(next_retries) = pending.retries_remaining.checked_sub(1)
+                    && let Some(next_ticket) = self.tickets.issue()
+                {
+                    pending.retries_remaining = next_retries;
+                    let retry_order = pending.order.clone();
+                    drop(self.awaiting.insert(next_ticket, pending));
+                    return actions.with_send(AsyncRequest::new(DispatchPushWake {
+                        ticket: next_ticket,
+                        order: retry_order,
+                    }));
+                }
+                actions.with_send(settle_effect(
+                    pending,
+                    PushDispatchSettlement::Uncertain {
+                        reason: reason.to_string(),
+                    },
+                ))
+            }
+        }
     }
 }
 
@@ -284,10 +399,7 @@ impl Behavior for PushDispatchWorker {
                 Ok(operation) => actions.with_send(AsyncRequest::new(operation)),
                 Err(refusal) => actions.with_send(refusal),
             },
-            EventLayer::Owned(settled) => match self.answer(settled) {
-                Some(answer) => actions.with_send(answer),
-                None => actions,
-            },
+            EventLayer::Owned(settled) => self.handle_settled(settled),
         })
     }
 }
@@ -308,6 +420,137 @@ impl DevicePushPacer {
             policy,
             clock,
         }
+    }
+}
+
+/// Pure Bombay coordinator actor that atomically reserves a slot in the device's
+/// [`DevicePushPacer`] and forwards accepted orders to [`PushDispatchWorker`] (or records
+/// immediate suppressions into [`PushOutcomeCollector`]) inside the Bombay actor runtime,
+/// insulating admission from caller-side `tokio::select!` / timeout cancellations.
+pub struct PushAdmissionActor {
+    pacers: VirtualActors<DevicePushPacer, DeviceNodeAid>,
+    dispatcher: ActorRef<StopOnShutdown<PushDispatchWorker>>,
+    collector: ActorRef<PushOutcomeCollector>,
+    last_admitted: Option<u64>,
+}
+
+impl PushAdmissionActor {
+    /// Wire the admission actor to the keyed `pacers`, outbound `dispatcher`, and `collector`.
+    #[must_use]
+    pub const fn new(
+        pacers: VirtualActors<DevicePushPacer, DeviceNodeAid>,
+        dispatcher: ActorRef<StopOnShutdown<PushDispatchWorker>>,
+        collector: ActorRef<PushOutcomeCollector>,
+    ) -> Self {
+        Self {
+            pacers,
+            dispatcher,
+            collector,
+            last_admitted: None,
+        }
+    }
+}
+
+#[bombay::actor]
+impl PushAdmissionActor {
+    /// Admit one `RelayWakeSignal` exactly once (idempotent by monotonic `admission_seq`
+    /// so caller-side `select!` / timeout cancellation never duplicates or drops a wake).
+    pub fn admit(
+        &mut self,
+        admission_seq: u64,
+        signal: RelayWakeSignal,
+        reply: ReplyHandle<()>,
+    ) -> Answer {
+        if self.last_admitted.is_some_and(|last| admission_seq <= last) {
+            return reply.stage(());
+        }
+        self.last_admitted = Some(admission_seq);
+        let recipient = signal.recipient_node_aid.clone();
+        let command_said = signal.command_said.clone();
+        let pacer = self.pacers.for_key(&recipient);
+        let dispatcher = self.dispatcher.clone();
+        let collector = self.collector.clone();
+        Answer::batch(vec![
+            reply.stage(()),
+            Answer::effect(async move {
+                let outcome = match pacer.reserve(signal).await {
+                    Ok(outcome) => outcome,
+                    Err(err) => {
+                        let _ = collector
+                            .record(SettledPushWake {
+                                recipient,
+                                command_said,
+                                disposition: PushDisposition::DeliveryUncertain {
+                                    reason: format!(
+                                        "device pacer unavailable before reserve: {err}"
+                                    ),
+                                },
+                            })
+                            .await;
+                        return;
+                    }
+                };
+                match outcome {
+                    PacingReservationOutcome::Reserved { reservation, order } => {
+                        let request = PushDispatchOrderRequest {
+                            recipient: recipient.clone(),
+                            command_said: command_said.clone(),
+                            order: *order,
+                            pacer: pacer.clone(),
+                            reservation,
+                            collector: collector.clone(),
+                        };
+                        if let Err(err) = ActorRef::local(&dispatcher).send(request).await {
+                            let disposition = pacer
+                                .settle(
+                                    reservation,
+                                    PushDispatchSettlement::Uncertain {
+                                        reason: format!("push dispatch worker unavailable: {err}"),
+                                    },
+                                )
+                                .await
+                                .unwrap_or_else(|_| PushDisposition::DeliveryUncertain {
+                                    reason: String::from("push dispatch worker unavailable"),
+                                });
+                            let _ = collector
+                                .record(SettledPushWake {
+                                    recipient,
+                                    command_said,
+                                    disposition,
+                                })
+                                .await;
+                        }
+                    }
+                    PacingReservationOutcome::DuplicateSuppressed => {
+                        let _ = collector
+                            .record(SettledPushWake {
+                                recipient,
+                                command_said,
+                                disposition: PushDisposition::DuplicateSuppressed,
+                            })
+                            .await;
+                    }
+                    PacingReservationOutcome::RateLimitedBackgroundSync => {
+                        let _ = collector
+                            .record(SettledPushWake {
+                                recipient,
+                                command_said,
+                                disposition: PushDisposition::RateLimitedBackgroundSync,
+                            })
+                            .await;
+                    }
+                    PacingReservationOutcome::ClockUnavailable => {
+                        let _ = collector
+                            .record(SettledPushWake {
+                                recipient,
+                                command_said,
+                                disposition: PushDisposition::ClockUnavailable,
+                            })
+                            .await;
+                    }
+                }
+            }),
+        ])
     }
 }
 

@@ -1,7 +1,7 @@
 //! Stateless pure-Bombay mobile wake worker (`selo-push`, HLD §5.3 & LLD §4.3.4).
 //!
-//! Subscribes to `selo/relay/wake` over the mTLS Zenoh mesh with bounded startup replay
-//! catch-up and per-session provenance filtering, enforces per-device
+//! Subscribes to `selo/relay/wake` over the mTLS Zenoh mesh with startup and runtime
+//! gap/overflow replay catch-up and per-session provenance filtering, enforces per-device
 //! [`selo_core::WakeClass`] pacing via keyed virtual [`DevicePushPacer`] actors (`<= 2/hr`
 //! rolling cap on `BackgroundSync` while forwarding `UserActionRequired` immediately with
 //! two-phase reserve/commit), preserves each [`selo_core::SealedPushTeaser`]'s
@@ -16,8 +16,9 @@ mod transport;
 mod worker;
 
 pub use pacer::{
-    DevicePushPacer, PacingReservationOutcome, PushClock, PushDispatchOrderRequest,
-    PushDispatchSettlement, PushDispatchWorker, PushDisposition, PushOutcomeCollector, PushTicket,
+    DEFAULT_MAX_DISPATCH_RETRIES, DevicePushPacer, PacingReservationOutcome, PushAdmissionActor,
+    PushClock, PushDispatchOrderRequest, PushDispatchSettlement, PushDispatchWorker,
+    PushDisposition, PushOutcomeCollector, PushTicket, SequencedSettlement, SettledPushWake,
 };
 pub use policy::{
     DEFAULT_BACKGROUND_CAP_PER_HOUR, DEFAULT_BACKGROUND_WINDOW, DEFAULT_DEDUP_RING_CAPACITY,

@@ -13,7 +13,7 @@
 #[path = "../../node/tests/mesh_support/mod.rs"]
 mod mesh_support;
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::convert::Infallible;
 use std::future::{Future, ready};
 use std::num::{NonZeroU32, NonZeroUsize};
@@ -21,6 +21,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, UNIX_EPOCH};
 
+use bombay::MailboxCapacity;
 use bombay::actors::external::{Outcome, Service};
 use bombay::prelude::App;
 use bombay::remote::TopicSequenceProvenance;
@@ -46,7 +47,7 @@ use selo_node::{HubNodeConfig, RoutingMode, start_meshed_hub};
 use selo_push::{
     DEFAULT_PACER_CAPACITY, DEFAULT_PACER_IDLE_PASSIVATION, DevicePacingWindow, DispatchPushWake,
     PacingVerdict, PushDeliveryReceipt, PushDispatchOrder, PushDisposition, PushPacerPolicy,
-    PushPriorityProfile, PushReservationId, PushTransportFault, PushWorkerConfig,
+    PushPriorityProfile, PushReservationId, PushTransportFault, PushWorkerConfig, SettledPushWake,
     should_admit_provenance, start_push_worker,
 };
 use selo_store_conformance::{device, mailbox_envelope_from};
@@ -329,6 +330,7 @@ async fn live_mtls_relay_to_push_worker_enforces_wake_class_and_binds_offline_te
     let mut hub_cfg = HubNodeConfig::standard(hub_aid);
     hub_cfg.witness.admission = WitnessAdmissionPolicy::AcceptAnyValidEvent;
     hub_cfg.routing = RoutingMode::ForwardingEnabled;
+    hub_cfg.relay.quota_policy.open_per_sender_cap_bytes = 2 * 1024 * 1024;
 
     let controllers = StaticDeviceControllers {
         owners: BTreeMap::from([(phone.clone(), controller.clone())]),
@@ -433,11 +435,20 @@ async fn live_mtls_relay_to_push_worker_enforces_wake_class_and_binds_offline_te
             .disposition,
             EnqueueDisposition::Enqueued
         );
-        let disp = within_step("next_wake_bg", push_worker.next_wake_disposition()).await??;
+        let settled = within_step("next_wake_bg", push_worker.next_wake_disposition())
+            .await??
+            .ok_or("missing bg settlement")?;
+        assert_eq!(settled.recipient, phone);
         if idx <= 2 {
-            assert!(matches!(disp, Some(PushDisposition::Dispatched { .. })));
+            assert!(matches!(
+                settled.disposition,
+                PushDisposition::Dispatched { .. }
+            ));
         } else {
-            assert_eq!(disp, Some(PushDisposition::RateLimitedBackgroundSync));
+            assert_eq!(
+                settled.disposition,
+                PushDisposition::RateLimitedBackgroundSync
+            );
         }
     }
 
@@ -486,11 +497,13 @@ async fn live_mtls_relay_to_push_worker_enforces_wake_class_and_binds_offline_te
         .disposition,
         EnqueueDisposition::Enqueued
     );
-    let urgent_disp =
-        within_step("next_wake_urgent", push_worker.next_wake_disposition()).await??;
+    let urgent_settled = within_step("next_wake_urgent", push_worker.next_wake_disposition())
+        .await??
+        .ok_or("missing urgent settlement")?;
+    assert_eq!(urgent_settled.recipient, phone);
     assert!(matches!(
-        urgent_disp,
-        Some(PushDisposition::Dispatched { .. })
+        urgent_settled.disposition,
+        PushDisposition::Dispatched { .. }
     ));
 
     // Verify 3 dispatches total (2 BackgroundSync + 1 UserAlert; 3rd BackgroundSync dropped).
@@ -607,6 +620,7 @@ async fn replay_catch_up_and_non_blocking_concurrent_dispatch_with_timeout() -> 
     let mut hub_cfg = HubNodeConfig::standard(hub_aid);
     hub_cfg.witness.admission = WitnessAdmissionPolicy::AcceptAnyValidEvent;
     hub_cfg.routing = RoutingMode::ForwardingEnabled;
+    hub_cfg.relay.quota_policy.open_per_sender_cap_bytes = 2 * 1024 * 1024;
 
     let controllers = StaticDeviceControllers {
         owners: BTreeMap::from([
@@ -682,14 +696,17 @@ async fn replay_catch_up_and_non_blocking_concurrent_dispatch_with_timeout() -> 
 
     // M3: Missed wake published while push was offline MUST be replayed and delivered first!
     assert!(push_worker.metrics().replayed_wakes >= 1);
-    let replayed_disp = within_step("replayed_wake", push_worker.next_wake_disposition()).await??;
+    let replayed_settled = within_step("replayed_wake", push_worker.next_wake_disposition())
+        .await??
+        .ok_or("missing replayed settlement")?;
+    assert_eq!(replayed_settled.recipient, laptop);
     assert!(matches!(
-        replayed_disp,
-        Some(PushDisposition::Dispatched { .. })
+        replayed_settled.disposition,
+        PushDisposition::Dispatched { .. }
     ));
 
     // M1: Enqueue slow wake to `phone`, then fast wake to `laptop` immediately after.
-    // Fast `laptop` wake MUST settle BEFORE slow `phone` times out!
+    // Fast `laptop` wake MUST settle strictly BEFORE slow `phone` times out!
     let mut slow_env = mailbox_envelope_from(1, 1, 0x92)?;
     slow_env.recipient_node = phone.clone();
     slow_env.sender_aid = SenderAid::from(phone.clone());
@@ -720,24 +737,194 @@ async fn replay_catch_up_and_non_blocking_concurrent_dispatch_with_timeout() -> 
         EnqueueDisposition::Enqueued
     );
 
-    let first_settled = within_step("first_settled", push_worker.next_wake_disposition()).await??;
-    let second_settled =
-        within_step("second_settled", push_worker.next_wake_disposition()).await??;
+    let first_settled = within_step("first_settled", push_worker.next_wake_disposition())
+        .await??
+        .ok_or("missing first settlement")?;
+    let second_settled = within_step("second_settled", push_worker.next_wake_disposition())
+        .await??
+        .ok_or("missing second settlement")?;
 
-    // One must be Dispatched (fast laptop) and the other DeliveryUncertain (phone timed out at 400ms)!
+    // Strict M1 ordering: fast `laptop` MUST finish Dispatched BEFORE slow `phone` times out!
+    assert_eq!(first_settled.recipient, laptop);
     assert!(matches!(
-        (&first_settled, &second_settled),
-        (
-            Some(PushDisposition::Dispatched { .. }),
-            Some(PushDisposition::DeliveryUncertain { .. }),
-        ) | (
-            Some(PushDisposition::DeliveryUncertain { .. }),
-            Some(PushDisposition::Dispatched { .. }),
-        )
+        first_settled.disposition,
+        PushDisposition::Dispatched { .. }
+    ));
+    assert_eq!(second_settled.recipient, phone);
+    assert!(matches!(
+        second_settled.disposition,
+        PushDisposition::DeliveryUncertain { .. }
     ));
 
     within_step("shutdown_phone", phone_app.shutdown()).await??;
     within_step("shutdown_laptop", laptop_app.shutdown()).await??;
+    Box::pin(within_step("shutdown_push", push_worker.shutdown())).await??;
+    Box::pin(within_step("shutdown_hub", hub.shutdown())).await??;
+    Ok(())
+}
+
+#[derive(Clone, Default)]
+struct FailOncePerCommandTransport {
+    failed_once: Arc<Mutex<BTreeSet<String>>>,
+}
+
+impl Service<DispatchPushWake, PushTransportFault> for FailOncePerCommandTransport {
+    type Runner = Self;
+
+    fn prepare(&mut self) -> Self {
+        self.clone()
+    }
+
+    async fn run(
+        service: Self,
+        operation: DispatchPushWake,
+    ) -> Outcome<DispatchPushWake, PushTransportFault> {
+        let key = operation.order.collapse_key.to_qb64();
+        let first_attempt = service
+            .failed_once
+            .lock()
+            .is_ok_and(|mut guard| guard.insert(key));
+        if first_attempt {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+            return Outcome::Uncertain {
+                operation,
+                reason: PushTransportFault::new(std::io::Error::other(
+                    "simulated transient 503 on first attempt",
+                )),
+            };
+        }
+        Outcome::Completed(PushDeliveryReceipt {
+            ticket: operation.ticket,
+            provider_message_id: format!("retry-ok-{}", operation.ticket.number()),
+        })
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[allow(
+    clippy::too_many_lines,
+    reason = "verifies cancel-safe collector across > in_flight burst (H-D) and bounded transient retry recovery (M-E)"
+)]
+async fn cancel_safe_collector_survives_burst_above_in_flight_and_transient_retry_recovers()
+-> TestOutcome {
+    PUSH_TEST_CLOCK_MS.store(1_700_000_000_000, Ordering::Release);
+    let data_dir = TempDir::new()?;
+    let deployment = LoopbackDeployment::establish()?;
+    let hub_aid = infra_aid(HUB_SEED)?;
+    let hub_node = infra_node(HUB_SEED)?;
+    let household = deployment.household();
+    let controller = household.controller.clone();
+    let phone = household.phone.clone();
+
+    let mut hub_cfg = HubNodeConfig::standard(hub_aid);
+    hub_cfg.witness.admission = WitnessAdmissionPolicy::AcceptAnyValidEvent;
+    hub_cfg.routing = RoutingMode::ForwardingEnabled;
+    hub_cfg.relay.quota_policy.open_per_sender_cap_bytes = 2 * 1024 * 1024;
+
+    let controllers = StaticDeviceControllers {
+        owners: BTreeMap::from([(phone.clone(), controller.clone())]),
+    };
+    let hub = Box::pin(within_step(
+        "start_meshed_hub",
+        start_meshed_hub(
+            data_dir.path(),
+            hub_cfg,
+            deployment.infra_mesh(HUB_SEED, MeshPlacement::Listening)?,
+            SoftwareWitnessSigner::new(infra_key(HUB_SEED)?)?,
+            controllers,
+        ),
+    ))
+    .await??;
+
+    // Small in_flight = 8 with 24 wakes (3x in_flight!) + transient fail-once transport +
+    // deliberate select!/timeout cancellation proves zero leaked settlements (H-D) and
+    // automatic transient retry recovery (M-E)!
+    let mut push_cfg = PushWorkerConfig::standard();
+    push_cfg.clock = controlled_push_clock;
+    push_cfg.in_flight = MailboxCapacity::new(8).unwrap_or_default();
+    push_cfg.max_dispatch_retries = 2;
+    let mut push_worker = Box::pin(within_step(
+        "start_push_worker",
+        start_push_worker(
+            push_cfg,
+            deployment.infra_mesh(PUSH_SEED, MeshPlacement::Connecting)?,
+            &hub_node,
+            FailOncePerCommandTransport::default(),
+        ),
+    ))
+    .await??;
+    assert_eq!(
+        within_step(
+            "wait_for_subscribers",
+            hub.wake_publisher().wait_for_subscribers(CALL_TIMEOUT),
+        )
+        .await??,
+        bombay::remote::TopicSubscriberMatch::Matched
+    );
+
+    let phone_app = Box::pin(within_step(
+        "start_phone_app",
+        App::new()
+            .identity(deployment.device_mesh(&phone, PHONE_SEED)?)
+            .start(),
+    ))
+    .await??;
+    let phone_mailbox = phone_app.remote::<selo_actors::DeviceMailboxActor>(hub_node);
+
+    let total_wakes = 24_u8;
+    let mut expected_saids = BTreeSet::new();
+    for idx in 1_u8..=total_wakes {
+        let mut env = mailbox_envelope_from(1, 1, 0xA0_u8.wrapping_add(idx))?;
+        env.recipient_node = phone.clone();
+        env.sender_aid = SenderAid::from(phone.clone());
+        env.wake_class = WakeClass::UserActionRequired;
+        env.envelope_said = EnvelopeSaid::derive(&env.sealed_envelope)?;
+        expected_saids.insert(env.command_said.clone());
+        assert_eq!(
+            within_step("enqueue_burst", phone_mailbox.enqueue(phone.clone(), env))
+                .await???
+                .disposition,
+            EnqueueDisposition::Enqueued
+        );
+    }
+
+    // Repeatedly cancel `next_wake_disposition()` with short timeouts while draining all 24 wakes!
+    // Before H-D fix, losing > 8 settlements wedged `pending_settlements == max_in_flight` forever!
+    let mut settled_saids = BTreeSet::new();
+    while settled_saids.len() < usize::from(total_wakes) {
+        // Deliberately provoke select!/timeout cancellations on the first few polls.
+        if settled_saids.len() < 12 {
+            let probed = timeout(
+                Duration::from_millis(1),
+                push_worker.next_wake_disposition(),
+            )
+            .await;
+            if let Ok(Ok(Some(SettledPushWake {
+                recipient,
+                command_said,
+                disposition,
+            }))) = probed
+            {
+                assert_eq!(recipient, phone);
+                assert!(matches!(disposition, PushDisposition::Dispatched { .. }));
+                settled_saids.insert(command_said);
+                continue;
+            }
+        }
+        let SettledPushWake {
+            recipient,
+            command_said,
+            disposition,
+        } = within_step("drain_burst", push_worker.next_wake_disposition())
+            .await??
+            .ok_or("stream ended early during burst")?;
+        assert_eq!(recipient, phone);
+        assert!(matches!(disposition, PushDisposition::Dispatched { .. }));
+        settled_saids.insert(command_said);
+    }
+    assert_eq!(settled_saids, expected_saids);
+
+    within_step("shutdown_phone", phone_app.shutdown()).await??;
     Box::pin(within_step("shutdown_push", push_worker.shutdown())).await??;
     Box::pin(within_step("shutdown_hub", hub.shutdown())).await??;
     Ok(())
