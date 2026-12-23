@@ -12,6 +12,7 @@ extern crate std;
 
 mod controller;
 mod custody;
+mod delegation_chain;
 mod envelope_context;
 mod error;
 mod event_framing;
@@ -51,6 +52,7 @@ pub use custody::{
     RotationCustody, SignStagedOrder, Signer, StageRotationOrder, StagedAbandonTarget,
     StagedKeyMaterial,
 };
+pub use delegation_chain::{DelegationChainRoleError, VerifiedDelegationChain};
 pub use envelope_context::{EnvelopeContext, PushTeaserContext};
 pub use error::{
     ControllerError, CustodyError, FrameValidationError, RecoveryError, RelayCryptoError,

@@ -6,6 +6,7 @@ use cesr::core::matter::code::CesrCode;
 use keri::{DelegationContest, DelegationError, Rejection};
 use keri_events::{ConfigTrait, Identifier, KeriEvent, Said, Seal};
 
+use crate::VerificationPolicy;
 use crate::error::VerifyError;
 use crate::event_coordinate::EventCoordinate;
 use crate::kel::{VerifiedEvent, VerifiedKel};
@@ -68,6 +69,23 @@ fn coordinate_slice_of<'a>(
         said_code: said.as_matter().code().as_str(),
         said_raw: said.as_matter().raw(),
     }
+}
+
+/// Refuse a delegator chain deeper than `policy` allows, or one in which `kel` or any
+/// delegator was verified under a witness threshold below the policy floor.
+pub(crate) fn check_delegator_chain_policy(
+    policy: VerificationPolicy,
+    kel: &VerifiedKel,
+    delegator_chain: &[&VerifiedKel],
+) -> Result<(), VerifyError> {
+    let limit = policy.max_delegation_depth_limit();
+    if delegator_chain.len() > limit {
+        return Err(VerifyError::DelegationDepthExceeded { limit });
+    }
+    kel.require_witness_floor(policy)?;
+    delegator_chain
+        .iter()
+        .try_for_each(|delegator| delegator.require_witness_floor(policy))
 }
 
 /// Check K4 delegator identity and `DoNotDelegate` policy BEFORE scanning for an anchor seal.

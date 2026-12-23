@@ -7,7 +7,7 @@ use keri_codec::EventMessage;
 use keri_events::{KeriEvent, Said};
 
 use crate::VerificationPolicy;
-use crate::delegation::build_verified_contest_chain;
+use crate::delegation::{build_verified_contest_chain, check_delegator_chain_policy};
 use crate::error::VerifyError;
 use crate::event_authentication::{authenticate_conflict_candidate, verify_non_adjacent_duplicate};
 use crate::event_coordinate::EventCoordinate;
@@ -39,22 +39,6 @@ pub enum RecoveryVerdict {
     Undecided,
 }
 
-fn check_contest_policy(
-    policy: VerificationPolicy,
-    kel: &VerifiedKel,
-    delegator_chain: &[&VerifiedKel],
-) -> Result<(), VerifyError> {
-    if delegator_chain.len() > policy.max_delegation_depth_limit() {
-        return Err(VerifyError::DelegationDepthExceeded {
-            limit: policy.max_delegation_depth_limit(),
-        });
-    }
-    kel.require_witness_floor(policy)?;
-    delegator_chain
-        .iter()
-        .try_for_each(|delegator| delegator.require_witness_floor(policy))
-}
-
 /// Verify an authenticated single-frame same-sn contest against `kel` and verified
 /// ancestor delegator KELs (Rules A/B1/B2/B3/C).
 pub(crate) fn verify_same_sn_contest_frame(
@@ -63,7 +47,7 @@ pub(crate) fn verify_same_sn_contest_frame(
     candidate_frame: &[u8],
     delegator_chain: &[&VerifiedKel],
 ) -> Result<RecoveryVerdict, VerifyError> {
-    check_contest_policy(policy, kel, delegator_chain)?;
+    check_delegator_chain_policy(policy, kel, delegator_chain)?;
 
     let candidate_msg = parse_single_event_frame(candidate_frame, policy)?;
     let pending = PendingEvent {

@@ -25,6 +25,7 @@ cesr-stream = { workspace = true, features = ["alloc"] }
 keri-events = { workspace = true, features = ["alloc"] }
 keri-codec = { workspace = true, features = ["alloc"] }
 keri = { workspace = true, features = ["alloc", "wire"] }
+smallvec = { workspace = true }
 thiserror = { workspace = true }
 
 [dev-dependencies]

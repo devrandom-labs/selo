@@ -14,6 +14,7 @@ mod blindable_registry;
 mod contest;
 mod credential_registry;
 pub mod delegation;
+mod delegation_chain;
 pub mod envelope;
 pub mod error;
 mod event_authentication;
@@ -39,6 +40,7 @@ use keri::{
 use keri_codec::{CesrFrameLimits, JsonLimits, MostCompactForm, ParsedCesrFrame};
 
 pub use contest::RecoveryVerdict;
+pub use delegation_chain::VerifiedDelegationChain;
 pub use envelope::VerifiedEnvelope;
 pub use error::{RequestFramingError, VerifyError, WitnessCoupleError};
 pub use event_coordinate::EventCoordinate;
@@ -247,6 +249,35 @@ impl Verifier {
         delegator: &VerifiedKel,
     ) -> Result<VerifiedKel, VerifyError> {
         kel::verify_single_kel_stream(self.policy, stream, Some(delegator))
+    }
+
+    /// Name the delegator events the current signing authority of `delegate` rests on,
+    /// given the verified log of every delegator between it and an undelegated root
+    /// (`delegator_chain`, ordered nearest delegator -> root).
+    ///
+    /// Every hop is judged against the delegator log supplied here, which may be later
+    /// than the one the log below it was verified against: the delegator must be the
+    /// identifier that log names, must allow delegation, and must still hold an event
+    /// anchoring that log's latest delegated establishment event. No signature is checked
+    /// again.
+    ///
+    /// # Errors
+    /// - [`VerifyError::DelegationDepthExceeded`] if `delegator_chain` is longer than the
+    ///   policy's maximum delegation depth.
+    /// - [`VerifyError::InsufficientWitnessPolicy`] if `delegate` or a delegator was
+    ///   verified under a witness threshold below the policy floor.
+    /// - [`VerifyError::Rejected`] with a [`keri::DelegationError`]: `DelegatorUnknown` if
+    ///   `delegate`, or a log that is given a delegator, is not delegated;
+    ///   `EvidenceRequired` if the chain ends at a delegated identifier;
+    ///   `DelegatorMismatch` if a log is not that of the delegator named below it;
+    ///   `Denied` if a delegator forbids delegation; `SealNotFound` if a delegator holds no
+    ///   event anchoring the latest delegated establishment event below it.
+    pub fn verify_delegation_chain(
+        &self,
+        delegate: &VerifiedKel,
+        delegator_chain: &[&VerifiedKel],
+    ) -> Result<VerifiedDelegationChain, VerifyError> {
+        delegation_chain::verify_delegation_chain(self.policy, delegate, delegator_chain)
     }
 
     /// Cryptographically verify a single detached `rct` receipt frame against `event`.

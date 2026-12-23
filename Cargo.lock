@@ -3912,6 +3912,7 @@ dependencies = [
  "serde_bytes",
  "serde_json",
  "sha2 0.11.3",
+ "smallvec",
  "subtle",
  "thiserror",
  "x25519-dalek",
@@ -3963,6 +3964,7 @@ dependencies = [
  "keri-rs",
  "proptest",
  "serde_json",
+ "smallvec",
  "thiserror",
 ]
 
