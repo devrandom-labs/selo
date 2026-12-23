@@ -17,6 +17,7 @@ unused-allowed-license = "allow"
 # Third-party dependencies stay restricted to this permissive allowlist.
 allow = [
     "MIT",
+    "MIT-0",
     "Apache-2.0",
     "Apache-2.0 WITH LLVM-exception",
     "BSD-2-Clause",
@@ -42,6 +43,8 @@ exceptions = [
     { crate = "selo-actors", allow = ["AGPL-3.0-only"] },
     { crate = "selo-store-conformance", allow = ["AGPL-3.0-only"] },
     { crate = "selo-node", allow = ["AGPL-3.0-only"] },
+    { crate = "selo-push", allow = ["AGPL-3.0-only"] },
+    { crate = "selo-gateway", allow = ["AGPL-3.0-only"] },
 ]
 
 [licenses.private]
