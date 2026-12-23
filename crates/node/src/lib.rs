@@ -3,29 +3,49 @@
 //! `selo-node` runs `bombay-rs` with `durable` + `remote` and **zero HTTP/Axum**:
 //! cloud nodes run one isolated role per process/DB/key (`--role witness`,
 //! `--role registrar`, `--role relay`, `--role watcher`), while personal
-//! Desktop hubs and single-box self-hosters combine roles cleanly.
+//! Desktop hubs and single-box self-hosters combine roles cleanly on one
+//! `Durability::SyncAll` Fjall event store and companion [`SideTables`].
 
 mod fjall_escrow;
 mod fjall_receipts;
 mod fjall_relay;
+mod hub;
+pub mod registrar;
+pub mod relay;
 mod side_tables;
+mod storage;
+mod topic_slot;
+pub mod watcher;
+pub mod witness;
 
 pub use fjall_escrow::FjallEscrowStore;
 pub use fjall_receipts::FjallReceiptStore;
 pub use fjall_relay::FjallRelayQueue;
+pub use hub::{
+    HubNodeConfig, HubShutdown, HubShutdownError, HubStartupError, LocalHubNode, MeshedHubNode,
+    RoutingMode, start_local_hub, start_meshed_hub,
+};
+pub use registrar::RegistrarRoleConfig;
+pub use relay::RelayRoleConfig;
 pub use side_tables::{SideTableFault, SideTables};
-
-/// Witness role (`KelEntity` + `WitnessRpc` + event-driven `EscrowActor`).
-pub mod witness {}
-
-/// Registrar role (`HandleEntity` + `RegistrarRpc` + BADA `rpy` discovery).
-pub mod registrar {}
-
-/// Relay role (dumb E2EE bounded-TTL store-and-forward queue + `WakeSignal`).
-pub mod relay {}
-
-/// Watcher role (independent duplicity monitoring across witness pools, V0.3).
-pub mod watcher {}
+pub use storage::{
+    BADA_DIRECTORY_STREAM_FAMILY, DEFAULT_IDLE_PASSIVATION, DEFAULT_KEL_SNAPSHOT_CADENCE,
+    DUPLICITY_STREAM_FAMILY, HANDLE_STREAM_FAMILY, KEL_STREAM_FAMILY, NodeDurability,
+    NodeStorageFault, NodeStorageLayout, bada_directory_hosting, duplicity_hosting, handle_hosting,
+    kel_hosting,
+};
+pub use topic_slot::{
+    DeferredReceiptAnnouncer, DeferredWakeAnnouncer, LocalSilentReceiptAnnouncer,
+    LocalSilentWakeAnnouncer, ReceiptTopicSlot, TopicPublisherSlot, TopicSlotCommand,
+    TopicSlotHandle, WakeTopicSlot,
+};
+pub use watcher::WatcherRoleConfig;
+pub use witness::{
+    DEFAULT_ESCROW_LIMITS, DEFAULT_ESCROW_SWEEP_INTERVAL, DEFAULT_KEL_EVENT_LIMIT,
+    DEFAULT_WITNESS_IN_FLIGHT, EscrowSweepActions, EscrowSweepActor, EscrowSweepCommand,
+    EscrowSweepCounters, EscrowSweeperHandle, FjallWitnessService, PeriodicEscrowSweeper,
+    WitnessRoleConfig, fjall_witness_service,
+};
 
 /// Operational roles selectable via `selo-node --role <role>[,<role>...]`.
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Hash)]

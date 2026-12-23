@@ -17,16 +17,22 @@ bytes = { workspace = true }
 fjall = { workspace = true }
 mnesis = { workspace = true }
 mnesis-store = { workspace = true }
-mnesis-fjall = { workspace = true }
+mnesis-fjall = { workspace = true, features = ["snapshot"] }
 mnesis-postgres = { workspace = true, optional = true }
 serde = { workspace = true, features = ["std", "derive"] }
 thiserror = { workspace = true, features = ["std"] }
 tokio = { workspace = true, features = ["rt"] }
 
 [dev-dependencies]
+cesr = { workspace = true, features = ["core", "crypto", "std"] }
+cesr-stream = { workspace = true, features = ["std"] }
+keri = { workspace = true, features = ["std"] }
+keri-events = { workspace = true, features = ["std"] }
+p256 = { version = "0.13.2", default-features = false, features = ["ecdsa"] }
 selo-store-conformance = { workspace = true }
+selo-verify = { workspace = true, features = ["std"] }
 tempfile = { workspace = true }
-tokio = { workspace = true, features = ["macros", "rt-multi-thread", "sync"] }
+tokio = { workspace = true, features = ["macros", "rt-multi-thread", "sync", "time"] }
 
 [features]
 # The Postgres event store, for deployments that run one.
