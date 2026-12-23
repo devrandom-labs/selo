@@ -13,6 +13,7 @@
 
 use std::collections::BTreeMap;
 use std::convert::Infallible;
+use std::future::ready;
 
 use bombay::MailboxCapacity;
 use bombay::actors::external::{AsyncRequest, Outcome, Service};
@@ -28,11 +29,13 @@ use selo_bombay::{
     BadaRevisionReceipt, DeviceDirectoryPublication, HandleClaim, HandleClaimReceipt,
     HandleResolution, NormalizedHandle, RegistrarRefusal, VerifiedHandleRecord,
 };
-use selo_core::{ControllerAid, SenderAid, SequenceNo};
+use selo_core::{ControllerAid, DeviceNodeAid, SenderAid, SequenceNo};
+use selo_verify::{EndpointRoleStanding, VerificationPolicy, Verifier};
 
 use crate::backend_call::asked;
 use crate::bada_directory::{
-    BadaDirectoryEntity, BadaDirectoryId, BadaRejection, DirectoryEntryLimit, PublishDirectoryGrant,
+    BadaDirectoryEntity, BadaDirectoryId, BadaDirectoryState, BadaRejection, DirectoryEntryLimit,
+    DirectoryGrant, DirectoryStanding, PublishDirectoryGrant,
 };
 use crate::cbor::KelCborCodec;
 use crate::device_mailbox::ReadTrustedSenders;
@@ -40,6 +43,7 @@ use crate::handle_entity::{
     ClaimHandleCommand, HandleAggregateId, HandleEntity, HandleRejection, HandleStanding,
 };
 use crate::store_fault::StoreFault;
+use crate::witness_quorum::WitnessTailStatus;
 
 /// Answer to [`RegistrarIngress::claim_handle`].
 pub type HandleClaimAnswer = Result<HandleClaimReceipt, RegistrarRefusal>;
@@ -53,8 +57,28 @@ pub type HandleResolutionAnswer = Result<HandleResolution, RegistrarRefusal>;
 /// Answer to [`RegistrarIngress::resolve_trusted_senders`].
 pub type TrustedSendersAnswer = Result<Vec<SenderAid>, RegistrarRefusal>;
 
-/// Look up the current verified [`KeyStateSnapshot`] of a controller from the configured
-/// key-state backend (single-hub local log or multi-witness quorum pool).
+/// Verified controller key state paired with its witness-pool tail status (`R3-H2`).
+#[derive(Clone, Debug)]
+pub struct ResolvedControllerState {
+    /// Verified controller key state at the longest `toad`-satisfied prefix.
+    pub snapshot: KeyStateSnapshot,
+    /// Whether an authenticated under-`toad` tail exists past `snapshot`.
+    pub tail_status: WitnessTailStatus,
+}
+
+impl ResolvedControllerState {
+    /// Wrap a clean, fully witnessed [`KeyStateSnapshot`].
+    #[must_use]
+    pub const fn clean(snapshot: KeyStateSnapshot) -> Self {
+        Self {
+            snapshot,
+            tail_status: WitnessTailStatus::Clean,
+        }
+    }
+}
+
+/// Look up the current verified [`ResolvedControllerState`] of a controller from the
+/// configured key-state backend (single-hub local log or multi-witness quorum pool).
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct ResolveControllerKeyState {
     /// Controller whose witness-attested current key state is required.
@@ -62,9 +86,45 @@ pub struct ResolveControllerKeyState {
 }
 
 impl OwnedItem for ResolveControllerKeyState {
-    type Accepted = KeyStateSnapshot;
+    type Accepted = ResolvedControllerState;
     type Rejection = StoreFault;
     type Prerequisite = Never;
+}
+
+/// Persist and enforce a root-signed `/end/role/cut` withdrawal of `device` by `controller`
+/// (`R2-H3`, `R2-M1`).
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct RecordDeviceWithdrawal {
+    /// Root controller that signed the `/end/role/cut` reply.
+    pub controller: ControllerAid,
+    /// Device endpoint named in the cut reply.
+    pub device: DeviceNodeAid,
+}
+
+impl OwnedItem for RecordDeviceWithdrawal {
+    type Accepted = ();
+    type Rejection = StoreFault;
+    type Prerequisite = Never;
+}
+
+/// Default no-op revocation sink for local/non-meshed registrars without a mesh directory.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct NoOpRevocationSink;
+
+impl Service<RecordDeviceWithdrawal, StoreFault> for NoOpRevocationSink {
+    type Runner = Self;
+
+    fn prepare(&mut self) -> Self {
+        *self
+    }
+
+    fn run(
+        _sink: Self,
+        _operation: RecordDeviceWithdrawal,
+    ) -> impl std::future::Future<Output = Outcome<RecordDeviceWithdrawal, StoreFault>> + Send + 'static
+    {
+        ready(Outcome::Completed(()))
+    }
 }
 
 /// Reads [`crate::TrustedMailboxSenders`] directly from hosted [`BadaDirectoryEntity`] aggregates.
@@ -194,7 +254,7 @@ impl OwnedItem for RegistrarOperation {
 
 /// Hosted aggregate backend serving every operation of [`RegistrarIngress`].
 #[derive(Debug)]
-pub struct RegistrarBackend<Store, KeyStates>
+pub struct RegistrarBackend<Store, KeyStates, Revocations = NoOpRevocationSink>
 where
     Store: PolicyInbox + 'static,
 {
@@ -206,12 +266,50 @@ where
     pub key_states: KeyStates,
     /// Maximum directory entries kept per controller.
     pub entry_limit: DirectoryEntryLimit,
+    /// Post-commit sink enforcing durable device revocation and mesh eviction (`R2-M1`).
+    pub revocations: Revocations,
 }
 
-impl<Store, KeyStates> Clone for RegistrarBackend<Store, KeyStates>
+impl<Store, KeyStates> RegistrarBackend<Store, KeyStates, NoOpRevocationSink>
+where
+    Store: PolicyInbox + 'static,
+{
+    /// Construct a registrar backend with the default no-op revocation sink.
+    #[must_use]
+    pub const fn new(
+        handles: Entities<HandleEntity, Store, KelCborCodec>,
+        directories: Entities<BadaDirectoryEntity, Store, KelCborCodec>,
+        key_states: KeyStates,
+        entry_limit: DirectoryEntryLimit,
+    ) -> Self {
+        Self {
+            handles,
+            directories,
+            key_states,
+            entry_limit,
+            revocations: NoOpRevocationSink,
+        }
+    }
+
+    /// Attach a durable mesh revocation sink enforced on every device `/end/role/cut`
+    /// across `Changed`, `NoOp`, and recovered outcomes (`R2-M1`).
+    #[must_use]
+    pub fn with_revocations<R>(self, revocations: R) -> RegistrarBackend<Store, KeyStates, R> {
+        RegistrarBackend {
+            handles: self.handles,
+            directories: self.directories,
+            key_states: self.key_states,
+            entry_limit: self.entry_limit,
+            revocations,
+        }
+    }
+}
+
+impl<Store, KeyStates, Revocations> Clone for RegistrarBackend<Store, KeyStates, Revocations>
 where
     Store: PolicyInbox + 'static,
     KeyStates: Clone,
+    Revocations: Clone,
 {
     fn clone(&self) -> Self {
         Self {
@@ -219,16 +317,18 @@ where
             directories: self.directories.clone(),
             key_states: self.key_states.clone(),
             entry_limit: self.entry_limit,
+            revocations: self.revocations.clone(),
         }
     }
 }
 
-impl<Store, KeyStates> Service<RegistrarOperation, Infallible>
-    for RegistrarBackend<Store, KeyStates>
+impl<Store, KeyStates, Revocations> Service<RegistrarOperation, Infallible>
+    for RegistrarBackend<Store, KeyStates, Revocations>
 where
     Store: PolicyInbox + Send + Sync + 'static,
     Store::Error: std::error::Error + Send + Sync,
     KeyStates: Service<ResolveControllerKeyState, StoreFault> + Clone + 'static,
+    Revocations: Service<RecordDeviceWithdrawal, StoreFault> + Clone + 'static,
 {
     type Runner = Self;
 
@@ -261,6 +361,19 @@ where
     }
 }
 
+fn is_authenticated_withdrawal(
+    publication: &DeviceDirectoryPublication,
+    controller_state: &KeyStateSnapshot,
+) -> bool {
+    Verifier::new(VerificationPolicy::standard())
+        .judge_endpoint_role_reply(
+            publication.root_signed_reply.as_bytes(),
+            Some(controller_state),
+            |_claim| None,
+        )
+        .is_ok_and(|auth| auth.standing() == EndpointRoleStanding::Withdrawn)
+}
+
 fn handle_rejection_to_wire(rejection: HandleRejection) -> RegistrarRefusal {
     match rejection {
         HandleRejection::AlreadyTaken { holder } => RegistrarRefusal::HandleTaken { holder },
@@ -285,33 +398,38 @@ fn bada_rejection_to_wire(rejection: &BadaRejection) -> RegistrarRefusal {
     }
 }
 
-impl<Store, KeyStates> RegistrarBackend<Store, KeyStates>
+impl<Store, KeyStates, Revocations> RegistrarBackend<Store, KeyStates, Revocations>
 where
     Store: PolicyInbox + Send + Sync + 'static,
     Store::Error: std::error::Error + Send + Sync,
     KeyStates: Service<ResolveControllerKeyState, StoreFault>,
+    Revocations: Service<RecordDeviceWithdrawal, StoreFault>,
 {
     async fn fetch_root_key_state(
         &mut self,
         controller: &ControllerAid,
-    ) -> Result<KeyStateSnapshot, RegistrarRefusal> {
+    ) -> Result<ResolvedControllerState, RegistrarRefusal> {
         let lookup = ResolveControllerKeyState {
             controller: controller.clone(),
         };
-        let state = match asked(&mut self.key_states, lookup).await {
-            Outcome::Completed(snapshot) => snapshot,
+        let resolved = match asked(&mut self.key_states, lookup).await {
+            Outcome::Completed(state) => state,
             Outcome::Rejected { .. } | Outcome::Uncertain { .. } => {
                 return Err(RegistrarRefusal::Unavailable);
             }
         };
-        if state.view().delegator().is_some() {
+        if resolved.snapshot.view().delegator().is_some() {
             return Err(RegistrarRefusal::UnauthorizedController);
         }
-        Ok(state)
+        Ok(resolved)
     }
 
     async fn claim_handle(&mut self, claim: HandleClaim) -> HandleClaimAnswer {
-        let controller_state = self.fetch_root_key_state(&claim.controller).await?;
+        let resolved = self.fetch_root_key_state(&claim.controller).await?;
+        // R3-H2: Refuse handle claims while an authenticated rotation tail is pending.
+        if resolved.tail_status != WitnessTailStatus::Clean {
+            return Err(RegistrarRefusal::Unavailable);
+        }
         let receipt = HandleClaimReceipt {
             handle: claim.handle.clone(),
             controller: claim.controller.clone(),
@@ -321,7 +439,7 @@ where
             .get(HandleAggregateId::from(claim.handle.clone()));
         let command = ClaimHandleCommand {
             claim: claim.clone(),
-            controller_state,
+            controller_state: resolved.snapshot,
         };
         match entity.handle(command).await {
             Ok(Decision::Changed(_) | Decision::NoOp(_)) => Ok(receipt),
@@ -359,8 +477,15 @@ where
         &mut self,
         publication: DeviceDirectoryPublication,
     ) -> DirectoryPublishAnswer {
-        let controller_state = self.fetch_root_key_state(&publication.controller).await?;
-        let kel_sn = SequenceNo::from(controller_state.view().last_establishment().sn);
+        let resolved = self.fetch_root_key_state(&publication.controller).await?;
+        // R3-H2: Under PendingTail, allow ONLY `/end/role/cut` (Withdrawn) signed by the
+        // last fully witnessed key; refuse `/end/role/add` fail-closed.
+        if resolved.tail_status != WitnessTailStatus::Clean
+            && !is_authenticated_withdrawal(&publication, &resolved.snapshot)
+        {
+            return Err(RegistrarRefusal::Unavailable);
+        }
+        let kel_sn = SequenceNo::from(resolved.snapshot.view().last_establishment().sn);
         let receipt = BadaRevisionReceipt {
             controller: publication.controller.clone(),
             kel_sn,
@@ -371,35 +496,73 @@ where
         let command = PublishDirectoryGrant {
             controller: publication.controller.clone(),
             root_signed_reply: publication.root_signed_reply.clone(),
-            controller_state,
+            controller_state: resolved.snapshot,
             entry_limit: self.entry_limit,
         };
-        match entity.handle(command).await {
-            Ok(Decision::Changed(_) | Decision::NoOp(_)) => Ok(receipt),
-            Ok(Decision::Rejected(rejection)) => Err(bada_rejection_to_wire(&rejection)),
+        let committed_state = match entity.handle(command).await {
+            Ok(Decision::Changed(state) | Decision::NoOp(state)) => state,
+            Ok(Decision::Rejected(rejection)) => return Err(bada_rejection_to_wire(&rejection)),
             Err(EntityError::Uncertain { .. }) => {
-                self.recover_directory_publish(&entity, &publication, receipt)
-                    .await
+                self.recover_directory_publish(&entity, &publication)
+                    .await?
             }
-            Err(_) => Err(RegistrarRefusal::Unavailable),
-        }
+            Err(_) => return Err(RegistrarRefusal::Unavailable),
+        };
+        // R2-M1: Enforce idempotent revocation on Changed, NoOp, AND recovered outcomes
+        // before acknowledging success to the caller.
+        self.enforce_device_withdrawal(&publication, &committed_state)
+            .await?;
+        Ok(receipt)
     }
 
     async fn recover_directory_publish(
         &mut self,
         entity: &EntityRef<BadaDirectoryEntity, Store, KelCborCodec>,
         publication: &DeviceDirectoryPublication,
-        receipt: BadaRevisionReceipt,
-    ) -> DirectoryPublishAnswer {
+    ) -> Result<BadaDirectoryState, RegistrarRefusal> {
         match entity.state().await {
             Ok(state)
                 if state
                     .records()
                     .any(|record| record.root_signed_reply == publication.root_signed_reply) =>
             {
-                Ok(receipt)
+                Ok(state)
             }
             Ok(_) | Err(_) => Err(RegistrarRefusal::CommitUncertain),
+        }
+    }
+
+    async fn enforce_device_withdrawal(
+        &mut self,
+        publication: &DeviceDirectoryPublication,
+        state: &BadaDirectoryState,
+    ) -> Result<(), RegistrarRefusal> {
+        let withdrawn_device = state.records().find_map(|record| {
+            if record.root_signed_reply == publication.root_signed_reply
+                && record.standing == DirectoryStanding::Withdrawn
+                && let DirectoryGrant::Device(device) = &record.grant
+            {
+                Some(device.clone())
+            } else {
+                None
+            }
+        });
+        let Some(device) = withdrawn_device else {
+            return Ok(());
+        };
+        match asked(
+            &mut self.revocations,
+            RecordDeviceWithdrawal {
+                controller: publication.controller.clone(),
+                device,
+            },
+        )
+        .await
+        {
+            Outcome::Completed(()) => Ok(()),
+            Outcome::Rejected { .. } | Outcome::Uncertain { .. } => {
+                Err(RegistrarRefusal::Unavailable)
+            }
         }
     }
 

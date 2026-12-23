@@ -23,7 +23,6 @@ mod cesr_http;
 mod oauth;
 mod router;
 mod tel;
-mod witness_pool;
 
 pub use cesr_http::{
     CESR_ATTACHMENT_HEADER, CESR_CONTENT_TYPE, CesrHttpError, combine_cesr_body_and_attachment,
@@ -41,12 +40,12 @@ pub use oauth::{
 pub use router::{
     GatewayConfig, GatewayRouterState, GatewayServeError, build_gateway_router, serve_gateway,
 };
+pub use selo_actors::{
+    DEFAULT_MAX_CONCURRENT_VERIFICATIONS, DEFAULT_QUORUM_GRACE, DEFAULT_WITNESS_FETCH_TIMEOUT,
+    WitnessPoolClient, default_witness_quorum,
+};
 pub use tel::{
     AnchoredTelStatusProof, RegistryHeadSnapshot, TelEventRecord, TelLookupHit, TelProofError,
     TelRegistryActor, TelSubmission, VerifiedTelTransition, parse_tel_registry_said,
     verify_anchored_tel_timeliness, verify_head_not_superseded_in_kel, verify_tel_transition,
-};
-pub use witness_pool::{
-    DEFAULT_MAX_CONCURRENT_VERIFICATIONS, DEFAULT_QUORUM_GRACE, DEFAULT_WITNESS_FETCH_TIMEOUT,
-    WitnessPoolClient, default_witness_quorum,
 };

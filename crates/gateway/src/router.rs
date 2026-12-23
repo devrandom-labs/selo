@@ -43,7 +43,7 @@ use crate::tel::{
     AnchoredTelStatusProof, TelProofError, TelRegistryActor, TelSubmission,
     parse_tel_registry_said, verify_head_not_superseded_in_kel, verify_tel_transition,
 };
-use crate::witness_pool::{KelResolutionError, WitnessPoolClient};
+use selo_actors::{KelResolutionError, WitnessPoolClient};
 
 /// Configuration for a stateless `selo-gateway` edge node.
 #[derive(Clone)]

@@ -31,6 +31,7 @@ mod witness_actor;
 mod witness_escrow;
 mod witness_ingress;
 mod witness_query;
+pub mod witness_quorum;
 mod witness_receipting;
 mod witness_signer;
 
@@ -81,9 +82,10 @@ pub use receipt_store::{
 };
 pub use registrar::{
     DirectoryPublishAnswer, HandleClaimAnswer, HandleResolutionAnswer, HostedDirectoryAllowlists,
-    RegistrarBackend, RegistrarCommand, RegistrarIngress, RegistrarOperation,
-    RegistrarOperationKind, RegistrarOutcome, RegistrarSettlement, RegistrarTicket,
-    RegistrarWorker, ResolveControllerKeyState, TrustedSendersAnswer,
+    NoOpRevocationSink, RecordDeviceWithdrawal, RegistrarBackend, RegistrarCommand,
+    RegistrarIngress, RegistrarOperation, RegistrarOperationKind, RegistrarOutcome,
+    RegistrarSettlement, RegistrarTicket, RegistrarWorker, ResolveControllerKeyState,
+    ResolvedControllerState, TrustedSendersAnswer,
 };
 pub use relay_queue::{
     AckEnvelopes, EnqueueEnvelope, FetchEnvelopes, InMemoryRelayQueue, InMemoryRelayTable,
@@ -110,6 +112,11 @@ pub use witness_query::{
     QueryTicket, WitnessKelQuery, WitnessQueryWorker, WitnessQuorumKeyStates, WitnessQuorumMember,
     WitnessRangeRequest, WitnessReceiptQuery, WitnessReceiptsScope, paginate_committed_log,
     paginate_receipt_range,
+};
+pub use witness_quorum::{
+    DEFAULT_MAX_CONCURRENT_VERIFICATIONS, DEFAULT_QUORUM_GRACE, DEFAULT_WITNESS_FETCH_TIMEOUT,
+    KelHistoryDecision, KelResolutionError, PersistedKelHistory, ResolvedWitnessKel,
+    WitnessPoolClient, WitnessTailStatus, default_witness_quorum, reconcile_kel_history,
 };
 pub use witness_receipting::{
     WitnessKelEvent, WitnessReceipting, WitnessTicket, WitnessedKelEvent, WitnessingRefusal,

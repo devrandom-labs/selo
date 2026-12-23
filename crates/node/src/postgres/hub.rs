@@ -480,12 +480,12 @@ where
                 ctx.entities::<KelEntity, _>(),
                 witness_aid_for_registrar,
             ));
-            let backend = RegistrarBackend {
-                handles: ctx.entities::<HandleEntity, _>(),
-                directories: ctx.entities::<BadaDirectoryEntity, _>(),
+            let backend = RegistrarBackend::new(
+                ctx.entities::<HandleEntity, _>(),
+                ctx.entities::<BadaDirectoryEntity, _>(),
                 key_states,
-                entry_limit: registrar_cfg.directory_entry_limit,
-            };
+                registrar_cfg.directory_entry_limit,
+            );
             RegistrarWorker::new(registrar_cfg.in_flight)
                 .stop_on_shutdown()
                 .with_interpreter(move || backend.clone())
@@ -665,12 +665,12 @@ where
                 ctx.entities::<KelEntity, _>(),
                 witness_aid_for_registrar,
             ));
-            let backend = RegistrarBackend {
-                handles: ctx.entities::<HandleEntity, _>(),
-                directories: ctx.entities::<BadaDirectoryEntity, _>(),
+            let backend = RegistrarBackend::new(
+                ctx.entities::<HandleEntity, _>(),
+                ctx.entities::<BadaDirectoryEntity, _>(),
                 key_states,
-                entry_limit: registrar_cfg.directory_entry_limit,
-            };
+                registrar_cfg.directory_entry_limit,
+            );
             RegistrarWorker::new(registrar_cfg.in_flight)
                 .stop_on_shutdown()
                 .with_interpreter(move || backend.clone())

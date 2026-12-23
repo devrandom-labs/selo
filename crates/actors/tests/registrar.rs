@@ -37,8 +37,8 @@ use mnesis_store::Store;
 use selo_actors::{
     BadaDirectoryEntity, DirectoryEntryLimit, HANDLE_CLAIM_ROUTE, HandleEntity,
     HostedDirectoryAllowlists, KelCborCodec, ReadTrustedSenders, RegistrarBackend,
-    RegistrarIngress, RegistrarWorker, ResolveControllerKeyState, StoreFault,
-    canonical_handle_claim_payload,
+    RegistrarIngress, RegistrarWorker, ResolveControllerKeyState, ResolvedControllerState,
+    StoreFault, canonical_handle_claim_payload,
 };
 use selo_bombay::{
     BadaRevisionReceipt, DeviceDirectoryPublication, HandleClaim, HandleClaimReceipt,
@@ -124,7 +124,7 @@ impl Service<ResolveControllerKeyState, StoreFault> for LiveKeyStates {
         operation: ResolveControllerKeyState,
     ) -> Outcome<ResolveControllerKeyState, StoreFault> {
         match service.actor.get(operation.controller.clone()).await {
-            Ok(Some(snapshot)) => Outcome::Completed(snapshot),
+            Ok(Some(snapshot)) => Outcome::Completed(ResolvedControllerState::clean(snapshot)),
             Ok(None) => Outcome::Rejected {
                 operation,
                 reason: StoreFault::new(io::Error::other("unknown controller key state")),
@@ -162,14 +162,14 @@ impl RunningRegistrar {
                 .actor(AggregateHosting::new(BadaDirectoryEntity).family(dir_family))
                 .actor(KeyStateDirectory::default())
                 .actor_with(move |ctx| {
-                    let backend = RegistrarBackend {
-                        handles: ctx.entities::<HandleEntity, _>(),
-                        directories: ctx.entities::<BadaDirectoryEntity, _>(),
-                        key_states: LiveKeyStates {
+                    let backend = RegistrarBackend::new(
+                        ctx.entities::<HandleEntity, _>(),
+                        ctx.entities::<BadaDirectoryEntity, _>(),
+                        LiveKeyStates {
                             actor: ctx.actor::<KeyStateDirectory, _>(),
                         },
                         entry_limit,
-                    };
+                    );
                     RegistrarWorker::new(capacity)
                         .stop_on_shutdown()
                         .with_interpreter(move || backend.clone())

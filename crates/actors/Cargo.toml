@@ -24,6 +24,7 @@ mnesis = { workspace = true, features = ["derive"] }
 mnesis-store = { workspace = true, features = ["serde"] }
 serde = { workspace = true, features = ["std"] }
 thiserror = { workspace = true, features = ["std"] }
+tokio = { workspace = true, features = ["rt", "sync", "time"] }
 
 [dev-dependencies]
 selo-store-conformance = { workspace = true }
