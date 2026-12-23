@@ -26,7 +26,9 @@ mod relay_queue;
 mod store_fault;
 mod store_instant;
 mod witness_actor;
+mod witness_escrow;
 mod witness_ingress;
+mod witness_query;
 mod witness_receipting;
 mod witness_signer;
 
@@ -85,7 +87,16 @@ pub use relay_queue::{
 pub use store_fault::StoreFault;
 pub use store_instant::{ClockFault, StoreInstant, system_clock};
 pub use witness_actor::{WitnessActor, WitnessAnswer, WitnessSubmission};
+pub use witness_escrow::{
+    AnnounceWitnessReceipt, EscrowDrainer, EscrowWakeReport, GapFreeTopicCatchUp,
+    PublishingWitnessReceipting, SequencedTopicEvent, SweepExpiredEscrow, TopicCatchUpPhase,
+    TopicReceiptAnnouncer, WakeEscrowedForAid,
+};
 pub use witness_ingress::{WitnessClock, WitnessIngress};
+pub use witness_query::{
+    KelRangeAnswer, KelRangeSettlement, KelReadKeyStates, QueryKelRange, QueryTicket,
+    WitnessKelQuery, WitnessQueryWorker, WitnessRangeRequest, paginate_committed_log,
+};
 pub use witness_receipting::{
     WitnessKelEvent, WitnessReceipting, WitnessTicket, WitnessedKelEvent, WitnessingRefusal,
     WitnessingUncertainty,
