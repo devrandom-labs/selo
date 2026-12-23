@@ -19,6 +19,8 @@ mod receipt_store;
 mod relay_queue;
 mod store_fault;
 mod store_instant;
+mod witness_actor;
+mod witness_ingress;
 mod witness_receipting;
 mod witness_signer;
 
@@ -49,7 +51,9 @@ pub use relay_queue::{
     MailboxBudgets, MailboxSlice, RelayEnqueueRefusal, RelayQueue, RelayTableCall,
 };
 pub use store_fault::StoreFault;
-pub use store_instant::StoreInstant;
+pub use store_instant::{ClockFault, StoreInstant, system_clock};
+pub use witness_actor::{WitnessActor, WitnessAnswer, WitnessSubmission};
+pub use witness_ingress::{WitnessClock, WitnessIngress};
 pub use witness_receipting::{
     WitnessKelEvent, WitnessReceipting, WitnessTicket, WitnessedKelEvent, WitnessingRefusal,
     WitnessingUncertainty,
