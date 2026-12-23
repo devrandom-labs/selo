@@ -136,6 +136,7 @@ pub enum HubShutdownError {
     )]
     AppAndStorage {
         /// Error from actor/mesh retirement.
+        #[source]
         app: Box<ShutdownError>,
         /// Error from closing the Fjall store.
         storage: Box<NodeStorageFault>,

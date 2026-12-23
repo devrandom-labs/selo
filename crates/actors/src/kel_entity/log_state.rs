@@ -276,11 +276,24 @@ impl KelAggregateState {
         record_generations: Vec<u64>,
     ) -> Self {
         let log = Arc::make_mut(&mut self.log);
+        if log.health == KelLogHealth::Corrupted {
+            return self;
+        }
         log.branch_generation = branch_generation;
         if record_generations.len() == log.records.len() {
-            log.record_generations = record_generations;
+            let valid_order = record_generations.windows(2).all(|pair| pair[0] <= pair[1])
+                && record_generations
+                    .last()
+                    .is_none_or(|&last| last <= branch_generation);
+            if valid_order {
+                log.record_generations = record_generations;
+            } else {
+                log.health = KelLogHealth::Corrupted;
+            }
+        } else if record_generations.is_empty() && branch_generation == 0 {
+            log.record_generations = vec![0; log.records.len()];
         } else {
-            log.record_generations = vec![branch_generation; log.records.len()];
+            log.health = KelLogHealth::Corrupted;
         }
         self
     }

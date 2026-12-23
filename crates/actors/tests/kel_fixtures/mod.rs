@@ -297,6 +297,24 @@ pub(crate) fn subject_of(inception: &SerializedEvent) -> ControllerAid {
     ControllerAid::incepted_by(&EventSaid::new(inception.said().clone()))
 }
 
+/// `event` framed with one controller signature by `signer` at key index `index` with
+/// explicit `mode` (`Both` or `CurrentOnly`) and witness receipts `receipts`.
+pub(crate) fn signed_frame_at(
+    event: &SerializedEvent,
+    signer: &ControllerKey,
+    index: u32,
+    mode: IndexMode,
+    receipts: &[Siger<'static>],
+) -> Result<CesrFrame, FixtureError> {
+    let signature = signer.signing.sign_indexed(event.as_bytes(), index, mode)?;
+    let signatures = ControllerIdxSigs::from_indexed_signatures(std::slice::from_ref(&signature))?;
+    let witnessed = (!receipts.is_empty())
+        .then(|| WitnessIdxSigs::from_indexed_signatures(receipts))
+        .transpose()?;
+    let wire = event.frame_v1(&signatures, witnessed.as_ref())?;
+    Ok(CesrFrame::new(Bytes::from(wire))?)
+}
+
 /// `event` framed with one controller signature by `signer` at key index `0`
 /// and the witness receipts `receipts`.
 pub(crate) fn signed_frame(
@@ -304,15 +322,7 @@ pub(crate) fn signed_frame(
     signer: &ControllerKey,
     receipts: &[Siger<'static>],
 ) -> Result<CesrFrame, FixtureError> {
-    let signature = signer
-        .signing
-        .sign_indexed(event.as_bytes(), 0, IndexMode::Both)?;
-    let signatures = ControllerIdxSigs::from_indexed_signatures(std::slice::from_ref(&signature))?;
-    let witnessed = (!receipts.is_empty())
-        .then(|| WitnessIdxSigs::from_indexed_signatures(receipts))
-        .transpose()?;
-    let wire = event.frame_v1(&signatures, witnessed.as_ref())?;
-    Ok(CesrFrame::new(Bytes::from(wire))?)
+    signed_frame_at(event, signer, 0, IndexMode::Both, receipts)
 }
 
 /// The record a witness commits for `event` at `sn`, carried as `frame`.

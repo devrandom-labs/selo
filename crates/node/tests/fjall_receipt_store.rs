@@ -62,16 +62,19 @@ async fn receipts_kept_before_the_tables_close_are_read_after_they_reopen() -> T
     let first = PlaceReceipt {
         coordinate: coordinate(0, 10)?,
         branch_generation: 0,
+        observed_log_generation: 0,
         receipt: frame(0xA1)?,
     };
     let replaced = PlaceReceipt {
         coordinate: coordinate(1, 11)?,
         branch_generation: 0,
+        observed_log_generation: 0,
         receipt: frame(0xA2)?,
     };
     let discarded = PlaceReceipt {
         coordinate: coordinate(2, 12)?,
         branch_generation: 0,
+        observed_log_generation: 0,
         receipt: frame(0xA3)?,
     };
     let superseding = SupersedeReceipt {
@@ -138,6 +141,7 @@ async fn record_that_no_longer_reads_refuses_the_read_and_the_placement_over_it(
     let placement = PlaceReceipt {
         coordinate: coordinate(0, 10)?,
         branch_generation: 0,
+        observed_log_generation: 0,
         receipt: frame(0xA1)?,
     };
     completed(&mut tables.receipts(), placement.clone()).await?;
@@ -192,6 +196,7 @@ async fn placements_racing_for_one_position_keep_exactly_one_event() -> TestOutc
                 let placement = PlaceReceipt {
                     coordinate: coordinate(0, rival)?,
                     branch_generation: 0,
+                    observed_log_generation: 0,
                     receipt: frame(rival)?,
                 };
                 together.wait().await;

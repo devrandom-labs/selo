@@ -71,10 +71,10 @@ impl InMemoryReceiptTable {
     fn place(&mut self, placement: &PlaceReceipt) -> TableVerdict<PlaceReceipt> {
         let covered = &placement.coordinate;
         let current = self.generations.get(&covered.subject).copied().unwrap_or(0);
-        if placement.branch_generation < current {
+        if placement.observed_log_generation < current {
             return Err(ReceiptPlacementRefusal::StaleBranchGeneration {
                 current,
-                offered: placement.branch_generation,
+                offered: placement.observed_log_generation,
             });
         }
         let outcome = match self.receipts.entry(ReceiptPosition::of(covered)) {
@@ -95,10 +95,17 @@ impl InMemoryReceiptTable {
                 recorded: held.get().event_said.clone(),
             }),
         };
-        if outcome.is_ok() && placement.branch_generation > current {
-            self.generations
-                .insert(covered.subject.clone(), placement.branch_generation);
-            self.discard_older_after(&ReceiptPosition::of(covered), placement.branch_generation);
+        if outcome.is_ok() {
+            if placement.branch_generation > current {
+                self.generations
+                    .insert(covered.subject.clone(), placement.branch_generation);
+            }
+            if placement.branch_generation > 0 {
+                self.discard_older_after(
+                    &ReceiptPosition::of(covered),
+                    placement.branch_generation,
+                );
+            }
         }
         outcome
     }

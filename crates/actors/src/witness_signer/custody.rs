@@ -81,6 +81,7 @@ where
         Ok(SignedWitnessReceipt {
             coordinate: proof.coordinate().clone(),
             branch_generation: proof.branch_generation(),
+            observed_log_generation: proof.log_branch_generation(),
             receipt,
         })
     }

@@ -273,6 +273,7 @@ where
         let placement = PlaceReceipt {
             coordinate: signed.coordinate,
             branch_generation: signed.branch_generation,
+            observed_log_generation: signed.observed_log_generation,
             receipt: signed.receipt.clone(),
         };
         match asked(&mut self.receipts, placement).await {
@@ -289,14 +290,16 @@ where
                 // The log advanced to a newer supersession branch while this receipt was in
                 // flight: re-check the log. If this event was superseded/truncated, `commit`
                 // returns the authoritative refusal; if this event is still live (recovery
-                // happened at a higher sn), retry once with the log's current branch generation.
+                // happened at a higher sn), retry once with its own record generation and the
+                // log's fresh observed generation fence.
                 let Committing::Committed(still_held) =
                     self.commit(&operation.coordinate.subject, frame).await?
                 else {
                     return Err(refused(WitnessingRefusal::Receipt(reason)));
                 };
                 let retry = PlaceReceipt {
-                    branch_generation: still_held.log_branch_generation(),
+                    branch_generation: still_held.branch_generation(),
+                    observed_log_generation: still_held.log_branch_generation(),
                     ..operation
                 };
                 match asked(&mut self.receipts, retry).await {

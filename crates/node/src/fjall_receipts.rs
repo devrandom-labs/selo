@@ -80,11 +80,11 @@ impl FjallReceiptStore {
         let current_generation: u64 = read_record(&writing, &self.receipts, &gen_key)
             .map_err(refused_before_writing)?
             .unwrap_or(0);
-        if placement.branch_generation < current_generation {
+        if placement.observed_log_generation < current_generation {
             return Err(WriteHalt::Refused(
                 ReceiptPlacementRefusal::StaleBranchGeneration {
                     current: current_generation,
-                    offered: placement.branch_generation,
+                    offered: placement.observed_log_generation,
                 },
             ));
         }
@@ -101,6 +101,9 @@ impl FjallReceiptStore {
                 if placement.branch_generation > current_generation {
                     let encoded_gen = written_record(&placement.branch_generation)
                         .map_err(refused_before_writing)?;
+                    writing.insert(&self.receipts, gen_key, encoded_gen);
+                }
+                if placement.branch_generation > 0 {
                     let discarded = Self::older_positions_after(
                         &writing,
                         &self.receipts,
@@ -109,7 +112,6 @@ impl FjallReceiptStore {
                         placement.branch_generation,
                     )
                     .map_err(refused_before_writing)?;
-                    writing.insert(&self.receipts, gen_key, encoded_gen);
                     for obsolete in discarded {
                         writing.remove(&self.receipts, obsolete);
                     }
@@ -119,9 +121,14 @@ impl FjallReceiptStore {
                 Ok(ReceiptPlacement::Stored)
             }
             Some(held) if held.event_said == covered.event_said => {
+                let mut mutated = false;
                 if placement.branch_generation > current_generation {
                     let encoded_gen = written_record(&placement.branch_generation)
                         .map_err(refused_before_writing)?;
+                    writing.insert(&self.receipts, gen_key, encoded_gen);
+                    mutated = true;
+                }
+                if placement.branch_generation > 0 {
                     let discarded = Self::older_positions_after(
                         &writing,
                         &self.receipts,
@@ -130,10 +137,14 @@ impl FjallReceiptStore {
                         placement.branch_generation,
                     )
                     .map_err(refused_before_writing)?;
-                    writing.insert(&self.receipts, gen_key, encoded_gen);
-                    for obsolete in discarded {
-                        writing.remove(&self.receipts, obsolete);
+                    if !discarded.is_empty() {
+                        mutated = true;
+                        for obsolete in discarded {
+                            writing.remove(&self.receipts, obsolete);
+                        }
                     }
+                }
+                if mutated {
                     commit(writing)?;
                 }
                 Ok(ReceiptPlacement::AlreadyStored {

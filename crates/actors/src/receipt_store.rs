@@ -30,8 +30,12 @@ pub struct ReceiptCoordinate {
 pub struct PlaceReceipt {
     /// The event the receipt covers.
     pub coordinate: ReceiptCoordinate,
-    /// Supersession branch generation at which the event was proved committed.
+    /// Commit-time supersession branch generation of this specific record; labels the stored
+    /// receipt and bounds which older-branch later receipts may be discarded.
     pub branch_generation: u64,
+    /// Subject-wide log branch generation observed when the event was proved live; used
+    /// strictly as the staleness fence against concurrent supersessions.
+    pub observed_log_generation: u64,
     /// The witness's signed receipt.
     pub receipt: CesrFrame,
 }

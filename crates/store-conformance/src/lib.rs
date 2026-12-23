@@ -73,6 +73,8 @@ macro_rules! receipt_store_laws {
             delayed_supersession_preserves_newer_branch_receipts_at_later_positions,
             recovery_landing_on_empty_position_discards_older_branch_receipts,
             delayed_generation_one_supersession_preserves_generation_two_receipts,
+            resubmitting_older_live_event_with_higher_observed_log_generation_preserves_later_receipts,
+            recovery_landing_on_empty_position_after_higher_generation_prunes_older_intermediate_receipts,
         }
     };
 }

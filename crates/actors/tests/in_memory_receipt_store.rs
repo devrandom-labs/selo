@@ -51,6 +51,7 @@ async fn retired_table_refuses_a_placement_as_unavailable_and_hands_it_back() ->
             event_said: event_said(10)?,
         },
         branch_generation: 0,
+        observed_log_generation: 0,
         receipt: frame(0xA1)?,
     };
 

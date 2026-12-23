@@ -54,6 +54,7 @@ async fn places_at<Store: ReceiptStore>(
         PlaceReceipt {
             coordinate: event.clone(),
             branch_generation,
+            observed_log_generation: branch_generation,
             receipt: receipt.clone(),
         },
     )
@@ -225,6 +226,7 @@ pub async fn second_event_at_a_position_is_refused<Store: ReceiptStore>(
     let rival_placement = PlaceReceipt {
         coordinate: rival.clone(),
         branch_generation: 0,
+        observed_log_generation: 0,
         receipt: frame(0xA2)?,
     };
     let first_seen_stands = ReceiptLookup::OtherEventRecorded {
@@ -533,6 +535,7 @@ pub async fn stale_branch_generation_is_refused_on_vacated_later_position<Store:
         PlaceReceipt {
             coordinate: delayed_old_branch.clone(),
             branch_generation: 0,
+            observed_log_generation: 0,
             receipt: frame(0xA2)?,
         },
     )
@@ -656,4 +659,96 @@ pub async fn delayed_generation_one_supersession_preserves_generation_two_receip
     holds_receipt(store, &gen1_sn1, &gen1_sn1_receipt).await?;
     holds_receipt(store, &gen1_sn2, &gen1_sn2_receipt).await?;
     holds_receipt(store, &gen2_sn3, &gen2_sn3_receipt).await
+}
+
+/// Resubmitting an older live event (e.g. `icp` at `sn = 0`, `branch_generation = 0`) while
+/// the KEL is two supersession generations ahead (`observed_log_generation = 2`) must pass
+/// the staleness fence without advancing the store generation or deleting live later-branch
+/// receipts (`branch_generation = 1`) whose successor's receipt is still in flight.
+///
+/// # Errors
+/// Returns the [`ConformanceError`] of the first operation that did not settle as required.
+///
+/// # Panics
+/// Panics, showing both values, when an operation completes with another value than the
+/// one the law requires.
+pub async fn resubmitting_older_live_event_with_higher_observed_log_generation_preserves_later_receipts<
+    Store: ReceiptStore,
+>(
+    store: &mut Store,
+) -> Result<(), ConformanceError> {
+    let icp = coordinate(ALICE, 0, 10)?;
+    let rot1 = coordinate(ALICE, 1, 15)?;
+    let ixn2 = coordinate(ALICE, 2, 16)?;
+    let icp_receipt = frame(0xA0)?;
+    let rot1_receipt = frame(0xC1)?;
+    let ixn2_receipt = frame(0xC2)?;
+
+    stores(store, &icp, &icp_receipt).await?;
+    stores_at(store, &rot1, 1, &rot1_receipt).await?;
+    stores_at(store, &ixn2, 1, &ixn2_receipt).await?;
+
+    // A gen-2 recovery committed at sn=3 (receipt still in flight); icp is retried with
+    // record branch_generation = 0 and observed_log_generation = 2.
+    let replayed = completed(
+        store,
+        PlaceReceipt {
+            coordinate: icp.clone(),
+            branch_generation: 0,
+            observed_log_generation: 2,
+            receipt: frame(0xB0)?,
+        },
+    )
+    .await?;
+    assert_eq!(
+        replayed,
+        ReceiptPlacement::AlreadyStored {
+            receipt: icp_receipt.clone(),
+        }
+    );
+
+    holds_receipt(store, &icp, &icp_receipt).await?;
+    holds_receipt(store, &rot1, &rot1_receipt).await?;
+    holds_receipt(store, &ixn2, &ixn2_receipt).await
+}
+
+/// A generation-1 recovery landing on an empty position after a generation-2 recovery has
+/// already advanced the store still prunes obsolete generation-0 intermediate receipts while
+/// preserving the generation-2 receipt.
+///
+/// # Errors
+/// Returns the [`ConformanceError`] of the first operation that did not settle as required.
+///
+/// # Panics
+/// Panics, showing both values, when an operation completes with another value than the
+/// one the law requires.
+pub async fn recovery_landing_on_empty_position_after_higher_generation_prunes_older_intermediate_receipts<
+    Store: ReceiptStore,
+>(
+    store: &mut Store,
+) -> Result<(), ConformanceError> {
+    let old_sn2 = coordinate(ALICE, 2, 12)?;
+    let gen1_sn1 = coordinate(ALICE, 1, 15)?;
+    let gen2_sn3 = coordinate(ALICE, 3, 17)?;
+    let gen1_receipt = frame(0xC1)?;
+    let gen2_receipt = frame(0xD3)?;
+
+    stores(store, &old_sn2, &frame(0xA2)?).await?;
+    stores_at(store, &gen2_sn3, 2, &gen2_receipt).await?;
+
+    let placed = completed(
+        store,
+        PlaceReceipt {
+            coordinate: gen1_sn1.clone(),
+            branch_generation: 1,
+            observed_log_generation: 2,
+            receipt: gen1_receipt.clone(),
+        },
+    )
+    .await?;
+    assert_eq!(placed, ReceiptPlacement::Stored);
+
+    holds_receipt(store, &gen1_sn1, &gen1_receipt).await?;
+    holds(store, &old_sn2, ReceiptLookup::Absent).await?;
+    holds_receipt(store, &gen2_sn3, &gen2_receipt).await
 }

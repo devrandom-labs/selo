@@ -34,8 +34,10 @@ pub struct SignWitnessReceipt {
 pub struct SignedWitnessReceipt {
     /// The event the receipt covers.
     pub coordinate: ReceiptCoordinate,
-    /// Supersession branch generation copied from the [`CommittedKelProof`].
+    /// Commit-time supersession branch generation copied from the [`CommittedKelProof`].
     pub branch_generation: u64,
+    /// Subject-wide log branch generation observed when the [`CommittedKelProof`] was issued.
+    pub observed_log_generation: u64,
     /// The receipt message with the witness's signature attached.
     pub receipt: CesrFrame,
 }

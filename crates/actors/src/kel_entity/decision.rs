@@ -1,10 +1,13 @@
 //! The decision a key event log takes on one submitted event.
 
-use keri::{Authority, Disposition, EvidenceKind, KeyState, KeyStateSnapshot, Rejection};
-use keri_events::{KeriEvent, VerifyingKey};
+use cesr::crypto::verify as verify_signature;
+use keri::{
+    Authority, Commitment, Disposition, EvidenceKind, KeyState, KeyStateSnapshot, Rejection,
+};
+use keri_events::KeriEvent;
 use mnesis::{Events, events};
 use selo_bombay::EscrowCause;
-use selo_core::{CommitmentMatch, PreVerifiedEvent, verify_pre_rotation_commitment};
+use selo_core::PreVerifiedEvent;
 
 use super::SubmitKelEvent;
 use super::admission::{ReceiptStanding, admit};
@@ -128,27 +131,15 @@ fn validated_state(
     }
 }
 
-/// Verify whether `rot_keys` opens `prior`'s pre-rotation commitment (`prior.next_keys()`).
-fn opens_prior_next_keys(prior: &KeyStateSnapshot, rot_keys: &[VerifyingKey]) -> bool {
-    let prior_next = prior.view().next_keys();
-    rot_keys.iter().any(|revealed| {
-        prior_next.iter().any(|commitment| {
-            matches!(
-                verify_pre_rotation_commitment(revealed, commitment),
-                Ok(CommitmentMatch::Matched)
-            )
-        })
-    })
-}
-
 /// Verify controller authority before parking an out-of-order event in escrow so
 /// unauthenticated submissions can neither exhaust escrow quotas nor poison
 /// `(awaited, sn, SAID)` slots (`Sharp Edge #3`).
 ///
 /// - Interactions (`ixn`) must verify against `prior.view().keys()` + `prior.view().threshold()`.
-/// - Out-of-order rotations (`rot`/`drt` at `sn > head + 1`) must reveal keys that open
-///   `prior.view().next_keys()` and satisfy the rotation's signing threshold; arbitrary
-///   attacker self-signed rotations are refused immediately before touching escrow.
+/// - Out-of-order rotations (`rot`/`drt` at `sn > head + 1`) must cryptographically open
+///   `prior.view().next_keys()` + `prior.view().next_threshold()` via
+///   [`Commitment::verify_opening`] using signed dual-index (`ondex`) signatures; arbitrary
+///   attacker self-signed rotations or stripped-`ondex` copies are refused before escrow.
 fn verify_out_of_order_signatures(
     prior: Option<&KeyStateSnapshot>,
     event: &PreVerifiedEvent,
@@ -171,11 +162,9 @@ fn verify_out_of_order_signatures(
             let Some(prior_state) = prior else {
                 return Err(KelRejection::Refused(rejection));
             };
-            if !opens_prior_next_keys(prior_state, rot.keys()) {
-                return Err(KelRejection::Refused(rejection));
-            }
-            Authority::new(rot.keys(), rot.threshold())
-                .verify(body, sigs)
+            let view = prior_state.view();
+            Commitment::new(view.next_keys(), view.next_threshold())
+                .verify_opening(&Authority::new(rot.keys(), rot.threshold()), body, sigs)
                 .map_err(KelRejection::Refused)?;
             Ok(rejection)
         }
@@ -183,12 +172,10 @@ fn verify_out_of_order_signatures(
             let Some(prior_state) = prior else {
                 return Err(KelRejection::Refused(rejection));
             };
+            let view = prior_state.view();
             let rot = drt.rotation();
-            if !opens_prior_next_keys(prior_state, rot.keys()) {
-                return Err(KelRejection::Refused(rejection));
-            }
-            Authority::new(rot.keys(), rot.threshold())
-                .verify(body, sigs)
+            Commitment::new(view.next_keys(), view.next_threshold())
+                .verify_opening(&Authority::new(rot.keys(), rot.threshold()), body, sigs)
                 .map_err(KelRejection::Refused)?;
             Ok(rejection)
         }
@@ -196,9 +183,10 @@ fn verify_out_of_order_signatures(
     }
 }
 
-/// Verify that a next-in-line rotation reporting `Awaiting(Signatures)` actually exposes
-/// keys committed in `prior.next_keys()`, preventing attackers from parking arbitrary
-/// self-signed rotations under `PartialSignatures` (`Sharp Edge #3`).
+/// Verify that a next-in-line rotation reporting `Awaiting(Signatures)` carries at least one
+/// cryptographically valid signature whose `ondex` opens a commitment in `prior.next_keys()`,
+/// preventing attackers from parking arbitrary self-signed rotations or stripped-`ondex` copies
+/// under `PartialSignatures` (`Sharp Edge #3`).
 fn verify_partial_signature_authority(
     prior: Option<&KeyStateSnapshot>,
     event: &PreVerifiedEvent,
@@ -214,7 +202,21 @@ fn verify_partial_signature_authority(
     let Some(prior_state) = prior else {
         return Err(KelRejection::Refused(rejection));
     };
-    if !opens_prior_next_keys(prior_state, rot_keys) {
+    let body = event.frame().body();
+    let prior_next = prior_state.view().next_keys();
+    let has_verified_opening_sig = event.frame().controller_sigs().iter().any(|sig| {
+        let Some(ondex) = sig.ondex().and_then(|idx| usize::try_from(idx).ok()) else {
+            return false;
+        };
+        let Some(index) = usize::try_from(sig.index()).ok() else {
+            return false;
+        };
+        let (Some(digest), Some(key)) = (prior_next.get(ondex), rot_keys.get(index)) else {
+            return false;
+        };
+        digest.verify(&key.to_qb64b()) && verify_signature(key.as_matter(), body, sig).is_ok()
+    });
+    if !has_verified_opening_sig {
         return Err(KelRejection::Refused(rejection));
     }
     Ok(rejection)

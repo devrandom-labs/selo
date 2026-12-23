@@ -17,12 +17,13 @@ use selo_bombay::{
     FrameBatch, KelRange, KelRangeQuery, MAX_FRAME_BATCH_BYTES, MAX_FRAME_BATCH_ITEMS,
     RangeCompleteness, WitnessRefusal,
 };
-use selo_core::SequenceNo;
+use selo_core::{CesrFrame, ControllerAid, EventSaid, SequenceNo};
 use selo_verify::{VerificationPolicy, VerifiedKel, Verifier};
 
 use crate::backend_call::asked;
 use crate::kel_commit_gate::ReadKelLog;
 use crate::kel_entity::{KelAggregateState, KelLogHealth};
+use crate::receipt_store::{ReadReceipt, ReceiptCoordinate, ReceiptLookup};
 use crate::registrar::ResolveControllerKeyState;
 use crate::store_fault::StoreFault;
 
@@ -261,24 +262,39 @@ impl QueryTicketCounter {
 type QuerySettled = Outcome<QueryKelRange, Infallible>;
 type WitnessQueryEvent = EventLayer<QuerySettled, User<MailAddr, WitnessRangeRequest>>;
 
+/// One witness source queried by [`WitnessQuorumKeyStates`]: its hosted KEL reader and
+/// companion receipt store holding the witness's signed receipts.
+#[derive(Clone, Debug)]
+pub struct WitnessQuorumMember<Reader, Receipts> {
+    /// Reader of the witness's committed KEL records.
+    pub log: Reader,
+    /// Companion receipt store supplying this witness's signed receipts for committed events.
+    pub receipts: Receipts,
+}
+
 /// Multi-witness quorum [`ResolveControllerKeyState`] resolver (`Sharp Edge #4`).
 ///
-/// Queries every configured witness reader, requires at least `min_quorum_witnesses`
-/// witnesses to return a valid witness-receipted KEL verified by [`selo_verify::Verifier`],
-/// selects the highest verified sequence number across the pool (never allowing a lagging
-/// witness to pin stale pre-rotation keys), and refuses fail-closed if two witnesses serve
-/// conflicting quorum-verified histories at the same sequence number.
+/// Queries every configured witness member for both its committed KEL records and its
+/// stored receipts, pools matching receipts across the responding witnesses (so events
+/// committed in the normal flow without pre-attached receipts still satisfy `toad`),
+/// requires at least `min_quorum_witnesses` witnesses to yield a valid witness-receipted
+/// KEL verified by [`selo_verify::Verifier`], selects the highest verified sequence number
+/// across the pool (never allowing a lagging witness to pin stale pre-rotation keys), and
+/// refuses fail-closed if two witnesses serve conflicting quorum-verified histories.
 #[derive(Clone, Debug)]
-pub struct WitnessQuorumKeyStates<Reader> {
-    witnesses: Vec<Reader>,
+pub struct WitnessQuorumKeyStates<Reader, Receipts> {
+    witnesses: Vec<WitnessQuorumMember<Reader, Receipts>>,
     min_quorum_witnesses: NonZeroUsize,
 }
 
-impl<Reader> WitnessQuorumKeyStates<Reader> {
+impl<Reader, Receipts> WitnessQuorumKeyStates<Reader, Receipts> {
     /// Resolve controller key states across `witnesses`, requiring at least
     /// `min_quorum_witnesses` verified witness responses.
     #[must_use]
-    pub const fn new(witnesses: Vec<Reader>, min_quorum_witnesses: NonZeroUsize) -> Self {
+    pub const fn new(
+        witnesses: Vec<WitnessQuorumMember<Reader, Receipts>>,
+        min_quorum_witnesses: NonZeroUsize,
+    ) -> Self {
         Self {
             witnesses,
             min_quorum_witnesses,
@@ -286,7 +302,12 @@ impl<Reader> WitnessQuorumKeyStates<Reader> {
     }
 }
 
-fn verify_quorum_kel(log: &KelAggregateState) -> Result<VerifiedKel, StoreFault> {
+type PooledReceipts = BTreeMap<(SequenceNo, EventSaid), Vec<CesrFrame>>;
+
+fn verify_quorum_kel(
+    log: &KelAggregateState,
+    pooled_receipts: &PooledReceipts,
+) -> Result<VerifiedKel, StoreFault> {
     if log.health() == KelLogHealth::Corrupted || log.is_empty() {
         return Err(StoreFault::new(io::Error::other(
             "witness returned empty or corrupted KEL",
@@ -295,6 +316,11 @@ fn verify_quorum_kel(log: &KelAggregateState) -> Result<VerifiedKel, StoreFault>
     let mut stream = Vec::new();
     for record in log.records() {
         stream.extend_from_slice(record.frame.as_bytes());
+        if let Some(receipts) = pooled_receipts.get(&(record.sn, record.event_said.clone())) {
+            for receipt in receipts {
+                stream.extend_from_slice(receipt.as_bytes());
+            }
+        }
     }
     Verifier::new(VerificationPolicy::standard())
         .verify_kel_stream(&stream)
@@ -312,9 +338,77 @@ fn histories_conflict(left: &VerifiedKel, right: &VerifiedKel) -> bool {
     })
 }
 
-impl<Reader> Service<ResolveControllerKeyState, StoreFault> for WitnessQuorumKeyStates<Reader>
+async fn collect_member_receipts<Receipts>(
+    receipts: &mut Receipts,
+    subject: &ControllerAid,
+    log: &KelAggregateState,
+    pooled: &mut PooledReceipts,
+) where
+    Receipts: Service<ReadReceipt, StoreFault>,
+{
+    for record in log.records() {
+        let read = ReadReceipt {
+            coordinate: ReceiptCoordinate {
+                subject: subject.clone(),
+                sn: record.sn,
+                event_said: record.event_said.clone(),
+            },
+        };
+        if let Outcome::Completed(ReceiptLookup::Present { receipt }) = asked(receipts, read).await
+        {
+            pooled
+                .entry((record.sn, record.event_said.clone()))
+                .or_default()
+                .push(receipt);
+        }
+    }
+}
+
+async fn gather_witness_logs<Reader, Receipts>(
+    witnesses: &mut [WitnessQuorumMember<Reader, Receipts>],
+    subject: &ControllerAid,
+) -> (Vec<KelAggregateState>, PooledReceipts, Option<StoreFault>)
+where
+    Reader: Service<ReadKelLog, Infallible>,
+    Receipts: Service<ReadReceipt, StoreFault>,
+{
+    let mut candidate_logs = Vec::new();
+    let mut pooled_receipts = PooledReceipts::new();
+    let mut last_fault = None;
+
+    for member in witnesses {
+        match asked(
+            &mut member.log,
+            ReadKelLog {
+                subject: subject.clone(),
+            },
+        )
+        .await
+        {
+            Outcome::Completed(log) if log.health() == KelLogHealth::Sound && !log.is_empty() => {
+                collect_member_receipts(&mut member.receipts, subject, &log, &mut pooled_receipts)
+                    .await;
+                candidate_logs.push(log);
+            }
+            Outcome::Completed(_) => {
+                last_fault = Some(StoreFault::new(io::Error::other(
+                    "witness returned empty or corrupted KEL",
+                )));
+            }
+            Outcome::Rejected { reason, .. } => {
+                last_fault = Some(StoreFault::new(reason));
+            }
+            Outcome::Uncertain { reason, .. } => match reason {},
+        }
+    }
+    (candidate_logs, pooled_receipts, last_fault)
+}
+
+impl<Reader, Receipts> Service<ResolveControllerKeyState, StoreFault>
+    for WitnessQuorumKeyStates<Reader, Receipts>
 where
     Reader: Service<ReadKelLog, Infallible> + Clone + 'static,
+    Receipts: Service<ReadReceipt, StoreFault> + Clone + 'static,
 {
     type Runner = Self;
 
@@ -326,27 +420,13 @@ where
         mut resolver: Self,
         operation: ResolveControllerKeyState,
     ) -> Outcome<ResolveControllerKeyState, StoreFault> {
+        let (candidate_logs, pooled_receipts, mut last_fault) =
+            gather_witness_logs(&mut resolver.witnesses, &operation.controller).await;
         let mut freshest: Option<VerifiedKel> = None;
         let mut verified_responses: usize = 0;
-        let mut last_fault: Option<StoreFault> = None;
 
-        for reader in &mut resolver.witnesses {
-            let outcome = asked(
-                reader,
-                ReadKelLog {
-                    subject: operation.controller.clone(),
-                },
-            )
-            .await;
-            let log = match outcome {
-                Outcome::Completed(log) => log,
-                Outcome::Rejected { reason, .. } => {
-                    last_fault = Some(StoreFault::new(reason));
-                    continue;
-                }
-                Outcome::Uncertain { reason, .. } => match reason {},
-            };
-            let verified = match verify_quorum_kel(&log) {
+        for log in &candidate_logs {
+            let verified = match verify_quorum_kel(log, &pooled_receipts) {
                 Ok(kel) => kel,
                 Err(fault) => {
                     last_fault = Some(fault);

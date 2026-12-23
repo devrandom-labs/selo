@@ -257,3 +257,63 @@ fn bytes_that_stop_inside_a_value_are_refused() -> TestOutcome {
     );
     Ok(())
 }
+
+#[derive(Serialize)]
+struct CorruptedGenerationsSnapshot {
+    records: Vec<CommittedKelRecord>,
+    branch_generation: u64,
+    record_generations: Vec<u64>,
+}
+
+#[test]
+fn snapshot_preserves_supersession_record_generations_and_rejects_mismatched_generations()
+-> TestOutcome {
+    let (first, second, third) = (
+        controller_key(71)?,
+        controller_key(72)?,
+        controller_key(73)?,
+    );
+    let witness = witness_key(74)?;
+    let witnesses = WitnessSet::of(&[&witness], 1);
+    let icp = inception(&first, &second, witnesses.clone())?;
+    let subject = subject_of(&icp);
+    let ixn = interaction(&icp, &subject, 1, vec![digest_seal(b"superseded")?])?;
+    let rot = rotation(RotationSpec {
+        subject: &subject,
+        prior: icp.said(),
+        sn: 1,
+        revealed: &second,
+        next: &third,
+        prior_witnesses: witnesses.witnesses,
+        removed_witnesses: vec![],
+        witness_threshold: 1,
+    })?;
+    let mut log = WitnessedLog::new(
+        subject,
+        &witness,
+        WitnessAdmissionPolicy::DesignatedWitnessOnly,
+    );
+    log.submit(&signed_frame(&icp, &first, &[])?)?;
+    log.submit(&signed_frame(&ixn, &first, &[])?)?;
+    log.submit(&signed_frame(&rot, &second, &[])?)?;
+
+    let written = Cbor.serialize(&log.state)?;
+    let restored: KelAggregateState = Cbor.deserialize(&written)?;
+    assert_eq!(restored.branch_generation(), 1);
+    assert_eq!(
+        restored.record_branch_generation_at(SequenceNo::new(0)),
+        Some(0)
+    );
+    assert_eq!(
+        restored.record_branch_generation_at(SequenceNo::new(1)),
+        Some(1)
+    );
+
+    let mismatched = Cbor.serialize(&CorruptedGenerationsSnapshot {
+        records: log.state.records().to_vec(),
+        branch_generation: 1,
+        record_generations: vec![0],
+    })?;
+    assert!(Cbor.deserialize::<KelAggregateState>(&mismatched).is_err());
+    Ok(())
+}
