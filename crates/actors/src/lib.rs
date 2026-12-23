@@ -19,6 +19,7 @@ mod receipt_store;
 mod relay_queue;
 mod store_fault;
 mod store_instant;
+mod witness_receipting;
 mod witness_signer;
 
 pub use cbor::{Cbor, CborFault, KelCborCodec};
@@ -49,6 +50,10 @@ pub use relay_queue::{
 };
 pub use store_fault::StoreFault;
 pub use store_instant::StoreInstant;
+pub use witness_receipting::{
+    WitnessKelEvent, WitnessReceipting, WitnessTicket, WitnessedKelEvent, WitnessingRefusal,
+    WitnessingUncertainty,
+};
 pub use witness_signer::{
     CustodyWitnessSigner, ReceiptFramingFault, SignWitnessReceipt, SignedWitnessReceipt,
     SigningFault, SoftwareWitnessSigner, WitnessSigner, WitnessSigningRefusal,
