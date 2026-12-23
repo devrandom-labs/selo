@@ -14,6 +14,7 @@ mod backend_call;
 mod bada_directory;
 mod cbor;
 mod device_mailbox;
+mod duplicity_entity;
 mod escrow_store;
 mod handle_entity;
 mod in_memory_table;
@@ -25,6 +26,7 @@ mod registrar;
 mod relay_queue;
 mod store_fault;
 mod store_instant;
+mod watcher;
 mod witness_actor;
 mod witness_escrow;
 mod witness_ingress;
@@ -43,6 +45,10 @@ pub use device_mailbox::{
     MailboxCommand, MailboxEnqueueAnswer, MailboxFetchAnswer, MailboxOperation,
     MailboxOperationKind, MailboxOutcome, MailboxSettlement, MailboxTicket, MailboxWorker,
     ReadTrustedSenders, ResolveDeviceController, TopicWakeAnnouncer,
+};
+pub use duplicity_entity::{
+    DuplicityAggregateId, DuplicityEntity, DuplicityEvent, DuplicityLogState, DuplicityRejection,
+    RecordConsistentObservation, RecordVerifiedDuplicity, derive_duplicity_evidence_said,
 };
 pub use escrow_store::{
     EscrowEviction, EscrowLimits, EscrowParkRefusal, EscrowParking, EscrowRelease, EscrowSlot,
@@ -86,6 +92,12 @@ pub use relay_queue::{
 };
 pub use store_fault::StoreFault;
 pub use store_instant::{ClockFault, StoreInstant, system_clock};
+pub use watcher::{
+    CompareServedFrames, DuplicityStandingAnswer, EvictController, FrameComparisonVerdict,
+    MeshPrincipalEvictor, QueryDuplicityStanding, WatcherBackend, WatcherIngress,
+    WatcherQueryCommand, WatcherSettlement, WatcherTicket, WatcherWorker, WitnessFault,
+    WitnessSyncCoordinator,
+};
 pub use witness_actor::{WitnessActor, WitnessAnswer, WitnessSubmission};
 pub use witness_escrow::{
     AnnounceWitnessReceipt, EscrowDrainer, EscrowWakeReport, GapFreeTopicCatchUp,
