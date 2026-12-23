@@ -17,6 +17,8 @@ pub struct DispatchPushWake {
     pub ticket: crate::pacer::PushTicket,
     /// Validated priority, collapse key, context, and optional E2EE teaser.
     pub order: PushDispatchOrder,
+    /// Bounded backoff delay applied outside the actor before executing a retry attempt.
+    pub retry_backoff: Duration,
 }
 
 /// Receipt returned by APNs/FCM when a push notification is accepted.
@@ -121,6 +123,9 @@ impl<T: PushTransport> Service<DispatchPushWake, PushTransportFault> for TimedPu
         runner: Self::Runner,
         operation: DispatchPushWake,
     ) -> Outcome<DispatchPushWake, PushTransportFault> {
+        if !operation.retry_backoff.is_zero() {
+            tokio::time::sleep(operation.retry_backoff).await;
+        }
         let deadline = runner.deadline;
         let fallback_op = operation.clone();
         match timeout(deadline, T::run(runner.inner, operation)).await {

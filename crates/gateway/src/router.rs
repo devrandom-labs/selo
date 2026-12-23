@@ -41,7 +41,7 @@ use crate::oauth::{
 };
 use crate::tel::{
     AnchoredTelStatusProof, TelProofError, TelRegistryActor, TelSubmission,
-    parse_tel_registry_said, verify_tel_transition,
+    parse_tel_registry_said, verify_head_not_superseded_in_kel, verify_tel_transition,
 };
 use crate::witness_pool::{KelResolutionError, WitnessPoolClient};
 
@@ -400,15 +400,32 @@ async fn tel_status_endpoint<Id: MeshIdentity + 'static>(
         Ok(resolved) => resolved,
         Err(err) => return kel_error_response(err),
     };
+    // H1: Fail closed with 409 Conflict if the issuer's live witness-verified KEL ALREADY
+    // seals a newer TEL transition (s > hit.head.tel_sn), even after gateway restart or on a
+    // replica that never received the revocation event!
+    if let Err(err) = verify_head_not_superseded_in_kel(&resolved.verified, &hit.head) {
+        return tel_error_response(&err);
+    }
     let anchoring_kel_frames_b64 = resolved
         .frames
         .iter()
         .map(|frame| URL_SAFE_NO_PAD.encode(frame.as_bytes()))
         .collect();
+    let delegator_kel_chains_b64 = resolved
+        .delegator_chain_frames
+        .iter()
+        .map(|chain| {
+            chain
+                .iter()
+                .map(|frame| URL_SAFE_NO_PAD.encode(frame.as_bytes()))
+                .collect()
+        })
+        .collect();
     Json(AnchoredTelStatusProof {
         tel: hit.head,
         registry_chain_json: hit.registry_chain_json,
         anchoring_kel_frames_b64,
+        delegator_kel_chains_b64,
     })
     .into_response()
 }
@@ -616,8 +633,16 @@ async fn oauth_token_endpoint<Id: MeshIdentity + 'static>(
     headers: HeaderMap,
     Json(req): Json<TokenHttpRequest>,
 ) -> Response {
-    let Some(dpop_raw) = headers.get("dpop").and_then(|val| val.to_str().ok()) else {
+    // L5: RFC 9449 §4.3 requires rejecting requests with missing OR duplicate DPoP headers.
+    let mut dpop_headers = headers.get_all("dpop").iter();
+    let Some(first_dpop) = dpop_headers.next() else {
         return error_response(StatusCode::UNAUTHORIZED, "missing DPoP header");
+    };
+    if dpop_headers.next().is_some() {
+        return error_response(StatusCode::UNAUTHORIZED, "duplicate DPoP header");
+    }
+    let Ok(dpop_raw) = first_dpop.to_str() else {
+        return error_response(StatusCode::UNAUTHORIZED, "invalid DPoP header");
     };
     let now = match current_unix_secs() {
         Ok(now) => now,
@@ -797,6 +822,17 @@ where
     if pool_targets.is_empty() {
         return Err(GatewayServeError::InvalidWitnessPool {
             reason: String::from("witness_pool must contain at least one witness NodeAid"),
+        });
+    }
+    if let Some(quorum) = min_witness_quorum
+        && quorum.get() > pool_targets.len()
+    {
+        return Err(GatewayServeError::InvalidWitnessPool {
+            reason: format!(
+                "min_witness_quorum ({}) exceeds unique witness_pool size ({})",
+                quorum.get(),
+                pool_targets.len()
+            ),
         });
     }
     let signer_for_router = token_signer.clone();

@@ -3,6 +3,7 @@
 //! (`PushDispatchWorker`), and cancel-safe disposition collection (`PushOutcomeCollector`).
 
 use std::collections::{BTreeMap, VecDeque};
+use std::time::Duration;
 
 use bombay::MailboxCapacity;
 use bombay::actors::external::{AsyncRequest, Outcome};
@@ -24,6 +25,9 @@ use crate::transport::{
 
 /// Clock function reading wall-clock instants for rolling `BackgroundSync` rate limits.
 pub type PushClock = fn() -> Result<StoreInstant, ClockFault>;
+
+/// Base backoff applied on the first automatic retry after an `Outcome::Uncertain` fault.
+const BASE_RETRY_BACKOFF_MS: u64 = 25;
 
 /// Default number of automatic retries on transient [`Outcome::Uncertain`] transport faults.
 pub const DEFAULT_MAX_DISPATCH_RETRIES: u8 = 2;
@@ -135,7 +139,7 @@ pub struct SequencedSettlement {
 pub struct PushOutcomeCollector {
     next_seq: u64,
     ready: VecDeque<SequencedSettlement>,
-    waiters: Vec<ReplyHandle<()>>,
+    waiter: Option<ReplyHandle<()>>,
 }
 
 impl PushOutcomeCollector {
@@ -150,7 +154,7 @@ impl PushOutcomeCollector {
 
 #[bombay::actor]
 impl PushOutcomeCollector {
-    /// Enqueue `settled` durably in memory and wake any parked `wait_non_empty` callers.
+    /// Enqueue `settled` durably in memory and wake any parked `wait_non_empty` caller.
     pub fn record(&mut self, settled: SettledPushWake, reply: ReplyHandle<()>) -> Answer {
         let seq = self.next_seq;
         if let Some(next) = self.next_seq.checked_add(1) {
@@ -159,7 +163,7 @@ impl PushOutcomeCollector {
         self.ready
             .push_back(SequencedSettlement { seq, wake: settled });
         let mut answers = Vec::new();
-        for waiter in self.waiters.drain(..) {
+        if let Some(waiter) = self.waiter.take() {
             answers.push(waiter.stage(()));
         }
         answers.push(reply.stage(()));
@@ -174,11 +178,11 @@ impl PushOutcomeCollector {
     }
 
     /// Wait until `ready` contains at least one settlement with `seq > ack_up_to`
-    /// (notification-only; cancelling this call never consumes or drops a settlement).
+    /// (notification-only; replaces any stale cancelled waiter so waiter memory stays O(1)).
     pub fn wait_non_empty(&mut self, ack_up_to: Option<u64>, reply: ReplyHandle<()>) -> Answer {
         self.prune_acked(ack_up_to);
         if self.ready.is_empty() {
-            self.waiters.push(reply);
+            let _ = self.waiter.replace(reply);
             Answer::deferred()
         } else {
             reply.stage(())
@@ -211,6 +215,7 @@ struct PendingDispatch {
     reservation: PushReservationId,
     collector: ActorRef<PushOutcomeCollector>,
     retries_remaining: u8,
+    retry_attempt: u8,
 }
 
 #[derive(Debug)]
@@ -298,6 +303,7 @@ impl PushDispatchWorker {
             reservation,
             collector,
             retries_remaining: self.max_retries,
+            retry_attempt: 0,
         };
         if self.awaiting.len() >= self.in_flight.get() {
             return Err(settle_effect(
@@ -316,7 +322,11 @@ impl PushDispatchWorker {
             ));
         };
         drop(self.awaiting.insert(ticket, pending));
-        Ok(DispatchPushWake { ticket, order })
+        Ok(DispatchPushWake {
+            ticket,
+            order,
+            retry_backoff: Duration::ZERO,
+        })
     }
 
     fn handle_settled(
@@ -350,12 +360,20 @@ impl PushDispatchWorker {
                 if let Some(next_retries) = pending.retries_remaining.checked_sub(1)
                     && let Some(next_ticket) = self.tickets.issue()
                 {
+                    let shift = u32::from(pending.retry_attempt.min(6));
+                    let backoff_ms = BASE_RETRY_BACKOFF_MS
+                        .checked_shl(shift)
+                        .unwrap_or(BASE_RETRY_BACKOFF_MS);
                     pending.retries_remaining = next_retries;
+                    if let Some(next_attempt) = pending.retry_attempt.checked_add(1) {
+                        pending.retry_attempt = next_attempt;
+                    }
                     let retry_order = pending.order.clone();
                     drop(self.awaiting.insert(next_ticket, pending));
                     return actions.with_send(AsyncRequest::new(DispatchPushWake {
                         ticket: next_ticket,
                         order: retry_order,
+                        retry_backoff: Duration::from_millis(backoff_ms),
                     }));
                 }
                 actions.with_send(settle_effect(

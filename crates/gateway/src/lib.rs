@@ -44,8 +44,9 @@ pub use router::{
 pub use tel::{
     AnchoredTelStatusProof, RegistryHeadSnapshot, TelEventRecord, TelLookupHit, TelProofError,
     TelRegistryActor, TelSubmission, VerifiedTelTransition, parse_tel_registry_said,
-    verify_anchored_tel_timeliness, verify_tel_transition,
+    verify_anchored_tel_timeliness, verify_head_not_superseded_in_kel, verify_tel_transition,
 };
 pub use witness_pool::{
-    DEFAULT_MAX_CONCURRENT_VERIFICATIONS, WitnessPoolClient, default_witness_quorum,
+    DEFAULT_MAX_CONCURRENT_VERIFICATIONS, DEFAULT_QUORUM_GRACE, DEFAULT_WITNESS_FETCH_TIMEOUT,
+    WitnessPoolClient, default_witness_quorum,
 };

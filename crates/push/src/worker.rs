@@ -68,6 +68,9 @@ impl WakeSubscriberAnchor {
     }
 }
 
+/// Base backoff before retrying a failed runtime gap/overflow topic replay (`50ms`).
+const BASE_REPLAY_BACKOFF_MS: u64 = 50;
+
 /// Operational counters exposed by [`PushWorkerNode`] (including subscriber overflow notices).
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub struct PushWorkerMetrics {
@@ -75,8 +78,10 @@ pub struct PushWorkerMetrics {
     pub subscriber_overflows: u64,
     /// Number of buffered wakes recovered via startup or runtime gap/overflow replay.
     pub replayed_wakes: u64,
-    /// Number of runtime gap/overflow replay recoveries triggered after startup.
+    /// Number of completed runtime gap/overflow replay recoveries after startup.
     pub runtime_replay_recoveries: u64,
+    /// Number of transient runtime replay attempts that failed and were scheduled for retry.
+    pub runtime_replay_failures: u64,
     /// Number of duplicate/stale deliveries filtered by per-session provenance.
     pub provenance_duplicates_skipped: u64,
     /// Number of replayed frames skipped because payload decoding failed.
@@ -227,6 +232,153 @@ enum PendingReplay {
     AfterSequence(u64),
 }
 
+impl PendingReplay {
+    const fn cursor(self) -> Option<u64> {
+        match self {
+            Self::Idle | Self::FromStart => None,
+            Self::AfterSequence(seq) => Some(seq),
+        }
+    }
+}
+
+/// Determine whether a delivered message's provenance or overflow notice requires runtime
+/// topic replay (`M4`: covers `Gap`, `overflow`, and `SessionReset`/`EpochReset` at `seq > 0`).
+#[must_use]
+fn replay_needed_for_delivery(
+    provenance: &TopicSequenceProvenance,
+    had_overflow: bool,
+    last_observed_sequence: Option<u64>,
+) -> PendingReplay {
+    match provenance {
+        TopicSequenceProvenance::Gap { expected, .. } => match expected.checked_sub(1) {
+            Some(prev) => PendingReplay::AfterSequence(prev),
+            None => PendingReplay::FromStart,
+        },
+        TopicSequenceProvenance::SessionReset { sequence, .. }
+        | TopicSequenceProvenance::EpochReset { sequence, .. }
+            if *sequence > 0 =>
+        {
+            PendingReplay::FromStart
+        }
+        _ if had_overflow => match last_observed_sequence {
+            Some(prev) => PendingReplay::AfterSequence(prev),
+            None => PendingReplay::FromStart,
+        },
+        _ => PendingReplay::Idle,
+    }
+}
+
+/// Pure, cancel-safe single-page runtime replay state machine (`M4` + `L1`).
+///
+/// Fetches at most ONE page per step; synchronously decodes frames and advances `cursor`
+/// on success, or retains the exact uncompleted `cursor` and arms exponential backoff on
+/// failure so a transient replay error never loses a gap silently.
+struct RuntimeReplayState {
+    pending: PendingReplay,
+    recovered_any_in_cycle: bool,
+    consecutive_failures: u8,
+    retry_not_before: Option<tokio::time::Instant>,
+}
+
+impl Default for RuntimeReplayState {
+    fn default() -> Self {
+        Self {
+            pending: PendingReplay::Idle,
+            recovered_any_in_cycle: false,
+            consecutive_failures: 0,
+            retry_not_before: None,
+        }
+    }
+}
+
+impl RuntimeReplayState {
+    fn arm(&mut self, needed: PendingReplay) {
+        if needed == PendingReplay::Idle {
+            return;
+        }
+        // Keep the earliest uncompleted cursor if a replay is already pending.
+        self.pending = match (self.pending, needed) {
+            (cur, PendingReplay::Idle) => cur,
+            (PendingReplay::Idle, next) | (_, next @ PendingReplay::FromStart) => next,
+            (PendingReplay::FromStart, _) => PendingReplay::FromStart,
+            (PendingReplay::AfterSequence(cur), PendingReplay::AfterSequence(next)) => {
+                PendingReplay::AfterSequence(cur.min(next))
+            }
+        };
+        self.retry_not_before = None;
+    }
+
+    const fn is_active(&self) -> bool {
+        !matches!(self.pending, PendingReplay::Idle)
+    }
+
+    fn ready_now(&self) -> bool {
+        self.is_active()
+            && self
+                .retry_not_before
+                .is_none_or(|deadline| tokio::time::Instant::now() >= deadline)
+    }
+
+    async fn step_one_page<Fetch, FetchFut>(
+        &mut self,
+        fetch_page: Fetch,
+        replayed: &mut VecDeque<QueuedWake>,
+        next_admission_seq: &mut u64,
+        metrics: &mut PushWorkerMetrics,
+    ) where
+        Fetch: FnOnce(Option<u64>) -> FetchFut,
+        FetchFut: Future<Output = Result<TopicSubscriptionAdmission, String>>,
+    {
+        if !self.ready_now() {
+            return;
+        }
+        let cursor = self.pending.cursor();
+        match fetch_page(cursor).await {
+            Ok(admission) => {
+                if !admission.replayed.is_empty() {
+                    self.recovered_any_in_cycle = true;
+                }
+                decode_replay_page(&admission, replayed, next_admission_seq, metrics);
+                self.consecutive_failures = 0;
+                self.retry_not_before = None;
+                match admission.completeness {
+                    TopicReplayCompleteness::Complete => {
+                        if self.recovered_any_in_cycle
+                            && let Some(next) = metrics.runtime_replay_recoveries.checked_add(1)
+                        {
+                            metrics.runtime_replay_recoveries = next;
+                        }
+                        self.pending = PendingReplay::Idle;
+                        self.recovered_any_in_cycle = false;
+                    }
+                    TopicReplayCompleteness::Page {
+                        resume_after_sequence,
+                    } => {
+                        // Advance cursor synchronously right after decoding this page so
+                        // cancelling after this step never re-fetches already-queued frames!
+                        self.pending = PendingReplay::AfterSequence(resume_after_sequence);
+                    }
+                }
+            }
+            Err(_err) => {
+                // Keep `self.pending` armed at its exact cursor and schedule exponential backoff!
+                if let Some(next) = metrics.runtime_replay_failures.checked_add(1) {
+                    metrics.runtime_replay_failures = next;
+                }
+                let shift = u32::from(self.consecutive_failures.min(6));
+                let delay_ms = BASE_REPLAY_BACKOFF_MS
+                    .checked_shl(shift)
+                    .unwrap_or(BASE_REPLAY_BACKOFF_MS);
+                if let Some(next) = self.consecutive_failures.checked_add(1) {
+                    self.consecutive_failures = next;
+                }
+                self.retry_not_before =
+                    Some(tokio::time::Instant::now() + Duration::from_millis(delay_ms));
+            }
+        }
+    }
+}
+
 /// Running stateless `selo-push` worker subscribed to `selo/relay/wake`.
 pub struct PushWorkerNode<S, Id: MeshIdentity + 'static> {
     app: S,
@@ -239,7 +391,7 @@ pub struct PushWorkerNode<S, Id: MeshIdentity + 'static> {
     wake_subscriber: TopicSubscriber<RelayWakeSignal, Id>,
     replayed: VecDeque<QueuedWake>,
     next_admission_seq: u64,
-    pending_replay: PendingReplay,
+    runtime_replay: RuntimeReplayState,
     max_in_flight: usize,
     pending_settlements: usize,
     last_delivered_seq: Option<u64>,
@@ -272,19 +424,22 @@ impl<S: PushLifecycle, Id: MeshIdentity + 'static> PushWorkerNode<S, Id> {
         self.metrics
     }
 
-    async fn flush_pending_replay_and_admit(&mut self) -> Result<(), PushReceiveError> {
-        match self.pending_replay {
-            PendingReplay::Idle => {}
-            PendingReplay::FromStart => {
-                self.trigger_runtime_replay(None).await;
-                self.pending_replay = PendingReplay::Idle;
-            }
-            PendingReplay::AfterSequence(after_seq) => {
-                self.trigger_runtime_replay(Some(after_seq)).await;
-                self.pending_replay = PendingReplay::Idle;
-            }
+    async fn step_pending_replay_and_admit(&mut self) -> Result<(), PushReceiveError> {
+        if self.runtime_replay.ready_now() {
+            let app = &self.app;
+            let relay = &self.relay_node;
+            let topic = &self.wake_topic;
+            let timeout = self.admission_timeout;
+            self.runtime_replay
+                .step_one_page(
+                    |cursor| app.request_replay(relay, topic, cursor, timeout),
+                    &mut self.replayed,
+                    &mut self.next_admission_seq,
+                    &mut self.metrics,
+                )
+                .await;
         }
-        // Fill available concurrency slots from queued/replayed wakes first (exact-once
+        // Fill available concurrency slots from queued/replayed wakes (exact-once
         // cancel-safe: `PushAdmissionActor` deduplicates by `admission_seq` if cancelled).
         while self.pending_settlements < self.max_in_flight {
             let Some(queued) = self.replayed.front().cloned() else {
@@ -304,8 +459,10 @@ impl<S: PushLifecycle, Id: MeshIdentity + 'static> PushWorkerNode<S, Id> {
     /// [`SettledPushWake`] (identifying target device, command, and disposition) or `None` once
     /// the subscription ends and all in-flight dispatches finish.
     ///
-    /// Fully cancel-safe: cancelling this future or racing inside `tokio::select!` never loses
-    /// a settled disposition or leaks `pending_settlements`.
+    /// Fully cancel-safe: returns already-settled wakes before stepping replay, advances
+    /// runtime replay one page at a time without losing cursor progress on failure or
+    /// cancellation, and uses exact-once admission sequencing so cancelling inside
+    /// `tokio::select!` never loses a wake or leaks `pending_settlements`.
     ///
     /// # Errors
     /// Returns [`PushReceiveError`] if a local push actor cannot be reached.
@@ -313,9 +470,7 @@ impl<S: PushLifecycle, Id: MeshIdentity + 'static> PushWorkerNode<S, Id> {
         &mut self,
     ) -> Result<Option<SettledPushWake>, PushReceiveError> {
         loop {
-            self.flush_pending_replay_and_admit().await?;
-
-            // Idempotent peek_after: cancelling before return leaves the item in collector!
+            // L1: Always deliver already-settled outcomes FIRST (never stall behind replay!).
             if let Some(SequencedSettlement { seq, wake }) =
                 self.collector.peek_after(self.last_delivered_seq).await?
             {
@@ -326,50 +481,57 @@ impl<S: PushLifecycle, Id: MeshIdentity + 'static> PushWorkerNode<S, Id> {
                 return Ok(Some(wake));
             }
 
-            if self.subscription_ended && self.pending_settlements == 0 {
+            self.step_pending_replay_and_admit().await?;
+
+            // Re-check settled items immediately after admitting queued wakes.
+            if let Some(SequencedSettlement { seq, wake }) =
+                self.collector.peek_after(self.last_delivered_seq).await?
+            {
+                self.last_delivered_seq = Some(seq);
+                if let Some(next_pending) = self.pending_settlements.checked_sub(1) {
+                    self.pending_settlements = next_pending;
+                }
+                return Ok(Some(wake));
+            }
+
+            if self.subscription_ended
+                && self.pending_settlements == 0
+                && !self.runtime_replay.is_active()
+            {
                 return Ok(None);
             }
 
-            if self.pending_settlements == 0 {
+            let can_accept_live =
+                !self.subscription_ended && self.pending_settlements < self.max_in_flight;
+            let retry_at = self.runtime_replay.retry_not_before;
+            if self.pending_settlements == 0 && retry_at.is_none() {
+                if self.runtime_replay.ready_now() {
+                    continue;
+                }
                 let recv = self.wake_subscriber.recv().await;
                 self.buffer_topic_recv(recv);
                 continue;
             }
 
-            let can_accept_live =
-                !self.subscription_ended && self.pending_settlements < self.max_in_flight;
             let collector = self.collector.clone();
             let acked = self.last_delivered_seq;
+            let wait_for_settlement = self.pending_settlements > 0;
             let live_recv = tokio::select! {
                 biased;
-                ready_bell = collector.wait_non_empty(acked) => {
+                ready_bell = collector.wait_non_empty(acked), if wait_for_settlement => {
                     ready_bell?;
                     None
                 }
+                () = async {
+                    if let Some(deadline) = retry_at {
+                        tokio::time::sleep_until(deadline).await;
+                    }
+                }, if retry_at.is_some() => None,
                 recv = self.wake_subscriber.recv(), if can_accept_live => Some(recv),
             };
             if let Some(recv) = live_recv {
                 self.buffer_topic_recv(recv);
             }
-        }
-    }
-
-    async fn trigger_runtime_replay(&mut self, after_sequence: Option<u64>) {
-        let app = &self.app;
-        let relay = &self.relay_node;
-        let topic = &self.wake_topic;
-        let timeout = self.admission_timeout;
-        if let Ok(true) = drain_replay_pages(
-            |cursor| app.request_replay(relay, topic, cursor, timeout),
-            &mut self.replayed,
-            &mut self.next_admission_seq,
-            &mut self.metrics,
-            after_sequence,
-        )
-        .await
-            && let Some(next) = self.metrics.runtime_replay_recoveries.checked_add(1)
-        {
-            self.metrics.runtime_replay_recoveries = next;
         }
     }
 
@@ -383,19 +545,11 @@ impl<S: PushLifecycle, Id: MeshIdentity + 'static> PushWorkerNode<S, Id> {
                 }
                 let provenance = delivery.provenance().clone();
                 let seq = delivery.binding().sequence;
-                let replay_needed = match &provenance {
-                    TopicSequenceProvenance::Gap { expected, .. } => {
-                        match expected.checked_sub(1) {
-                            Some(prev) => PendingReplay::AfterSequence(prev),
-                            None => PendingReplay::FromStart,
-                        }
-                    }
-                    _ if had_overflow => match self.last_observed_sequence {
-                        Some(prev) => PendingReplay::AfterSequence(prev),
-                        None => PendingReplay::FromStart,
-                    },
-                    _ => PendingReplay::Idle,
-                };
+                let replay_needed = replay_needed_for_delivery(
+                    &provenance,
+                    had_overflow,
+                    self.last_observed_sequence,
+                );
                 if !should_admit_provenance(&provenance) {
                     if let Some(next) = self.metrics.provenance_duplicates_skipped.checked_add(1) {
                         self.metrics.provenance_duplicates_skipped = next;
@@ -403,9 +557,7 @@ impl<S: PushLifecycle, Id: MeshIdentity + 'static> PushWorkerNode<S, Id> {
                     return;
                 }
                 self.last_observed_sequence = Some(seq);
-                if replay_needed != PendingReplay::Idle {
-                    self.pending_replay = replay_needed;
-                }
+                self.runtime_replay.arm(replay_needed);
                 let seq_id = self.next_admission_seq;
                 if let Some(next) = self.next_admission_seq.checked_add(1) {
                     self.next_admission_seq = next;
@@ -694,7 +846,7 @@ fn assemble_push_node<S, Id: MeshIdentity + 'static>(
         wake_subscriber: actors.wake_subscriber,
         replayed: startup.replayed,
         next_admission_seq: startup.next_admission_seq,
-        pending_replay: PendingReplay::Idle,
+        runtime_replay: RuntimeReplayState::default(),
         max_in_flight: config.in_flight.get(),
         pending_settlements: 0,
         last_delivered_seq: None,
@@ -740,5 +892,219 @@ where
         } = self;
         drop(replay);
         shutdown()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use bombay::ports::identity::RuntimeSessionId;
+    use bombay::remote::TopicReplayedFrame;
+    use selo_core::{CommandSaid, EnvelopeSaid, SenderAid, WakeClass};
+
+    fn sample_wake(seed: u8) -> Result<RelayWakeSignal, Box<dyn std::error::Error>> {
+        let mut s = [seed; 32];
+        let kp = selo_core::SoftwareCustody::from_seed(
+            selo_core::KeyAlgorithm::Ed25519,
+            selo_core::SecretSeed::from_bytes(&mut s)?,
+        )?;
+        let icp = selo_core::incept(&kp, &selo_core::InceptionConfig::from_custody(&kp)?)?;
+        let device = DeviceNodeAid::new(icp.aid.as_identifier().clone())?;
+        let sender = SenderAid::from(device.clone());
+        let cmd = CommandSaid::derive(&sender, &device, &[seed])?;
+        let env_said = EnvelopeSaid::derive(&selo_core::seal_relay(
+            &selo_core::EnvelopeContext::new(
+                sender.clone(),
+                device.clone(),
+                cmd.clone(),
+                WakeClass::UserActionRequired,
+            ),
+            selo_core::XWingKeyPair::generate(
+                selo_core::XWingKeyPurpose::RelayEnvelope,
+                &mut selo_core::UnwrapErr(rand_core_stub(seed)),
+            )?
+            .public_key(),
+            &selo_core::SenderSigningSlot::from_verified_kel(
+                &kp,
+                &selo_verify::Verifier::new(selo_verify::VerificationPolicy::standard())
+                    .verify_kel_stream(icp.inception_frame.as_bytes())?,
+            )?,
+            b"hi",
+            &mut selo_core::UnwrapErr(rand_core_stub(seed.wrapping_add(1))),
+        )?)?;
+        Ok(RelayWakeSignal {
+            recipient_node_aid: device,
+            sender_aid: sender,
+            command_said: cmd.clone(),
+            envelope_said: env_said,
+            wake_class: WakeClass::UserActionRequired,
+            collapse_key: cmd,
+            push_teaser: None,
+        })
+    }
+
+    struct StubRng(u64);
+    const fn rand_core_stub(seed: u8) -> StubRng {
+        StubRng(seed as u64 + 1)
+    }
+    impl selo_core::TryRng for StubRng {
+        type Error = std::convert::Infallible;
+        fn try_next_u32(&mut self) -> Result<u32, Self::Error> {
+            self.0 = self
+                .0
+                .wrapping_mul(6_364_136_223_846_793_005)
+                .wrapping_add(1);
+            Ok((self.0 >> 32) as u32)
+        }
+        fn try_next_u64(&mut self) -> Result<u64, Self::Error> {
+            self.0 = self
+                .0
+                .wrapping_mul(6_364_136_223_846_793_005)
+                .wrapping_add(1);
+            Ok(self.0)
+        }
+        fn try_fill_bytes(&mut self, dst: &mut [u8]) -> Result<(), Self::Error> {
+            for chunk in dst.chunks_mut(8) {
+                let bytes = self.try_next_u64()?.to_le_bytes();
+                chunk.copy_from_slice(&bytes[..chunk.len()]);
+            }
+            Ok(())
+        }
+    }
+    impl selo_core::TryCryptoRng for StubRng {}
+
+    fn wake_to_json(wake: &RelayWakeSignal) -> Box<str> {
+        format!(
+            r#"{{"recipient_node_aid":"{}","sender_aid":"{}","command_said":"{}","envelope_said":"{}","wake_class":"UserActionRequired","collapse_key":"{}","push_teaser":null}}"#,
+            wake.recipient_node_aid.to_qb64(),
+            wake.sender_aid.to_qb64(),
+            wake.command_said.to_qb64(),
+            wake.envelope_said.to_qb64(),
+            wake.collapse_key.to_qb64(),
+        )
+        .into_boxed_str()
+    }
+
+    #[tokio::test]
+    #[allow(
+        clippy::too_many_lines,
+        reason = "verifies M4 provenance replay arming, transient failure cursor retention, and multi-page recovery"
+    )]
+    async fn runtime_replay_retains_cursor_on_error_and_advances_page_by_page()
+    -> Result<(), Box<dyn std::error::Error>> {
+        // M4: SessionReset / EpochReset observed at sequence > 0 MUST arm FromStart replay!
+        let prev_rt = RuntimeSessionId::try_from(Box::<str>::from("rt-1"))
+            .map_err(|err| format!("{err:?}"))?;
+        let cur_rt = RuntimeSessionId::try_from(Box::<str>::from("rt-2"))
+            .map_err(|err| format!("{err:?}"))?;
+        assert_eq!(
+            replay_needed_for_delivery(
+                &TopicSequenceProvenance::SessionReset {
+                    previous_runtime: prev_rt,
+                    current_runtime: cur_rt,
+                    sequence: 3,
+                },
+                false,
+                Some(9),
+            ),
+            PendingReplay::FromStart
+        );
+        assert_eq!(
+            replay_needed_for_delivery(
+                &TopicSequenceProvenance::Gap {
+                    expected: 5,
+                    observed: 8,
+                    missed: 3,
+                },
+                false,
+                Some(4),
+            ),
+            PendingReplay::AfterSequence(4)
+        );
+
+        let w1 = sample_wake(0x41)?;
+        let w2 = sample_wake(0x42)?;
+        let frame1 = TopicReplayedFrame {
+            sequence: 5,
+            payload_json: wake_to_json(&w1),
+        };
+        let frame2 = TopicReplayedFrame {
+            sequence: 6,
+            payload_json: wake_to_json(&w2),
+        };
+
+        let mut replay = RuntimeReplayState::default();
+        let mut queue = VecDeque::new();
+        let mut next_seq = 0_u64;
+        let mut metrics = PushWorkerMetrics::default();
+        replay.arm(PendingReplay::AfterSequence(4));
+
+        // Attempt 1: transient failure MUST NOT drop the gap!
+        replay
+            .step_one_page(
+                |cursor| {
+                    assert_eq!(cursor, Some(4));
+                    async { Err(String::from("relay temporarily unreachable")) }
+                },
+                &mut queue,
+                &mut next_seq,
+                &mut metrics,
+            )
+            .await;
+        assert_eq!(metrics.runtime_replay_failures, 1);
+        assert_eq!(metrics.runtime_replay_recoveries, 0);
+        assert_eq!(replay.pending, PendingReplay::AfterSequence(4));
+        assert!(replay.retry_not_before.is_some());
+
+        // Clear backoff timer for deterministic unit test; Attempt 2 returns Page 1 (resume 5).
+        replay.retry_not_before = None;
+        replay
+            .step_one_page(
+                move |cursor| {
+                    assert_eq!(cursor, Some(4));
+                    let f = frame1.clone();
+                    async move {
+                        Ok(TopicSubscriptionAdmission {
+                            topic: String::from("selo/relay/wake"),
+                            replayed: vec![f],
+                            completeness: TopicReplayCompleteness::Page {
+                                resume_after_sequence: 5,
+                            },
+                        })
+                    }
+                },
+                &mut queue,
+                &mut next_seq,
+                &mut metrics,
+            )
+            .await;
+        assert_eq!(queue.len(), 1);
+        assert_eq!(replay.pending, PendingReplay::AfterSequence(5));
+        assert_eq!(metrics.runtime_replay_recoveries, 0);
+
+        // Attempt 3 returns Page 2 (Complete) -> recovery completes & clears to Idle!
+        replay
+            .step_one_page(
+                move |cursor| {
+                    assert_eq!(cursor, Some(5));
+                    let f = frame2.clone();
+                    async move {
+                        Ok(TopicSubscriptionAdmission {
+                            topic: String::from("selo/relay/wake"),
+                            replayed: vec![f],
+                            completeness: TopicReplayCompleteness::Complete,
+                        })
+                    }
+                },
+                &mut queue,
+                &mut next_seq,
+                &mut metrics,
+            )
+            .await;
+        assert_eq!(queue.len(), 2);
+        assert_eq!(replay.pending, PendingReplay::Idle);
+        assert_eq!(metrics.runtime_replay_recoveries, 1);
+        assert_eq!(metrics.replayed_wakes, 2);
+        Ok(())
     }
 }

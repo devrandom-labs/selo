@@ -244,7 +244,7 @@ pub struct VpSubmission {
     #[serde(default)]
     pub presented_tip_said: Option<String>,
     /// Indexed CESR `qb64` signatures (`Siger`s) meeting the presenter's current signing threshold
-    /// over `"{nonce}:{audience}:{presenter_aid}"`.
+    /// over [`vp_challenge_transcript`] (domain-separated length-prefixed `"selo-oid4vp-v1"`).
     pub signatures_qb64: Vec<String>,
 }
 

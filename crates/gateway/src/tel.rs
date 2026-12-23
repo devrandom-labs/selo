@@ -17,11 +17,11 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use base64::Engine as _;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
-use keri::BlindableRegistryState;
+use keri::{BlindableRegistryRejection, BlindableRegistryState};
 use keri_codec::{Deserialize as KeriDeserialize, JsonLimits};
-use keri_events::{BlindableIlk, BlindableTelEvent, Identifier, KeriEvent, Seal};
+use keri_events::{BlindableIlk, BlindableTelEvent, Identifier, KeriEvent, Said, Seal};
 use selo_core::{ControllerAid, EventSaid, SequenceNo};
-use selo_verify::{VerificationPolicy, VerifiedKel, Verifier};
+use selo_verify::{VerificationPolicy, VerifiedKel, Verifier, VerifyError};
 use serde::{Deserialize, Serialize};
 
 const TEL_JSON_LIMITS: JsonLimits = JsonLimits::new(1024, 32);
@@ -32,8 +32,10 @@ const MAX_REGISTRIES: usize = 4_096;
 /// Maximum distinct Blindable TEL registries allowed per issuer AID (`M-D`).
 const MAX_REGISTRIES_PER_ISSUER: usize = 64;
 
-/// Maximum sequential events retained per registry chain (`rip` + updates).
-const MAX_EVENTS_PER_REGISTRY: usize = 256;
+/// Maximum sequential events retained per registry chain (`rip` + updates), matching the
+/// gateway's full verified KEL horizon (`256 * 64`) so no KEL-anchored revocation is blocked
+/// by an arbitrary low per-registry cap (`M1`).
+const MAX_EVENTS_PER_REGISTRY: usize = 16_384;
 
 /// Failure parsing, storing, or verifying a Blindable TEL status proof.
 #[derive(Clone, Debug, Eq, PartialEq, thiserror::Error)]
@@ -141,6 +143,10 @@ pub struct AnchoredTelStatusProof {
     pub registry_chain_json: Vec<String>,
     /// Raw CESR frames (KEL events + pooled witness receipts) of the issuer's verified KEL.
     pub anchoring_kel_frames_b64: Vec<String>,
+    /// Ordered delegator KEL streams (`[root, ..., immediate_delegator]`) when `tel.issuer_aid`
+    /// is a delegated (`dip`) AID; empty for root issuers (`M5`).
+    #[serde(default)]
+    pub delegator_kel_chains_b64: Vec<Vec<String>>,
 }
 
 /// Current snapshot of one registry needed to verify a candidate transition off-actor.
@@ -208,6 +214,87 @@ pub fn parse_tel_registry_said(tel_event_json: &str) -> Result<String, TelProofE
             reason: err.to_string(),
         })?;
     Ok(parsed.registry().to_qb64())
+}
+
+struct SealedRegistryEvent {
+    sn: u128,
+    said: EventSaid,
+}
+
+/// Return the highest `(sn, event_said)` sealed for `registry` in `verified_kel`, if any.
+fn highest_sealed_registry_event(
+    verified_kel: &VerifiedKel,
+    registry: &Said<'_>,
+) -> Option<SealedRegistryEvent> {
+    let mut best: Option<SealedRegistryEvent> = None;
+    for accepted in verified_kel.events() {
+        for seal in accepted.event().anchors() {
+            if let Seal::Event {
+                i: Identifier::SelfAddressing(sealed_reg),
+                s,
+                d,
+            } = seal
+                && sealed_reg == registry
+                && best.as_ref().is_none_or(|cur| s.value() > cur.sn)
+            {
+                best = Some(SealedRegistryEvent {
+                    sn: s.value(),
+                    said: EventSaid::new(d.clone().into_static()),
+                });
+            }
+        }
+    }
+    best
+}
+
+/// Fail closed with [`TelProofError::Superseded`] if `verified_kel` already seals a newer
+/// transition (`s > head.tel_sn`) for `head.registry_said` (`H1`: prevents serving stale
+/// pre-revocation status after gateway restarts or across un-synced replicas!).
+///
+/// # Errors
+/// Returns [`TelProofError::InvalidTelEvent`] if `head.tel_event_json` is malformed, or
+/// [`TelProofError::Superseded`] if the issuer's KEL already seals a strictly higher `sn`.
+pub fn verify_head_not_superseded_in_kel(
+    verified_kel: &VerifiedKel,
+    head: &TelEventRecord,
+) -> Result<(), TelProofError> {
+    let parsed = BlindableTelEvent::deserialize(head.tel_event_json.as_bytes(), TEL_JSON_LIMITS)
+        .map_err(|err| TelProofError::InvalidTelEvent {
+            reason: err.to_string(),
+        })?;
+    if let Some(latest) = highest_sealed_registry_event(verified_kel, parsed.registry())
+        && latest.sn > u128::from(head.tel_sn)
+    {
+        return Err(TelProofError::Superseded {
+            queried_subject: head.subject_said.clone(),
+            head_sn: u64::try_from(latest.sn).unwrap_or(u64::MAX),
+            head_said: latest.said.to_qb64(),
+        });
+    }
+    Ok(())
+}
+
+fn classify_tel_advance_error(err: &VerifyError) -> TelProofError {
+    match err {
+        VerifyError::InsufficientWitnessPolicy => TelProofError::UnanchoredTimelinessProof {
+            reason: err.to_string(),
+        },
+        VerifyError::BlindableRegistry(inner)
+            if matches!(
+                inner.as_ref(),
+                BlindableRegistryRejection::MissingAnchor
+                    | BlindableRegistryRejection::AnchorIssuerMismatch { .. }
+                    | BlindableRegistryRejection::UnsealedEvent
+            ) =>
+        {
+            TelProofError::UnanchoredTimelinessProof {
+                reason: err.to_string(),
+            }
+        }
+        other => TelProofError::RollbackOrForkRejected {
+            reason: other.to_string(),
+        },
+    }
 }
 
 fn verify_anchoring_sn_matches_event_seal(
@@ -349,14 +436,7 @@ fn advance_verified_registry_state(
                     submission.tel_event_json.as_bytes(),
                     verified_kel,
                 )
-                .map_err(|err| {
-                    let msg = err.to_string();
-                    if msg.contains("seal") || msg.contains("witness") {
-                        TelProofError::UnanchoredTimelinessProof { reason: msg }
-                    } else {
-                        TelProofError::RollbackOrForkRejected { reason: msg }
-                    }
-                })?;
+                .map_err(|err| classify_tel_advance_error(&err))?;
             Ok(RegistryAdvanceOutcome::Advanced {
                 next_state: Box::new(next_state),
                 expected_prior_head: Some(head_snap.head.tel_event_said.clone()),
@@ -591,14 +671,30 @@ impl TelRegistryActor {
     }
 }
 
-/// Offline verifier proving that `proof.anchoring_kel_frames_b64` verifies under `policy`,
+fn decode_kel_frames_b64(frames_b64: &[String]) -> Result<Vec<u8>, TelProofError> {
+    let mut stream = Vec::new();
+    for encoded in frames_b64 {
+        let frame = URL_SAFE_NO_PAD.decode(encoded.as_bytes()).map_err(|err| {
+            TelProofError::UnanchoredTimelinessProof {
+                reason: err.to_string(),
+            }
+        })?;
+        stream.extend_from_slice(&frame);
+    }
+    Ok(stream)
+}
+
+/// Offline verifier proving that `proof.anchoring_kel_frames_b64` (and any ordered
+/// `proof.delegator_kel_chains_b64` for delegated `dip` issuers) verify under `policy`,
 /// `proof.registry_chain_json` replays cleanly from `rip` through `proof.tel` via
 /// [`selo_verify::Verifier::incept_blindable_registry`] and
-/// [`selo_verify::Verifier::advance_blindable_registry`], and every field of `proof.tel`
-/// cryptographically matches the chain head and its anchoring KEL event (`H-B` / `H-C`).
+/// [`selo_verify::Verifier::advance_blindable_registry`], every field of `proof.tel` matches
+/// the chain head and its anchoring KEL event, AND the issuer's verified KEL contains NO
+/// strictly newer `Seal::Event` superseding `proof.tel.tel_sn` (`H1`, `H-B`, `H-C`, `M5`).
 ///
 /// # Errors
-/// Returns [`TelProofError`] on any chain, metadata, KEL, or witness-floor mismatch.
+/// Returns [`TelProofError`] on any chain, metadata, KEL, witness-floor, delegation, or
+/// superseded-head failure.
 pub fn verify_anchored_tel_timeliness(
     proof: &AnchoredTelStatusProof,
     policy: VerificationPolicy,
@@ -608,21 +704,32 @@ pub fn verify_anchored_tel_timeliness(
             reason: String::from("registry_chain_json must contain at least the rip inception"),
         });
     }
-    let mut kel_stream = Vec::new();
-    for encoded in &proof.anchoring_kel_frames_b64 {
-        let frame = URL_SAFE_NO_PAD.decode(encoded.as_bytes()).map_err(|err| {
-            TelProofError::UnanchoredTimelinessProof {
-                reason: err.to_string(),
-            }
-        })?;
-        kel_stream.extend_from_slice(&frame);
-    }
-
     let verifier = Verifier::new(policy);
-    let verified_kel = verifier.verify_kel_stream(&kel_stream).map_err(|err| {
-        TelProofError::UnanchoredTimelinessProof {
-            reason: err.to_string(),
+    let kel_stream = decode_kel_frames_b64(&proof.anchoring_kel_frames_b64)?;
+
+    // M5: Verify ordered delegator chain `[root, ..., immediate_delegator]` when present!
+    let verified_kel = if proof.delegator_kel_chains_b64.is_empty() {
+        verifier.verify_kel_stream(&kel_stream)
+    } else {
+        let mut parent: Option<VerifiedKel> = None;
+        for delegator_frames in &proof.delegator_kel_chains_b64 {
+            let delegator_stream = decode_kel_frames_b64(delegator_frames)?;
+            let verified_delegator = match &parent {
+                None => verifier.verify_kel_stream(&delegator_stream),
+                Some(prev) => verifier.verify_delegated_kel_stream(&delegator_stream, prev),
+            }
+            .map_err(|err| TelProofError::UnanchoredTimelinessProof {
+                reason: err.to_string(),
+            })?;
+            parent = Some(verified_delegator);
         }
+        let immediate = parent.ok_or_else(|| TelProofError::UnanchoredTimelinessProof {
+            reason: String::from("missing immediate delegator KEL"),
+        })?;
+        verifier.verify_delegated_kel_stream(&kel_stream, &immediate)
+    }
+    .map_err(|err| TelProofError::UnanchoredTimelinessProof {
+        reason: err.to_string(),
     })?;
 
     let (first_json, rest_json) =
@@ -640,9 +747,7 @@ pub fn verify_anchored_tel_timeliness(
     for next_json in rest_json {
         reg_state = verifier
             .advance_blindable_registry(&reg_state, next_json.as_bytes(), &verified_kel)
-            .map_err(|err| TelProofError::UnanchoredTimelinessProof {
-                reason: err.to_string(),
-            })?;
+            .map_err(|err| classify_tel_advance_error(&err))?;
     }
 
     let head_json =
@@ -680,5 +785,8 @@ pub fn verify_anchored_tel_timeliness(
         &proof.tel.issuer_aid,
         proof.tel.anchoring_kel_sn,
         &parsed_head,
-    )
+    )?;
+
+    // H1: Fail closed if the issuer's verified KEL already seals any transition s > head.tel_sn!
+    verify_head_not_superseded_in_kel(&verified_kel, &proof.tel)
 }

@@ -556,7 +556,7 @@ async fn live_mtls_gateway_hardened_auth_tel_and_http_cesr() -> TestOutcome {
         .with_raw(vec![0x11; 32])?
         .build()?;
     let rip_bytes = BlindableTelEvent::Inception(BlindableRegistryInception::new(
-        placeholder,
+        placeholder.clone(),
         rip_nonce,
         issuer.aid.as_identifier().clone(),
         Cow::Borrowed("2026-10-01T00:00:00.000000+00:00"),
@@ -687,12 +687,12 @@ async fn live_mtls_gateway_hardened_auth_tel_and_http_cesr() -> TestOutcome {
     .await?;
     assert_eq!(status, StatusCode::BAD_REQUEST);
 
-    // Register rip (sn=0) -> 201, bup1 (sn=1) -> 201, bup2 (sn=2) -> 201!
+    // Register rip (sn=0) -> 201, bup1 (sn=1) -> 201!
     let sub_rip = TelSubmission {
         subject_said: rip.said().to_qb64(),
         issuer_aid: issuer.aid.clone(),
         anchoring_kel_sn: selo_core::SequenceNo::new(1),
-        tel_event_json: rip_json,
+        tel_event_json: rip_json.clone(),
     };
     let (status, _, _) = send_router(
         &router,
@@ -707,6 +707,22 @@ async fn live_mtls_gateway_hardened_auth_tel_and_http_cesr() -> TestOutcome {
     )
     .await?;
     assert_eq!(status, StatusCode::CREATED);
+
+    // H1 defect inversion: EVEN BEFORE `bup2` is posted to `/tel/events` (simulating a
+    // gateway restart or un-synced replica), the issuer's live witness KEL already seals
+    // sn=2 (`bup2`), so GETting `bup1_blid` MUST fail closed with 409 Conflict!
+    let (status, _, _) = send_router(
+        &router,
+        Request::builder()
+            .uri(format!(
+                "/tel/{}/status/{}",
+                rip.said().to_qb64(),
+                bup1_blid.to_qb64()
+            ))
+            .body(Body::empty())?,
+    )
+    .await?;
+    assert_eq!(status, StatusCode::CONFLICT);
 
     let sub2 = TelSubmission {
         subject_said: bup2_blid.to_qb64(),
@@ -745,7 +761,7 @@ async fn live_mtls_gateway_hardened_auth_tel_and_http_cesr() -> TestOutcome {
     assert_eq!(status, StatusCode::CONFLICT);
 
     // Fetch & verify sn=2 proof offline (full [rip, bup1, bup2] chain through selo-verify!),
-    // then H6 defect inversion: swap tel_event_json -> MUST FAIL!
+    // then H1 + H6 defect inversions!
     let (status, _, tel_body) = send_router(
         &router,
         Request::builder()
@@ -761,6 +777,30 @@ async fn live_mtls_gateway_hardened_auth_tel_and_http_cesr() -> TestOutcome {
     let proof: AnchoredTelStatusProof = serde_json::from_slice(&tel_body)?;
     assert_eq!(proof.registry_chain_json.len(), 3);
     verify_anchored_tel_timeliness(&proof, VerificationPolicy::standard())?;
+
+    // H1 offline defect inversion: stale [rip, bup1] proof against the sn=3 KEL (which seals
+    // sn=2) MUST be rejected offline with TelProofError::Superseded!
+    let stale_bup1_proof = AnchoredTelStatusProof {
+        tel: selo_gateway::TelEventRecord {
+            registry_said: rip.said().to_qb64(),
+            subject_said: bup1_blid.to_qb64(),
+            issuer_aid: issuer.aid.clone(),
+            tel_ilk: String::from("bup"),
+            tel_event_said: selo_core::EventSaid::new(bup1.said().clone()),
+            prior_tel_said: Some(selo_core::EventSaid::new(rip.said().clone())),
+            tel_sn: 1,
+            tel_event_json: bup1_json.clone(),
+            anchoring_kel_sn: selo_core::SequenceNo::new(2),
+        },
+        registry_chain_json: vec![rip_json, bup1_json.clone()],
+        anchoring_kel_frames_b64: proof.anchoring_kel_frames_b64.clone(),
+        delegator_kel_chains_b64: Vec::new(),
+    };
+    assert!(matches!(
+        verify_anchored_tel_timeliness(&stale_bup1_proof, VerificationPolicy::standard()),
+        Err(selo_gateway::TelProofError::Superseded { head_sn: 2, .. })
+    ));
+
     let mut swapped_json_proof = proof;
     swapped_json_proof.tel.tel_event_json = bup1_json;
     assert!(
@@ -958,6 +998,17 @@ async fn live_mtls_gateway_hardened_auth_tel_and_http_cesr() -> TestOutcome {
     .await?;
     assert_eq!(status, StatusCode::BAD_REQUEST);
 
+    // L5: Duplicate DPoP header MUST be rejected with 401 Unauthorized (RFC 9449 §4.3)!
+    let dup_dpop_req = Request::builder()
+        .method(Method::POST)
+        .uri("/oauth/token")
+        .header(header::CONTENT_TYPE, "application/json")
+        .header("dpop", &dpop_reusable)
+        .header("dpop", &dpop_reusable)
+        .body(Body::from(serde_json::to_vec(&bogus_token_req)?))?;
+    let (status, _, _) = send_router(&router, dup_dpop_req).await?;
+    assert_eq!(status, StatusCode::UNAUTHORIZED);
+
     // DPoP jti replay on a previously succeeded redemption MUST fail with 401!
     let (status, _, _) = send_router(
         &router,
@@ -1071,7 +1122,8 @@ async fn live_mtls_gateway_hardened_auth_tel_and_http_cesr() -> TestOutcome {
     assert_eq!(exch_claims["act"]["sub"], phone.to_qb64());
     assert_eq!(exch_claims["cnf"]["jkt"], ok_jkt);
 
-    // 6. H-E: Delegated (`dip`) AID works directly on OOBI & OpenID4VP 1.0!
+    // 6. H-E + M5: Delegated (`dip`) AID works directly on OOBI, OpenID4VP 1.0, AND
+    //    Blindable TEL with full offline delegator-chain verification!
     let (status, _, phone_oobi) = send_router(
         &router,
         Request::builder()
@@ -1080,8 +1132,75 @@ async fn live_mtls_gateway_hardened_auth_tel_and_http_cesr() -> TestOutcome {
     )
     .await?;
     assert_eq!(status, StatusCode::OK);
-    let _verified_phone_oobi = Verifier::new(VerificationPolicy::standard())
+    let verified_phone_oobi = Verifier::new(VerificationPolicy::standard())
         .verify_delegated_kel_stream(&phone_oobi, &household.controller_kel)?;
+
+    // M5: Delegated `dip` issuer (`phone`) anchors a Blindable TEL `rip` in its KEL -> proof
+    // includes `delegator_kel_chains_b64` and verifies offline via `verify_anchored_tel_timeliness`!
+    let phone_rip_nonce: Noncer<'static> = MatterBuilder::new()
+        .with_code(NoncerCode::Salt256)
+        .with_raw(vec![0x44; 32])?
+        .build()?;
+    let phone_tel_bytes = BlindableTelEvent::Inception(BlindableRegistryInception::new(
+        placeholder,
+        phone_rip_nonce,
+        phone.as_identifier().clone(),
+        Cow::Borrowed("2026-10-01T00:00:05.000000+00:00"),
+    ))
+    .serialize()?;
+    let phone_tel_incept =
+        BlindableTelEvent::deserialize(phone_tel_bytes.as_bytes(), JsonLimits::new(1024, 32))?;
+    let phone_tel_json = String::from_utf8(phone_tel_bytes.as_bytes().to_vec())?;
+    let phone_anchor = interact(
+        &phone_dip.controller,
+        &phone_custody,
+        &verified_phone_oobi,
+        vec![Seal::Event {
+            i: Identifier::SelfAddressing(phone_tel_incept.said().clone()),
+            s: Number::new(0),
+            d: phone_tel_incept.said().clone(),
+        }],
+    )?;
+    let (status, _, _) = send_router(
+        &router,
+        Request::builder()
+            .method(Method::POST)
+            .uri("/cesr")
+            .header(header::CONTENT_TYPE, CESR_CONTENT_TYPE)
+            .body(Body::from(
+                phone_anchor.interaction_frame.as_bytes().to_vec(),
+            ))?,
+    )
+    .await?;
+    assert_eq!(status, StatusCode::OK);
+    let phone_controller_aid = ControllerAid::new(phone.as_identifier().clone())?;
+    let phone_tel_sub = TelSubmission {
+        subject_said: phone_tel_incept.said().to_qb64(),
+        issuer_aid: phone_controller_aid,
+        anchoring_kel_sn: selo_core::SequenceNo::new(1),
+        tel_event_json: phone_tel_json,
+    };
+    let (status, _, _) = send_router(
+        &router,
+        json_post("/tel/events", &serde_json::to_value(&phone_tel_sub)?, None)?,
+    )
+    .await?;
+    assert_eq!(status, StatusCode::CREATED);
+    let (status, _, phone_tel_body) = send_router(
+        &router,
+        Request::builder()
+            .uri(format!(
+                "/tel/{}/status/{}",
+                phone_tel_incept.said().to_qb64(),
+                phone_tel_incept.said().to_qb64()
+            ))
+            .body(Body::empty())?,
+    )
+    .await?;
+    assert_eq!(status, StatusCode::OK);
+    let phone_tel_proof: AnchoredTelStatusProof = serde_json::from_slice(&phone_tel_body)?;
+    assert_eq!(phone_tel_proof.delegator_kel_chains_b64.len(), 1);
+    verify_anchored_tel_timeliness(&phone_tel_proof, VerificationPolicy::standard())?;
 
     let dip_vp_ch = request_challenge(&router, "https://rp.selo.test").await?;
     let dip_vp_transcript =

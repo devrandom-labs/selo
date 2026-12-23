@@ -20,6 +20,7 @@ use std::num::NonZeroUsize;
 use std::pin::Pin;
 use std::sync::Arc;
 use std::task::{Context, Poll};
+use std::time::Duration;
 
 use bombay::remote::{MeshIdentity, RemoteRef};
 use cesr::crypto::verify as verify_signature;
@@ -32,6 +33,7 @@ use selo_core::{CesrFrame, ControllerAid, EventSaid, SequenceNo};
 use selo_verify::{DEFAULT_MAX_STREAM_FRAMES, VerificationPolicy, VerifiedKel, Verifier};
 use tokio::sync::Semaphore;
 use tokio::task::spawn_blocking;
+use tokio::time::{Sleep, sleep, timeout};
 
 /// Page size per witness KEL / receipt range request (`64` items per page).
 const KEL_PAGE_LIMIT: u16 = 64;
@@ -45,10 +47,20 @@ const MAX_DELEGATION_DEPTH: usize = 4;
 /// Default maximum concurrent CPU-bound KEL / signature verifications (`M-C`).
 pub const DEFAULT_MAX_CONCURRENT_VERIFICATIONS: usize = 32;
 
+/// Default per-witness total deadline covering all KEL + receipt pages (`M3`: prevents one
+/// slow witness from holding a request for minutes).
+pub const DEFAULT_WITNESS_FETCH_TIMEOUT: Duration = Duration::from_secs(5);
+
+/// Default short grace window after `min_quorum` witnesses answer (`M3`: lets healthy peers
+/// arrive for receipt pooling & equivocation checks while bounding slow-witness latency).
+pub const DEFAULT_QUORUM_GRACE: Duration = Duration::from_millis(250);
+
 /// Verified full KEL fetched to completion from a witness quorum, carrying its complete
-/// receipted CESR frames (`event` + verified pooled `rct` frames) for OOBI and TEL proofs.
+/// receipted CESR frames (`event` + verified pooled `rct` frames) plus any ordered
+/// delegator KEL frame streams `[root, ..., immediate_delegator]` (`M5`).
 pub(crate) struct ResolvedWitnessKel {
     pub(crate) frames: Vec<CesrFrame>,
+    pub(crate) delegator_chain_frames: Vec<Vec<CesrFrame>>,
     pub(crate) verified: VerifiedKel,
     pub(crate) tip_said: EventSaid,
 }
@@ -77,40 +89,75 @@ struct GatheredSubjectCandidates {
     unknown_count: usize,
 }
 
-/// Zero-`dyn`, zero-`tokio::spawn` parallel future combinator polling homogeneous concrete
-/// per-witness fetch futures concurrently.
-struct JoinConcrete<F: Future> {
+/// Zero-`dyn`, zero-`tokio::spawn` parallel quorum combinator (`M3`): polls all witness
+/// futures concurrently and returns early once EITHER every witness completes OR at least
+/// `min_quorum` non-fault outcomes arrive and `quorum_grace` elapses (so one stalled witness
+/// can NEVER stall OOBI, TEL, or OAuth logins).
+struct JoinWithQuorum<F: Future<Output = WitnessFetchOutcome>> {
     slots: Vec<Pin<Box<F>>>,
-    outputs: Vec<Option<F::Output>>,
+    outputs: Vec<Option<WitnessFetchOutcome>>,
+    min_quorum: usize,
+    quorum_grace: Duration,
+    grace_timer: Option<Pin<Box<Sleep>>>,
 }
 
-impl<F: Future> JoinConcrete<F> {
-    fn new(futures: Vec<F>) -> Self {
+impl<F: Future<Output = WitnessFetchOutcome>> JoinWithQuorum<F> {
+    fn new(futures: Vec<F>, min_quorum: NonZeroUsize, quorum_grace: Duration) -> Self {
         let len = futures.len();
         let slots = futures.into_iter().map(Box::pin).collect();
         let mut outputs = Vec::with_capacity(len);
         outputs.resize_with(len, || None);
-        Self { slots, outputs }
+        Self {
+            slots,
+            outputs,
+            min_quorum: min_quorum.get(),
+            quorum_grace,
+            grace_timer: None,
+        }
     }
 }
 
-impl<F: Future> Future for JoinConcrete<F>
-where
-    F::Output: Unpin,
-{
-    type Output = Vec<F::Output>;
+impl<F: Future<Output = WitnessFetchOutcome>> Future for JoinWithQuorum<F> {
+    type Output = Vec<WitnessFetchOutcome>;
 
     fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
-        // SAFETY: `JoinConcrete` is `Unpin` because `Vec<Pin<Box<F>>>` and `Vec<Option<...>>`
-        // are `Unpin` regardless of `F`.
         let this = self.get_mut();
         let mut all_ready = true;
+        let mut complete_count = 0_usize;
+        let mut unknown_count = 0_usize;
+
         for (idx, fut) in this.slots.iter_mut().enumerate() {
-            if this.outputs[idx].is_some() {
+            if let Some(existing) = &this.outputs[idx] {
+                match existing {
+                    WitnessFetchOutcome::Complete { .. } => {
+                        if let Some(next) = complete_count.checked_add(1) {
+                            complete_count = next;
+                        }
+                    }
+                    WitnessFetchOutcome::UnknownSubject => {
+                        if let Some(next) = unknown_count.checked_add(1) {
+                            unknown_count = next;
+                        }
+                    }
+                    WitnessFetchOutcome::Fault => {}
+                }
                 continue;
             }
             match fut.as_mut().poll(cx) {
                 Poll::Ready(val) => {
+                    match &val {
+                        WitnessFetchOutcome::Complete { .. } => {
+                            if let Some(next) = complete_count.checked_add(1) {
+                                complete_count = next;
+                            }
+                        }
+                        WitnessFetchOutcome::UnknownSubject => {
+                            if let Some(next) = unknown_count.checked_add(1) {
+                                unknown_count = next;
+                            }
+                        }
+                        WitnessFetchOutcome::Fault => {}
+                    }
                     this.outputs[idx] = Some(val);
                 }
                 Poll::Pending => {
@@ -118,12 +165,28 @@ where
                 }
             }
         }
+
         if all_ready {
             let drained = this.outputs.iter_mut().filter_map(Option::take).collect();
-            Poll::Ready(drained)
-        } else {
-            Poll::Pending
+            return Poll::Ready(drained);
         }
+
+        let quorum_reached = complete_count >= this.min_quorum || unknown_count >= this.min_quorum;
+        if quorum_reached {
+            let timer = this
+                .grace_timer
+                .get_or_insert_with(|| Box::pin(sleep(this.quorum_grace)));
+            if timer.as_mut().poll(cx).is_ready() {
+                let drained = this
+                    .outputs
+                    .iter_mut()
+                    .map(|slot| slot.take().unwrap_or(WitnessFetchOutcome::Fault))
+                    .collect();
+                return Poll::Ready(drained);
+            }
+        }
+
+        Poll::Pending
     }
 }
 
@@ -139,10 +202,13 @@ pub fn default_witness_quorum(pool_size: usize) -> NonZeroUsize {
 }
 
 /// Multi-witness read-only quorum client querying each witness independently to completion
-/// for both KEL frames and witness-signed receipts, with bounded verification concurrency.
+/// for both KEL frames and witness-signed receipts, with bounded per-witness deadlines,
+/// early quorum completion (`M3`), and bounded verification concurrency (`M-C`).
 pub struct WitnessPoolClient<Id: MeshIdentity + 'static> {
     witnesses: Vec<RemoteRef<WitnessIngress, Id>>,
     min_quorum: NonZeroUsize,
+    per_witness_timeout: Duration,
+    quorum_grace: Duration,
     verification_gate: Arc<Semaphore>,
 }
 
@@ -151,6 +217,8 @@ impl<Id: MeshIdentity + 'static> Clone for WitnessPoolClient<Id> {
         Self {
             witnesses: self.witnesses.clone(),
             min_quorum: self.min_quorum,
+            per_witness_timeout: self.per_witness_timeout,
+            quorum_grace: self.quorum_grace,
             verification_gate: Arc::clone(&self.verification_gate),
         }
     }
@@ -170,8 +238,22 @@ impl<Id: MeshIdentity + 'static> WitnessPoolClient<Id> {
         Self {
             witnesses,
             min_quorum: clamped,
+            per_witness_timeout: DEFAULT_WITNESS_FETCH_TIMEOUT,
+            quorum_grace: DEFAULT_QUORUM_GRACE,
             verification_gate: Arc::new(Semaphore::new(DEFAULT_MAX_CONCURRENT_VERIFICATIONS)),
         }
+    }
+
+    /// Override the per-witness total fetch deadline and post-quorum grace period (`M3`).
+    #[must_use]
+    pub const fn with_timeouts(
+        mut self,
+        per_witness_timeout: Duration,
+        quorum_grace: Duration,
+    ) -> Self {
+        self.per_witness_timeout = per_witness_timeout;
+        self.quorum_grace = quorum_grace;
+        self
     }
 
     /// Execute a bounded CPU-intensive verification closure on the blocking pool, failing
@@ -198,12 +280,20 @@ impl<Id: MeshIdentity + 'static> WitnessPoolClient<Id> {
         let Ok(limit) = KelRangeLimit::new(KEL_PAGE_LIMIT) else {
             return Err(KelResolutionError::BackendUnavailable);
         };
+        let per_witness_timeout = self.per_witness_timeout;
         let fetches: Vec<_> = self
             .witnesses
             .iter()
-            .map(|witness| fetch_single_witness(witness.clone(), subject.clone(), limit))
+            .map(|witness| {
+                fetch_single_witness_bounded(
+                    witness.clone(),
+                    subject.clone(),
+                    limit,
+                    per_witness_timeout,
+                )
+            })
             .collect();
-        let outcomes = JoinConcrete::new(fetches).await;
+        let outcomes = JoinWithQuorum::new(fetches, self.min_quorum, self.quorum_grace).await;
 
         let mut kel_candidates = Vec::new();
         let mut pooled_receipts = Vec::new();
@@ -305,6 +395,18 @@ impl<Id: MeshIdentity + 'static> WitnessPoolClient<Id> {
     }
 }
 
+async fn fetch_single_witness_bounded<Id: MeshIdentity + 'static>(
+    witness: RemoteRef<WitnessIngress, Id>,
+    subject: ControllerAid,
+    limit: KelRangeLimit,
+    deadline: Duration,
+) -> WitnessFetchOutcome {
+    match timeout(deadline, fetch_single_witness(witness, subject, limit)).await {
+        Ok(outcome) => outcome,
+        Err(_elapsed) => WitnessFetchOutcome::Fault,
+    }
+}
+
 async fn fetch_single_witness<Id: MeshIdentity + 'static>(
     witness: RemoteRef<WitnessIngress, Id>,
     subject: ControllerAid,
@@ -383,11 +485,17 @@ async fn fetch_single_witness<Id: MeshIdentity + 'static>(
     }
 }
 
+/// Inspect valid genesis (`icp`/`dip`) frames across all witness candidates matching
+/// `subject` (`M2`: skips any faulty witness starting with non-inception frames like `ixn`
+/// or `drt`, and selects the majority-agreed delegator if a faulty witness injects a spoof).
 fn detect_delegator_aid(
     subject: &ControllerAid,
     kel_candidates: &[Vec<CesrFrame>],
 ) -> Option<ControllerAid> {
     let verifier = Verifier::new(VerificationPolicy::standard());
+    let mut delegator_votes: BTreeMap<ControllerAid, usize> = BTreeMap::new();
+    let mut root_votes = 0_usize;
+
     for candidate in kel_candidates {
         let Some(first) = candidate.first() else {
             continue;
@@ -395,17 +503,35 @@ fn detect_delegator_aid(
         let Ok(parsed) = verifier.parse_event_frame(first.shared().clone()) else {
             continue;
         };
-        if parsed.event().prefix() != subject.as_identifier() {
+        if parsed.event().prefix() != subject.as_identifier() || parsed.event().sn().value() != 0 {
             continue;
         }
-        if let KeriEvent::DelegatedInception(dip) = parsed.event()
-            && let Ok(aid) = ControllerAid::new(dip.delegator().clone().into_static())
-        {
-            return Some(aid);
+        match parsed.event() {
+            KeriEvent::DelegatedInception(dip) => {
+                if let Ok(aid) = ControllerAid::new(dip.delegator().clone().into_static()) {
+                    let count = delegator_votes.entry(aid).or_insert(0);
+                    if let Some(next) = count.checked_add(1) {
+                        *count = next;
+                    }
+                }
+            }
+            KeriEvent::Inception(_) => {
+                if let Some(next) = root_votes.checked_add(1) {
+                    root_votes = next;
+                }
+            }
+            // M2: Ignore faulty non-inception first frames (`ixn`/`rot`/`drt`).
+            KeriEvent::Rotation(_)
+            | KeriEvent::DelegatedRotation(_)
+            | KeriEvent::Interaction(_) => {}
         }
-        return None;
     }
-    None
+
+    let best_delegator = delegator_votes.into_iter().max_by_key(|(_, votes)| *votes);
+    match best_delegator {
+        Some((aid, votes)) if votes >= root_votes => Some(aid),
+        _ => None,
+    }
 }
 
 fn verify_delegation_stack(
@@ -413,12 +539,19 @@ fn verify_delegation_stack(
     min_quorum: NonZeroUsize,
 ) -> Result<ResolvedWitnessKel, KelResolutionError> {
     let mut parent: Option<ResolvedWitnessKel> = None;
+    let mut delegator_chain_frames: Vec<Vec<CesrFrame>> = Vec::new();
     while let Some(gathered) = stack.pop() {
-        let resolved = select_quorum_verified_kel(
+        let mut resolved = select_quorum_verified_kel(
             &gathered,
             parent.as_ref().map(|entry| &entry.verified),
             min_quorum,
         )?;
+        if let Some(prev) = parent.take() {
+            delegator_chain_frames.push(prev.frames);
+        }
+        resolved
+            .delegator_chain_frames
+            .clone_from(&delegator_chain_frames);
         parent = Some(resolved);
     }
     parent.ok_or(KelResolutionError::NotFound)
@@ -663,7 +796,154 @@ fn select_quorum_verified_kel(
     let tip_said = EventSaid::new(tip.coordinate().said().clone());
     Ok(ResolvedWitnessKel {
         frames: best.frames,
+        delegator_chain_frames: Vec::new(),
         verified: best.verified,
         tip_said,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use selo_core::{
+        InceptionConfig, KeyAlgorithm, SecretSeed, SoftwareCustody, delegate_incept, incept,
+        interact,
+    };
+
+    fn test_custody(seed_byte: u8) -> Result<SoftwareCustody, Box<dyn std::error::Error>> {
+        let mut seed = [seed_byte; 32];
+        Ok(SoftwareCustody::from_seed(
+            KeyAlgorithm::Ed25519,
+            SecretSeed::from_bytes(&mut seed)?,
+        )?)
+    }
+
+    async fn delayed_unknown(delay: Duration) -> WitnessFetchOutcome {
+        tokio::time::sleep(delay).await;
+        WitnessFetchOutcome::UnknownSubject
+    }
+
+    #[test]
+    fn detect_delegator_ignores_faulty_first_witness_non_inception_frame()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let root_c = test_custody(0x31)?;
+        let root = incept(&root_c, &InceptionConfig::from_custody(&root_c)?)?;
+        let del_c = test_custody(0x32)?;
+        let del = delegate_incept(
+            root.aid.clone(),
+            &del_c,
+            &InceptionConfig::from_custody(&del_c)?,
+        )?;
+        let root_kel_0 = Verifier::new(VerificationPolicy::standard())
+            .verify_kel_stream(root.inception_frame.as_bytes())?;
+        let anchor = interact(
+            &root.controller,
+            &root_c,
+            &root_kel_0,
+            vec![del.anchor_seal.clone()],
+        )?;
+        let root_stream = [
+            root.inception_frame.as_bytes(),
+            anchor.interaction_frame.as_bytes(),
+        ]
+        .concat();
+        let root_kel_1 =
+            Verifier::new(VerificationPolicy::standard()).verify_kel_stream(&root_stream)?;
+        let del_kel_0 = Verifier::new(VerificationPolicy::standard())
+            .verify_delegated_kel_stream(del.inception_frame.as_bytes(), &root_kel_1)?;
+        let del_ixn = interact(&del.controller, &del_c, &del_kel_0, Vec::new())?;
+
+        // M2: Faulty witness 0 starts with the delegate's sn=1 `ixn` instead of `dip`!
+        let del_aid = ControllerAid::new(del.aid.as_identifier().clone())?;
+        let candidates = vec![vec![del_ixn.interaction_frame], vec![del.inception_frame]];
+        assert_eq!(detect_delegator_aid(&del_aid, &candidates), Some(root.aid));
+        Ok(())
+    }
+
+    #[test]
+    fn byzantine_witness_discarded_and_divergent_verified_histories_conflict()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let c = test_custody(0x33)?;
+        let incepted = incept(&c, &InceptionConfig::from_custody(&c)?)?;
+        let kel0 = Verifier::new(VerificationPolicy::standard())
+            .verify_kel_stream(incepted.inception_frame.as_bytes())?;
+        let ixn_a = interact(&incepted.controller, &c, &kel0, Vec::new())?;
+        let seal_said = keri_events::Said::from_matter(cesr::crypto::digest(
+            cesr::core::matter::code::DigestCode::Blake3_256,
+            b"fork-seal",
+        )?);
+        let ixn_b = interact(
+            &incepted.controller,
+            &c,
+            &kel0,
+            vec![keri_events::Seal::Digest { d: seal_said }],
+        )?;
+
+        // M-B part 1: Corrupt witness 0 discarded; honest witnesses 1 & 2 satisfy quorum 2!
+        let corrupt_frame = CesrFrame::new(bytes::Bytes::from_static(b"not-a-valid-cesr-frame"))?;
+        let gathered_with_byzantine = GatheredSubjectCandidates {
+            subject: incepted.aid.clone(),
+            kel_candidates: vec![
+                vec![corrupt_frame],
+                vec![
+                    incepted.inception_frame.clone(),
+                    ixn_a.interaction_frame.clone(),
+                ],
+                vec![
+                    incepted.inception_frame.clone(),
+                    ixn_a.interaction_frame.clone(),
+                ],
+            ],
+            pooled_receipts: Vec::new(),
+            unknown_count: 0,
+        };
+        let ok = select_quorum_verified_kel(
+            &gathered_with_byzantine,
+            None,
+            NonZeroUsize::new(2).ok_or("nz")?,
+        )
+        .map_err(|err| format!("unexpected quorum error: {err:?}"))?;
+        assert_eq!(ok.verified.state().sn().value(), 1);
+
+        // M-B part 2: Two independently verified witnesses diverging at sn=1 -> Conflict!
+        let gathered_conflict = GatheredSubjectCandidates {
+            subject: incepted.aid,
+            kel_candidates: vec![
+                vec![incepted.inception_frame.clone(), ixn_a.interaction_frame],
+                vec![incepted.inception_frame, ixn_b.interaction_frame],
+            ],
+            pooled_receipts: Vec::new(),
+            unknown_count: 0,
+        };
+        let err =
+            select_quorum_verified_kel(&gathered_conflict, None, NonZeroUsize::new(2).ok_or("nz")?)
+                .err();
+        assert_eq!(err, Some(KelResolutionError::Conflict));
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn slow_witness_does_not_stall_quorum_past_grace_period()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let start = tokio::time::Instant::now();
+        let outcomes = JoinWithQuorum::new(
+            vec![
+                delayed_unknown(Duration::from_millis(5)),
+                delayed_unknown(Duration::from_millis(5)),
+                delayed_unknown(Duration::from_secs(10)),
+            ],
+            NonZeroUsize::new(2).ok_or("nz")?,
+            Duration::from_millis(60),
+        )
+        .await;
+        // M3: Must complete shortly after quorum + 60ms grace, NOT wait 10s for slow witness!
+        assert!(start.elapsed() < Duration::from_millis(500));
+        assert_eq!(outcomes.len(), 3);
+        let unknown_count = outcomes
+            .iter()
+            .filter(|o| matches!(o, WitnessFetchOutcome::UnknownSubject))
+            .count();
+        assert_eq!(unknown_count, 2);
+        Ok(())
+    }
 }
