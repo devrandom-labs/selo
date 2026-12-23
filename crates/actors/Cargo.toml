@@ -27,6 +27,7 @@ selo-store-conformance = { workspace = true }
 bytes = { workspace = true }
 cesr = { workspace = true, features = ["core", "crypto", "std"] }
 cesr-stream = { workspace = true, features = ["std"] }
+mnesis-inmemory = { workspace = true }
 mnesis-store = { workspace = true, features = ["json"] }
 tokio = { workspace = true, features = ["macros", "rt-multi-thread", "time"] }
 

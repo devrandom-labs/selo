@@ -2808,6 +2808,21 @@ dependencies = [
 ]
 
 [[package]]
+name = "mnesis-inmemory"
+version = "0.8.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "dbf887041443174cb0825944d9579bb42469966f68a20994cbf0c2d428235426"
+dependencies = [
+ "bytes",
+ "futures",
+ "mnesis",
+ "mnesis-store",
+ "mnesis-wake",
+ "thiserror",
+ "tokio",
+]
+
+[[package]]
 name = "mnesis-macros"
 version = "0.8.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -3839,6 +3854,7 @@ dependencies = [
  "keri-events 0.7.0",
  "keri-rs",
  "mnesis",
+ "mnesis-inmemory",
  "mnesis-store",
  "selo-bombay",
  "selo-core",
