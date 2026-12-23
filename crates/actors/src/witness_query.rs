@@ -14,7 +14,7 @@ use bombay::behavior::{
 };
 use bombay::prelude::{Answer, CallReply, MailAddr};
 use cesr::crypto::verify as verify_signature;
-use keri::Witnessing;
+use keri::{WitnessIndex, Witnessing};
 use keri_codec::ReceiptMessage;
 use keri_events::{BasicPrefix, Toad};
 use selo_bombay::{
@@ -308,17 +308,20 @@ impl<Reader, Receipts> WitnessQuorumKeyStates<Reader, Receipts> {
 
 type PooledReceipts = BTreeMap<(SequenceNo, EventSaid), Vec<CesrFrame>>;
 
-fn verified_governing_indices(
+fn verified_single_governing_index(
     subject: &ControllerAid,
     record: &CommittedKelRecord,
     governing: &[BasicPrefix<'static>],
     receipt: &CesrFrame,
     policy: VerificationPolicy,
-) -> Option<Vec<u32>> {
+) -> Option<u32> {
     let (message, rest) =
         ReceiptMessage::parse_with_genus(receipt.as_bytes(), policy.frame_limits(), policy.genus())
             .ok()?;
-    if !rest.is_empty() || !message.trans_receipts().is_empty() {
+    if !rest.is_empty()
+        || !message.trans_receipts().is_empty()
+        || message.wigs().len().checked_add(message.couples().len()) != Some(1)
+    {
         return None;
     }
     let rct = message.receipt();
@@ -331,17 +334,16 @@ fn verified_governing_indices(
     let event = parse_key_event(&record.frame).ok()?;
     let body = event.body();
     let witnessing = Witnessing::new(governing, Toad::from_wire(0));
-    let mut indices = Vec::new();
-    for wig in message.wigs() {
-        indices.push(witnessing.receipt(body, wig).ok()?.value());
+    if let [wig] = message.wigs() {
+        return witnessing.receipt(body, wig).ok().map(WitnessIndex::value);
     }
-    for couple in message.couples() {
+    if let [couple] = message.couples() {
         verify_signature(couple.receiptor().as_matter(), body, couple.signature()).ok()?;
-        if let Some(index) = witnessing.witness_index(couple.receiptor()) {
-            indices.push(index.value());
-        }
+        return witnessing
+            .witness_index(couple.receiptor())
+            .map(WitnessIndex::value);
     }
-    (!indices.is_empty()).then_some(indices)
+    None
 }
 
 fn append_verified_receipts(
@@ -355,12 +357,12 @@ fn append_verified_receipts(
     let mut seen_indices = BTreeSet::new();
     let mut appended = 0_usize;
     for receipt in candidates {
-        let Some(indices) = verified_governing_indices(subject, record, governing, receipt, policy)
+        let Some(index) =
+            verified_single_governing_index(subject, record, governing, receipt, policy)
         else {
             continue;
         };
-        if indices.iter().any(|index| !seen_indices.contains(index)) {
-            seen_indices.extend(indices);
+        if seen_indices.insert(index) {
             stream.extend_from_slice(receipt.as_bytes());
             if let Some(next) = appended.checked_add(1) {
                 appended = next;
@@ -531,8 +533,9 @@ where
         let GatheredWitnessLogs {
             candidate_logs,
             pooled_receipts,
-            mut last_fault,
+            last_fault: storage_fault,
         } = gather_witness_logs(&mut resolver.witnesses, &operation.controller).await;
+        let mut verify_fault = None;
         let mut freshest: Option<VerifiedKel> = None;
         let mut verified_responses: usize = 0;
 
@@ -540,7 +543,7 @@ where
             let verified = match verify_quorum_kel(&operation.controller, log, &pooled_receipts) {
                 Ok(kel) => kel,
                 Err(fault) => {
-                    last_fault = Some(fault);
+                    verify_fault = Some(fault);
                     continue;
                 }
             };
@@ -570,6 +573,7 @@ where
             };
         }
 
+        let last_fault = storage_fault.or(verify_fault);
         if verified_responses < resolver.min_quorum_witnesses.get() {
             return Outcome::Uncertain {
                 operation,
