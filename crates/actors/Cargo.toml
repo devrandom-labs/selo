@@ -13,10 +13,12 @@ selo-verify = { workspace = true, features = ["std"] }
 selo-core = { workspace = true, features = ["std"] }
 selo-bombay = { workspace = true }
 bombay = { workspace = true, features = ["durable", "remote"] }
+ciborium = { workspace = true, features = ["std"] }
 keri = { workspace = true, features = ["std"] }
 keri-codec = { workspace = true, features = ["alloc"] }
 keri-events = { workspace = true, features = ["std"] }
 mnesis = { workspace = true, features = ["derive"] }
+mnesis-store = { workspace = true, features = ["serde"] }
 serde = { workspace = true, features = ["std"] }
 thiserror = { workspace = true, features = ["std"] }
 
@@ -25,6 +27,7 @@ selo-store-conformance = { workspace = true }
 bytes = { workspace = true }
 cesr = { workspace = true, features = ["core", "crypto", "std"] }
 cesr-stream = { workspace = true, features = ["std"] }
+mnesis-store = { workspace = true, features = ["json"] }
 tokio = { workspace = true, features = ["macros", "rt-multi-thread", "time"] }
 
 [lints]

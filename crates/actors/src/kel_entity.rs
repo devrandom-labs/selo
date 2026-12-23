@@ -10,6 +10,7 @@ mod event_frame;
 mod ledger;
 mod log_state;
 mod rejection;
+mod snapshot;
 
 use mnesis::{Events, Handle, aggregate};
 use selo_core::{CesrFrame, ControllerAid, InfraNodeAid};
@@ -20,6 +21,7 @@ pub use delegation::DelegationAnchor;
 pub use ledger::{CommittedKelRecord, KelLedgerEvent, SupersededKelTransition};
 pub use log_state::{KelAggregateState, KelLogHealth};
 pub use rejection::KelRejection;
+pub use snapshot::KelSnapshotFault;
 
 /// One signed key event submitted to the log of `subject`.
 #[derive(Clone, Debug)]
