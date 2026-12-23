@@ -5,8 +5,8 @@ use bombay::ports::identity::{
     TopicPublicationBinding, TopicPublisherId,
 };
 use selo_core::{
-    CommandSaid, ControllerAid, DeviceNodeAid, EnvelopeContext, EventSaid, InfraNodeAid,
-    SealedPushTeaser, SenderAid, SequenceNo, WakeClass,
+    CommandSaid, ControllerAid, DeviceNodeAid, EnvelopeContext, EnvelopeSaid, EventSaid,
+    InfraNodeAid, PushTeaserContext, SealedPushTeaser, SenderAid, SequenceNo, WakeClass,
 };
 use serde::{Deserialize, Serialize};
 
@@ -228,6 +228,8 @@ impl VerifiedWitnessReceipted {
 ///
 /// Carries the whole context the push teaser is sealed under, because the code that opens a
 /// teaser on the device runs with no network access and can ask nobody for a missing field.
+/// That context names the one envelope the teaser announces, so a teaser published beside
+/// any other envelope does not open.
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct RelayWakeSignal {
@@ -237,6 +239,8 @@ pub struct RelayWakeSignal {
     pub sender_aid: SenderAid,
     /// Deterministic identifier of the command the envelope carries.
     pub command_said: CommandSaid,
+    /// SAID of the envelope the mailbox accepted, which the push teaser is bound to.
+    pub envelope_said: EnvelopeSaid,
     /// Urgency the push service must honour.
     pub wake_class: WakeClass,
     /// Key push services collapse duplicate wakes on: the sender's, else the command's SAID.
@@ -256,6 +260,7 @@ impl RelayWakeSignal {
             recipient_node_aid: enqueue.recipient_node.clone(),
             sender_aid: enqueue.sender_aid.clone(),
             command_said: enqueue.command_said.clone(),
+            envelope_said: enqueue.envelope_said.clone(),
             wake_class: enqueue.wake_class,
             collapse_key: enqueue
                 .collapse_key
@@ -266,14 +271,17 @@ impl RelayWakeSignal {
         }
     }
 
-    /// Context the push teaser is bound to.
+    /// Context the push teaser is bound to: the envelope's routing fields and its SAID.
     #[must_use]
-    pub fn context(&self) -> EnvelopeContext {
-        EnvelopeContext::new(
-            self.sender_aid.clone(),
-            self.recipient_node_aid.clone(),
-            self.command_said.clone(),
-            self.wake_class,
+    pub fn teaser_context(&self) -> PushTeaserContext {
+        PushTeaserContext::new(
+            EnvelopeContext::new(
+                self.sender_aid.clone(),
+                self.recipient_node_aid.clone(),
+                self.command_said.clone(),
+                self.wake_class,
+            ),
+            self.envelope_said.clone(),
         )
     }
 }

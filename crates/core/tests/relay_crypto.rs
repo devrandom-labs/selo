@@ -24,15 +24,16 @@ use p256::{Scalar, U256};
 use proptest::prelude::*;
 use selo_core::{
     Base64DecodeError, CommandSaid, DecryptionKeySlot, DeviceNodeAid, EnvelopeContext,
-    ExposeSecret, HIGH_ASSURANCE_MAX_FRAME_BYTES, InceptionConfig, InfraNodeAid, KeyAlgorithm,
-    KeyTransferability, MAX_INNER_SIGNATURES, MAX_PUSH_TEASER_WIRE_BYTES, MIN_SEALED_WIRE_BYTES,
-    RelayCryptoError, RetirePreviousOutcome, RoleIdentifierError, SealedPushTeaser,
-    SealedRelayEnvelope, SecretSeed, SenderAid, SenderAuthority, SenderSigningSlot, Signer,
-    SoftwareCustody, SoftwareKeyPair, TryCryptoRng, TryRng, WakeClass, XWING_ENCAPPED_KEY_BYTES,
-    XWING_KEY_ID_BYTES, XWING_PUBLIC_KEY_BYTES, XWingEncryptionKeyring, XWingKeyId, XWingKeyPair,
-    XWingKeyPurpose, XWingKeySlot, XWingPublicKey, delegate_incept, envelope_signing_transcript,
-    incept, interact, open_push_teaser, open_relay, pq_pre_rotation_commitment, seal_push_teaser,
-    seal_push_teaser_with_signatures, seal_relay, seal_relay_with_signatures,
+    EnvelopeSaid, ExposeSecret, HIGH_ASSURANCE_MAX_FRAME_BYTES, HpkeError, InceptionConfig,
+    InfraNodeAid, KeyAlgorithm, KeyTransferability, MAX_INNER_SIGNATURES,
+    MAX_PUSH_TEASER_WIRE_BYTES, MIN_SEALED_WIRE_BYTES, PushTeaserContext, RelayCryptoError,
+    RetirePreviousOutcome, RoleIdentifierError, SealedPushTeaser, SealedRelayEnvelope, SecretSeed,
+    SenderAid, SenderAuthority, SenderSigningSlot, Signer, SoftwareCustody, SoftwareKeyPair,
+    TryCryptoRng, TryRng, WakeClass, XWING_ENCAPPED_KEY_BYTES, XWING_KEY_ID_BYTES,
+    XWING_PUBLIC_KEY_BYTES, XWingEncryptionKeyring, XWingKeyId, XWingKeyPair, XWingKeyPurpose,
+    XWingKeySlot, XWingPublicKey, delegate_incept, envelope_signing_transcript, incept, interact,
+    open_push_teaser, open_relay, pq_pre_rotation_commitment, push_teaser_signing_transcript,
+    seal_push_teaser, seal_push_teaser_with_signatures, seal_relay, seal_relay_with_signatures,
 };
 use selo_verify::{VerificationPolicy, VerifiedKel, Verifier};
 use serde::Deserialize;
@@ -178,6 +179,17 @@ fn make_context(
         recipient,
         command_said,
         wake_class,
+    ))
+}
+
+/// The SAID of the envelope a teaser announces, in the tests that seal no such envelope.
+const ANNOUNCED_ENVELOPE: &str = "EAnnouncedAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA";
+
+/// The context of a teaser that announces an envelope sent under `envelope`.
+fn teaser_context(envelope: &EnvelopeContext) -> Result<PushTeaserContext, RoleIdentifierError> {
+    Ok(PushTeaserContext::new(
+        envelope.clone(),
+        EnvelopeSaid::parse(ANNOUNCED_ENVELOPE)?,
     ))
 }
 
@@ -391,7 +403,7 @@ fn round_trip_push_teaser_ed25519_and_p256() -> TestOutcome {
         let slot = SenderSigningSlot::from_verified_kel(&sender.custody, &sender.kel)?;
         let teaser_pt = b"Research agent finished -- approve PR merge?";
         let sealed_teaser = seal_push_teaser(
-            &ctx,
+            &teaser_context(&ctx)?,
             push_keyring.active_public_key(),
             &slot,
             teaser_pt,
@@ -411,13 +423,13 @@ fn round_trip_push_teaser_ed25519_and_p256() -> TestOutcome {
 
         let reparsed = SealedPushTeaser::from_bytes(sealed_teaser.clone().into_bytes())?;
         let opened = open_push_teaser(
-            &ctx,
+            &teaser_context(&ctx)?,
             &push_keyring,
             SenderAuthority::from(&sender.kel),
             &reparsed,
         )?;
         assert_eq!(opened.plaintext(), teaser_pt);
-        assert_eq!(opened.context(), &ctx);
+        assert_eq!(opened.context(), &teaser_context(&ctx)?);
         assert_eq!(
             opened.decrypted_with(),
             DecryptionKeySlot::Active {
@@ -701,12 +713,8 @@ fn multisig_relay_and_push_teaser_threshold_enforcement() -> TestOutcome {
         })
     ));
 
-    let relay_tx = envelope_signing_transcript(
-        XWingKeyPurpose::RelayEnvelope,
-        &ctx,
-        relay_keyring.active_public_key(),
-        b"approved-by-two",
-    )?;
+    let relay_tx =
+        envelope_signing_transcript(&ctx, relay_keyring.active_public_key(), b"approved-by-two")?;
     let s0 = kp0.sign_indexed(relay_tx.as_slice(), 0, None)?;
     let s2 = kp2.sign_indexed(relay_tx.as_slice(), 2, None)?;
     let ms_relay = seal_relay_with_signatures(
@@ -725,16 +733,15 @@ fn multisig_relay_and_push_teaser_threshold_enforcement() -> TestOutcome {
     assert_eq!(opened_ms.plaintext(), b"approved-by-two");
     assert_eq!(opened_ms.verified_signature_count(), 2);
 
-    let push_tx = envelope_signing_transcript(
-        XWingKeyPurpose::PushTeaser,
-        &ctx,
+    let push_tx = push_teaser_signing_transcript(
+        &teaser_context(&ctx)?,
         push_keyring.active_public_key(),
         b"approve co-sign?",
     )?;
     let ps0 = kp0.sign_indexed(push_tx.as_slice(), 0, None)?;
     let ps1 = kp1.sign_indexed(push_tx.as_slice(), 1, None)?;
     let ms_teaser = seal_push_teaser_with_signatures(
-        &ctx,
+        &teaser_context(&ctx)?,
         push_keyring.active_public_key(),
         &[ps0, ps1],
         b"approve co-sign?",
@@ -742,7 +749,7 @@ fn multisig_relay_and_push_teaser_threshold_enforcement() -> TestOutcome {
     )?;
     assert!(ms_teaser.as_bytes().len() <= MAX_PUSH_TEASER_WIRE_BYTES);
     let opened_teaser = open_push_teaser(
-        &ctx,
+        &teaser_context(&ctx)?,
         &push_keyring,
         SenderAuthority::VerifiedKel(&multisig.kel),
         &ms_teaser,
@@ -766,12 +773,7 @@ fn pre_signed_signature_count_boundaries() -> TestOutcome {
         b"sig-bounds",
         WakeClass::BackgroundSync,
     )?;
-    let tx = envelope_signing_transcript(
-        XWingKeyPurpose::RelayEnvelope,
-        &ctx,
-        relay_keyring.active_public_key(),
-        b"x",
-    )?;
+    let tx = envelope_signing_transcript(&ctx, relay_keyring.active_public_key(), b"x")?;
     let s0 = sender.custody.sign_indexed(tx.as_slice(), 0, None)?;
 
     assert!(matches!(
@@ -819,12 +821,8 @@ fn p256_malleable_twin_deduplicates_by_key_index() -> TestOutcome {
         b"malleable-2-of-2",
         WakeClass::UserActionRequired,
     )?;
-    let tx2 = envelope_signing_transcript(
-        XWingKeyPurpose::RelayEnvelope,
-        &ctx2,
-        relay_keyring.active_public_key(),
-        b"twin-attack",
-    )?;
+    let tx2 =
+        envelope_signing_transcript(&ctx2, relay_keyring.active_public_key(), b"twin-attack")?;
     let low2 = kp0.sign_indexed(tx2.as_slice(), 0, None)?;
     let high2 = high_s_twin(&low2, 0)?;
     let twin_sealed = seal_relay_with_signatures(
@@ -854,12 +852,7 @@ fn p256_malleable_twin_deduplicates_by_key_index() -> TestOutcome {
         b"malleable-1-of-1",
         WakeClass::BackgroundSync,
     )?;
-    let tx1 = envelope_signing_transcript(
-        XWingKeyPurpose::RelayEnvelope,
-        &ctx1,
-        relay_keyring.active_public_key(),
-        b"twin-check",
-    )?;
+    let tx1 = envelope_signing_transcript(&ctx1, relay_keyring.active_public_key(), b"twin-check")?;
     let low1 = kp0.sign_indexed(tx1.as_slice(), 0, None)?;
     let high1 = high_s_twin(&low1, 0)?;
     let sealed_1 = seal_relay_with_signatures(
@@ -1195,12 +1188,8 @@ fn davis_surreptitious_forwarding_rejected() -> TestOutcome {
         b"cmd-original",
         WakeClass::UserActionRequired,
     )?;
-    let alice_to_bob_tx = envelope_signing_transcript(
-        XWingKeyPurpose::RelayEnvelope,
-        &ctx,
-        bob_keyring.active_public_key(),
-        b"i love you",
-    )?;
+    let alice_to_bob_tx =
+        envelope_signing_transcript(&ctx, bob_keyring.active_public_key(), b"i love you")?;
     let alice_sig = alice
         .custody
         .sign_indexed(alice_to_bob_tx.as_slice(), 0, None)?;
@@ -1246,8 +1235,13 @@ fn cross_purpose_refusal_across_keys_keyrings_and_wire_frames() -> TestOutcome {
     )?;
     let slot = SenderSigningSlot::single_key(&alice.custody);
     let valid_relay = seal_relay(&ctx, bob_relay.active_public_key(), &slot, b"hi", &mut rng)?;
-    let valid_teaser =
-        seal_push_teaser(&ctx, bob_push.active_public_key(), &slot, b"hi", &mut rng)?;
+    let valid_teaser = seal_push_teaser(
+        &teaser_context(&ctx)?,
+        bob_push.active_public_key(),
+        &slot,
+        b"hi",
+        &mut rng,
+    )?;
 
     assert!(matches!(
         seal_relay(&ctx, bob_push.active_public_key(), &slot, b"x", &mut rng),
@@ -1257,7 +1251,13 @@ fn cross_purpose_refusal_across_keys_keyrings_and_wire_frames() -> TestOutcome {
         })
     ));
     assert!(matches!(
-        seal_push_teaser(&ctx, bob_relay.active_public_key(), &slot, b"x", &mut rng),
+        seal_push_teaser(
+            &teaser_context(&ctx)?,
+            bob_relay.active_public_key(),
+            &slot,
+            b"x",
+            &mut rng
+        ),
         Err(RelayCryptoError::KeyPurposeMismatch {
             expected: XWingKeyPurpose::PushTeaser,
             actual: XWingKeyPurpose::RelayEnvelope
@@ -1277,7 +1277,7 @@ fn cross_purpose_refusal_across_keys_keyrings_and_wire_frames() -> TestOutcome {
     ));
     assert!(matches!(
         open_push_teaser(
-            &ctx,
+            &teaser_context(&ctx)?,
             &bob_relay,
             SenderAuthority::VerifiedKel(&alice.kel),
             &valid_teaser
@@ -1296,12 +1296,7 @@ fn cross_purpose_refusal_across_keys_keyrings_and_wire_frames() -> TestOutcome {
         Err(RelayCryptoError::WirePurposeMismatch { .. })
     ));
     assert!(matches!(
-        envelope_signing_transcript(
-            XWingKeyPurpose::PushTeaser,
-            &ctx,
-            bob_relay.active_public_key(),
-            b"x"
-        ),
+        push_teaser_signing_transcript(&teaser_context(&ctx)?, bob_relay.active_public_key(), b"x"),
         Err(RelayCryptoError::KeyPurposeMismatch { .. })
     ));
     Ok(())
@@ -1602,7 +1597,7 @@ fn push_teaser_exact_2048_byte_bound_and_oversized_refusal() -> TestOutcome {
 
     let exact_max_pt = vec![b'A'; MAX_PUSH_TEASER_WIRE_BYTES - MIN_SEALED_WIRE_BYTES];
     let sealed_exact = seal_push_teaser(
-        &ctx,
+        &teaser_context(&ctx)?,
         push_keyring.active_public_key(),
         &slot,
         &exact_max_pt,
@@ -1611,7 +1606,7 @@ fn push_teaser_exact_2048_byte_bound_and_oversized_refusal() -> TestOutcome {
     assert_eq!(sealed_exact.as_bytes().len(), MAX_PUSH_TEASER_WIRE_BYTES);
     assert_eq!(counting.calls(), 1);
     let opened = open_push_teaser(
-        &ctx,
+        &teaser_context(&ctx)?,
         &push_keyring,
         SenderAuthority::VerifiedKel(&sender.kel),
         &sealed_exact,
@@ -1621,7 +1616,7 @@ fn push_teaser_exact_2048_byte_bound_and_oversized_refusal() -> TestOutcome {
     let over_by_one_pt = vec![b'B'; exact_max_pt.len() + 1];
     assert!(matches!(
         seal_push_teaser(
-            &ctx,
+            &teaser_context(&ctx)?,
             push_keyring.active_public_key(),
             &slot,
             &over_by_one_pt,
@@ -1634,16 +1629,15 @@ fn push_teaser_exact_2048_byte_bound_and_oversized_refusal() -> TestOutcome {
     ));
     assert_eq!(counting.calls(), 1);
 
-    let pre_tx = envelope_signing_transcript(
-        XWingKeyPurpose::PushTeaser,
-        &ctx,
+    let pre_tx = push_teaser_signing_transcript(
+        &teaser_context(&ctx)?,
         push_keyring.active_public_key(),
         &over_by_one_pt,
     )?;
     let pre_sig = sender.custody.sign_indexed(pre_tx.as_slice(), 0, None)?;
     assert!(matches!(
         seal_push_teaser_with_signatures(
-            &ctx,
+            &teaser_context(&ctx)?,
             push_keyring.active_public_key(),
             &[pre_sig],
             &over_by_one_pt,
@@ -1682,9 +1676,8 @@ fn a_presigned_teaser_one_byte_over_its_bound_is_refused_before_randomness_is_dr
         WakeClass::UserActionRequired,
     )?;
     let over_by_one = vec![b'B'; MAX_PUSH_TEASER_WIRE_BYTES - MIN_SEALED_WIRE_BYTES + 1];
-    let transcript = envelope_signing_transcript(
-        XWingKeyPurpose::PushTeaser,
-        &ctx,
+    let transcript = push_teaser_signing_transcript(
+        &teaser_context(&ctx)?,
         keyring.active_public_key(),
         &over_by_one,
     )?;
@@ -1693,7 +1686,7 @@ fn a_presigned_teaser_one_byte_over_its_bound_is_refused_before_randomness_is_dr
         .sign_indexed(transcript.as_slice(), 0, None)?;
 
     let refused = seal_push_teaser_with_signatures(
-        &ctx,
+        &teaser_context(&ctx)?,
         keyring.active_public_key(),
         &[signature],
         &over_by_one,
@@ -1726,12 +1719,7 @@ fn a_presigned_envelope_one_byte_over_its_bound_is_refused_before_randomness_is_
         WakeClass::BackgroundSync,
     )?;
     let over_by_one = vec![b'B'; HIGH_ASSURANCE_MAX_FRAME_BYTES - MIN_SEALED_WIRE_BYTES + 1];
-    let transcript = envelope_signing_transcript(
-        XWingKeyPurpose::RelayEnvelope,
-        &ctx,
-        keyring.active_public_key(),
-        &over_by_one,
-    )?;
+    let transcript = envelope_signing_transcript(&ctx, keyring.active_public_key(), &over_by_one)?;
     let signature = sender
         .custody
         .sign_indexed(transcript.as_slice(), 0, None)?;
@@ -1888,14 +1876,14 @@ fn secret_debug_redaction_for_keys_keyrings_and_opened_envelopes() -> TestOutcom
 
     let push_keyring = XWingEncryptionKeyring::new(make_keypair(XWingKeyPurpose::PushTeaser, 113)?);
     let sealed_teaser = seal_push_teaser(
-        &ctx,
+        &teaser_context(&ctx)?,
         push_keyring.active_public_key(),
         &slot,
         secret_msg,
         &mut rng,
     )?;
     let opened_teaser = open_push_teaser(
-        &ctx,
+        &teaser_context(&ctx)?,
         &push_keyring,
         SenderAuthority::VerifiedKel(&sender.kel),
         &sealed_teaser,
@@ -2095,7 +2083,7 @@ fn sealed_pair(
         &mut rng,
     )?;
     let teaser = seal_push_teaser(
-        &ctx,
+        &teaser_context(&ctx)?,
         push_ring.active_public_key(),
         &slot,
         b"peek",
@@ -2349,11 +2337,233 @@ fn miri_exercised_xwing_relay_push_and_secret_box_smoke() -> TestOutcome {
         XWingKeyPurpose::PushTeaser,
         seed,
     ));
-    let sealed = seal_push_teaser(&ctx, reloaded.active_public_key(), &slot, b"hi", &mut rng)?;
+    let sealed = seal_push_teaser(
+        &teaser_context(&ctx)?,
+        reloaded.active_public_key(),
+        &slot,
+        b"hi",
+        &mut rng,
+    )?;
     assert!(sealed.as_bytes().len() <= MAX_PUSH_TEASER_WIRE_BYTES);
-    let opened = open_push_teaser(&ctx, &reloaded, SenderAuthority::InfraNode(&node), &sealed)?;
+    let opened = open_push_teaser(
+        &teaser_context(&ctx)?,
+        &reloaded,
+        SenderAuthority::InfraNode(&node),
+        &sealed,
+    )?;
     assert_eq!(opened.plaintext(), b"hi");
     assert_eq!(opened.verified_signature_count(), 1);
+    Ok(())
+}
+
+/// One sender, one recipient with a relay key and a push key, and the context of a command
+/// the sender sends twice: two envelopes that differ in nothing but their sealed bytes.
+struct TwiceSealedCommand {
+    sender: ControllerFixture,
+    push_keyring: XWingEncryptionKeyring,
+    context: EnvelopeContext,
+    announced: SealedRelayEnvelope,
+    other: SealedRelayEnvelope,
+}
+
+fn twice_sealed_command(
+    rng: &mut DeterministicTestRng,
+    seed_tag: u8,
+) -> Result<TwiceSealedCommand, Box<dyn core::error::Error>> {
+    let sender = incept_controller(KeyAlgorithm::Ed25519, seed_tag)?;
+    let recipient = incept_controller(KeyAlgorithm::Ed25519, seed_tag.wrapping_add(1))?;
+    let relay_keyring = XWingEncryptionKeyring::new(make_keypair(
+        XWingKeyPurpose::RelayEnvelope,
+        seed_tag.wrapping_add(2),
+    )?);
+    let push_keyring = XWingEncryptionKeyring::new(make_keypair(
+        XWingKeyPurpose::PushTeaser,
+        seed_tag.wrapping_add(3),
+    )?);
+    let context = make_context(
+        &sender.aid,
+        &recipient.aid,
+        b"approve-merge",
+        WakeClass::UserActionRequired,
+    )?;
+    let slot = SenderSigningSlot::single_key(&sender.custody);
+    let relay_key = relay_keyring.active_public_key();
+    let announced = seal_relay(&context, relay_key, &slot, b"merge PR 7", rng)?;
+    let other = seal_relay(&context, relay_key, &slot, b"merge PR 7", rng)?;
+    Ok(TwiceSealedCommand {
+        sender,
+        push_keyring,
+        context,
+        announced,
+        other,
+    })
+}
+
+/// The SAID a sealed envelope must have: `E`, then the Base64 of its BLAKE3-256 digest
+/// under the envelope domain, as the CESR code table lays a 32-byte digest out.
+fn expected_envelope_said(sealed: &SealedRelayEnvelope) -> String {
+    let mut hasher = blake3::Hasher::new();
+    hasher.update(b"selo.envelope-said.v1\0");
+    hasher.update(sealed.as_bytes());
+    let lead_padded: Vec<u8> = core::iter::once(0)
+        .chain(hasher.finalize().as_bytes().iter().copied())
+        .collect();
+    let text = URL_SAFE_NO_PAD.encode(lead_padded);
+    format!("E{}", &text[1..])
+}
+
+#[test]
+#[cfg_attr(miri, ignore)]
+fn envelope_said_is_the_domain_separated_digest_of_the_sealed_bytes() -> TestOutcome {
+    let mut rng = DeterministicTestRng::from_tag(b"envelope-said");
+    let command = twice_sealed_command(&mut rng, 160)?;
+
+    let said = EnvelopeSaid::derive(&command.announced)?;
+
+    assert_eq!(said.to_qb64(), expected_envelope_said(&command.announced));
+    assert_eq!(said, EnvelopeSaid::derive(&command.announced.clone())?);
+    assert_eq!(said.to_qb64().len(), 44);
+    Ok(())
+}
+
+#[test]
+#[cfg_attr(miri, ignore)]
+fn two_sealings_of_one_command_are_two_envelopes() -> TestOutcome {
+    let mut rng = DeterministicTestRng::from_tag(b"envelope-said-distinct");
+    let command = twice_sealed_command(&mut rng, 164)?;
+    let mut last_byte_flipped = command.announced.as_bytes().to_vec();
+    if let Some(last) = last_byte_flipped.last_mut() {
+        *last ^= 0x01;
+    }
+    let flipped = SealedRelayEnvelope::from_bytes(Bytes::from(last_byte_flipped))?;
+
+    let announced = EnvelopeSaid::derive(&command.announced)?;
+
+    assert_ne!(announced, EnvelopeSaid::derive(&command.other)?);
+    assert_ne!(announced, EnvelopeSaid::derive(&flipped)?);
+    Ok(())
+}
+
+#[test]
+#[cfg_attr(miri, ignore)]
+fn push_teaser_opens_beside_the_envelope_it_announces_and_reports_its_said() -> TestOutcome {
+    let mut rng = DeterministicTestRng::from_tag(b"teaser-envelope-binding");
+    let command = twice_sealed_command(&mut rng, 168)?;
+    let announced_said = EnvelopeSaid::derive(&command.announced)?;
+    let bound = PushTeaserContext::new(command.context.clone(), announced_said.clone());
+    let slot = SenderSigningSlot::single_key(&command.sender.custody);
+
+    let teaser = seal_push_teaser(
+        &bound,
+        command.push_keyring.active_public_key(),
+        &slot,
+        b"approve PR merge?",
+        &mut rng,
+    )?;
+    let opened = open_push_teaser(
+        &bound,
+        &command.push_keyring,
+        SenderAuthority::from(&command.sender.kel),
+        &teaser,
+    )?;
+
+    assert_eq!(opened.plaintext(), b"approve PR merge?");
+    assert_eq!(opened.bound_envelope_said(), &announced_said);
+    assert_eq!(opened.context(), &bound);
+    assert_eq!(opened.context().envelope(), &command.context);
+    Ok(())
+}
+
+#[test]
+#[cfg_attr(miri, ignore)]
+fn push_teaser_moved_onto_another_envelope_of_the_same_command_fails_closed() -> TestOutcome {
+    let mut rng = DeterministicTestRng::from_tag(b"teaser-swap");
+    let command = twice_sealed_command(&mut rng, 172)?;
+    let bound = PushTeaserContext::new(
+        command.context.clone(),
+        EnvelopeSaid::derive(&command.announced)?,
+    );
+    // Same sender, recipient, command SAID and wake class: only the envelope differs.
+    let swapped = PushTeaserContext::new(
+        command.context.clone(),
+        EnvelopeSaid::derive(&command.other)?,
+    );
+    let slot = SenderSigningSlot::single_key(&command.sender.custody);
+    let teaser = seal_push_teaser(
+        &bound,
+        command.push_keyring.active_public_key(),
+        &slot,
+        b"approve PR merge?",
+        &mut rng,
+    )?;
+
+    let outcome = open_push_teaser(
+        &swapped,
+        &command.push_keyring,
+        SenderAuthority::from(&command.sender.kel),
+        &teaser,
+    );
+
+    assert!(
+        matches!(
+            outcome,
+            Err(RelayCryptoError::HpkeOpen {
+                source: HpkeError::OpenError
+            })
+        ),
+        "a teaser handed the SAID of another envelope must not open, and answered {outcome:?}"
+    );
+    Ok(())
+}
+
+#[test]
+#[cfg_attr(miri, ignore)]
+fn push_teaser_signature_made_for_another_envelope_is_refused() -> TestOutcome {
+    let mut rng = DeterministicTestRng::from_tag(b"teaser-transcript-binding");
+    let command = twice_sealed_command(&mut rng, 176)?;
+    let bound = PushTeaserContext::new(
+        command.context.clone(),
+        EnvelopeSaid::derive(&command.announced)?,
+    );
+    let swapped = PushTeaserContext::new(
+        command.context.clone(),
+        EnvelopeSaid::derive(&command.other)?,
+    );
+    let push_key = command.push_keyring.active_public_key();
+    let for_bound = push_teaser_signing_transcript(&bound, push_key, b"approve?")?;
+    let for_swapped = push_teaser_signing_transcript(&swapped, push_key, b"approve?")?;
+    let signed_for_swapped =
+        command
+            .sender
+            .custody
+            .sign_indexed(for_swapped.as_slice(), 0, None)?;
+
+    // The seal is made for the announced envelope and the signature for the other one, so
+    // only the signed transcript stands between the teaser and its reader.
+    let teaser = seal_push_teaser_with_signatures(
+        &bound,
+        push_key,
+        &[signed_for_swapped],
+        b"approve?",
+        &mut rng,
+    )?;
+    let outcome = open_push_teaser(
+        &bound,
+        &command.push_keyring,
+        SenderAuthority::from(&command.sender.kel),
+        &teaser,
+    );
+
+    assert_ne!(for_bound.as_slice(), for_swapped.as_slice());
+    assert!(
+        matches!(
+            outcome,
+            Err(RelayCryptoError::SenderAuthenticationFailed {
+                source: Rejection::MissingSignatures { verified: 0 }
+            })
+        ),
+        "a signature over another envelope's transcript must not verify, and answered {outcome:?}"
+    );
     Ok(())
 }
 
@@ -2408,14 +2618,18 @@ proptest! {
         };
         let push_ring = XWingEncryptionKeyring::new(push_kp);
         let max_pt = MAX_PUSH_TEASER_WIRE_BYTES - MIN_SEALED_WIRE_BYTES;
-        let teaser_res = seal_push_teaser(&ctx, push_ring.active_public_key(), &slot, &payload, &mut rng);
+        let Ok(teaser_ctx) = teaser_context(&ctx) else {
+            prop_assert!(false, "teaser context failed");
+            return Ok(());
+        };
+        let teaser_res = seal_push_teaser(&teaser_ctx, push_ring.active_public_key(), &slot, &payload, &mut rng);
         if payload.len() <= max_pt {
             let Ok(sealed_t) = teaser_res else {
                 prop_assert!(false, "teaser <= 2 KiB must succeed");
                 return Ok(());
             };
             prop_assert!(sealed_t.as_bytes().len() <= MAX_PUSH_TEASER_WIRE_BYTES);
-            let Ok(opened_t) = open_push_teaser(&ctx, &push_ring, SenderAuthority::VerifiedKel(&sender.kel), &sealed_t) else {
+            let Ok(opened_t) = open_push_teaser(&teaser_ctx, &push_ring, SenderAuthority::VerifiedKel(&sender.kel), &sealed_t) else {
                 prop_assert!(false, "teaser open failed");
                 return Ok(());
             };
@@ -2503,5 +2717,57 @@ proptest! {
             Err(RelayCryptoError::HpkeOpen { .. })
         );
         prop_assert!(failed);
+    }
+
+    #[test]
+    #[cfg_attr(miri, ignore)]
+    fn prop_push_teaser_opens_under_its_own_envelope_said_and_under_no_other(
+        teaser in proptest::collection::vec(any::<u8>(), 0..=256),
+        seed_base in 1u8..=150u8,
+    ) {
+        let mut rng = DeterministicTestRng::from_tag(&[b't', seed_base]);
+        let Ok(command) = twice_sealed_command(&mut rng, seed_base) else {
+            prop_assert!(false, "the command must seal twice");
+            return Ok(());
+        };
+        let (Ok(announced_said), Ok(other_said)) = (
+            EnvelopeSaid::derive(&command.announced),
+            EnvelopeSaid::derive(&command.other),
+        ) else {
+            prop_assert!(false, "a sealed envelope must have a SAID");
+            return Ok(());
+        };
+        let bound = PushTeaserContext::new(command.context.clone(), announced_said.clone());
+        let swapped = PushTeaserContext::new(command.context.clone(), other_said);
+        let slot = SenderSigningSlot::single_key(&command.sender.custody);
+        let Ok(sealed) = seal_push_teaser(
+            &bound,
+            command.push_keyring.active_public_key(),
+            &slot,
+            &teaser,
+            &mut rng,
+        ) else {
+            prop_assert!(false, "a teaser of at most 256 bytes must seal");
+            return Ok(());
+        };
+        let sender_kel = SenderAuthority::VerifiedKel(&command.sender.kel);
+
+        let Ok(opened) = open_push_teaser(&bound, &command.push_keyring, sender_kel, &sealed)
+        else {
+            prop_assert!(false, "the teaser must open beside its own envelope");
+            return Ok(());
+        };
+        prop_assert_eq!(opened.plaintext(), teaser.as_slice());
+        prop_assert_eq!(opened.bound_envelope_said(), &announced_said);
+
+        let under_another =
+            open_push_teaser(&swapped, &command.push_keyring, sender_kel, &sealed);
+        let failed_closed = matches!(
+            under_another,
+            Err(RelayCryptoError::HpkeOpen {
+                source: HpkeError::OpenError
+            })
+        );
+        prop_assert!(failed_closed, "a swapped teaser answered {:?}", under_another);
     }
 }

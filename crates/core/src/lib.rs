@@ -51,7 +51,7 @@ pub use custody::{
     RotationCustody, SignStagedOrder, Signer, StageRotationOrder, StagedAbandonTarget,
     StagedKeyMaterial,
 };
-pub use envelope_context::EnvelopeContext;
+pub use envelope_context::{EnvelopeContext, PushTeaserContext};
 pub use error::{
     ControllerError, CustodyError, FrameValidationError, RecoveryError, RelayCryptoError,
     RotationTransitionError,
@@ -80,8 +80,8 @@ pub use recovery::{
 };
 pub use relay_crypto::{
     OpenedPushTeaser, OpenedRelayEnvelope, SenderAuthority, SenderSigningSlot,
-    envelope_signing_transcript, open_push_teaser, open_relay, seal_push_teaser,
-    seal_push_teaser_with_signatures, seal_relay, seal_relay_with_signatures,
+    envelope_signing_transcript, open_push_teaser, open_relay, push_teaser_signing_transcript,
+    seal_push_teaser, seal_push_teaser_with_signatures, seal_relay, seal_relay_with_signatures,
 };
 pub use rotation::{
     FinalizedRotation, KelCommitProof, LastPromotedRotation, LedgerPromotionRecord,

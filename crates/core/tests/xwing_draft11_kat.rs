@@ -11,11 +11,11 @@ use bytes::Bytes;
 use hpke::kem::XWingRejectNonContrib;
 use hpke::{Deserializable, Kem, Serializable};
 use selo_core::{
-    CommandSaid, DeviceNodeAid, EnvelopeContext, ExposeSecret, HpkeError, InceptionConfig,
-    KeyAlgorithm, RelayCryptoError, SealedRelayEnvelope, SecretSeed, SenderAid, SenderAuthority,
-    SenderSigningSlot, SoftwareCustody, TryCryptoRng, TryRng, WakeClass, XWING_KEY_ID_BYTES,
-    XWingEncryptionKeyring, XWingKeyPair, XWingKeyPurpose, incept, open_push_teaser, open_relay,
-    seal_push_teaser, seal_relay,
+    CommandSaid, DeviceNodeAid, EnvelopeContext, EnvelopeSaid, ExposeSecret, HpkeError,
+    InceptionConfig, KeyAlgorithm, PushTeaserContext, RelayCryptoError, SealedRelayEnvelope,
+    SecretSeed, SenderAid, SenderAuthority, SenderSigningSlot, SoftwareCustody, TryCryptoRng,
+    TryRng, WakeClass, XWING_KEY_ID_BYTES, XWingEncryptionKeyring, XWingKeyPair, XWingKeyPurpose,
+    incept, open_push_teaser, open_relay, seal_push_teaser, seal_relay,
 };
 use selo_verify::{VerificationPolicy, VerifiedKel, Verifier};
 use serde::Deserialize;
@@ -362,7 +362,10 @@ fn sealed_relay_envelope_with_one_flipped_ciphertext_bit_does_not_open() -> Test
 fn sealed_push_teaser_carries_the_draft11_ciphertext_and_opens() -> TestOutcome {
     let sender = incept_sender(b"xwing-kat-sender")?;
     let recipient = incept_sender(b"xwing-kat-recipient")?;
-    let context = kat_context(&sender, &recipient)?;
+    let teaser_context = PushTeaserContext::new(
+        kat_context(&sender, &recipient)?,
+        EnvelopeSaid::parse("EAnnouncedAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA")?,
+    );
     let slot = SenderSigningSlot::from_verified_kel(&sender.custody, &sender.kel)?;
 
     for answer in known_answers()? {
@@ -374,7 +377,7 @@ fn sealed_push_teaser_carries_the_draft11_ciphertext_and_opens() -> TestOutcome 
         );
         let mut randomness = ReplayedRandomness::new(&answer.encapsulation_randomness);
         let teaser = seal_push_teaser(
-            &context,
+            &teaser_context,
             push_keyring.active_public_key(),
             &slot,
             b"draft-11 teaser",
@@ -385,7 +388,7 @@ fn sealed_push_teaser_carries_the_draft11_ciphertext_and_opens() -> TestOutcome 
         assert_eq!(randomness.draw, Draw::WithinTranscript);
 
         let opened = open_push_teaser(
-            &context,
+            &teaser_context,
             &push_keyring,
             SenderAuthority::from(&sender.kel),
             &teaser,
@@ -396,7 +399,7 @@ fn sealed_push_teaser_carries_the_draft11_ciphertext_and_opens() -> TestOutcome 
         let relay_keyring =
             XWingEncryptionKeyring::new(draft11_key_pair(&answer, XWingKeyPurpose::RelayEnvelope)?);
         let cross_purpose = open_push_teaser(
-            &context,
+            &teaser_context,
             &relay_keyring,
             SenderAuthority::from(&sender.kel),
             &teaser,

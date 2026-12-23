@@ -25,10 +25,10 @@ use selo_core::{
     CesrFrame, CommandSaid, ControllerAid, DelEvidenceSaid, DeviceNodeAid, EnvelopeContext,
     EnvelopeSaid, EventSaid, HIGH_ASSURANCE_MAX_FRAME_BYTES, HpkeError, InceptionConfig,
     InfraNodeAid, KeyAlgorithm, MAX_PUSH_TEASER_WIRE_BYTES, MIN_SEALED_WIRE_BYTES,
-    RelayCryptoError, RoleIdentifierError, SealedPushTeaser, SealedRelayEnvelope, SecretSeed,
-    SenderAid, SenderAuthority, SenderSigningSlot, SequenceNo, SoftwareCustody, TryCryptoRng,
-    TryRng, WakeClass, XWingEncryptionKeyring, XWingKeyPair, XWingKeyPurpose, incept,
-    open_push_teaser, open_relay, seal_push_teaser, seal_relay,
+    PushTeaserContext, RelayCryptoError, RoleIdentifierError, SealedPushTeaser,
+    SealedRelayEnvelope, SecretSeed, SenderAid, SenderAuthority, SenderSigningSlot, SequenceNo,
+    SoftwareCustody, TryCryptoRng, TryRng, WakeClass, XWingEncryptionKeyring, XWingKeyPair,
+    XWingKeyPurpose, incept, open_push_teaser, open_relay, seal_push_teaser, seal_relay,
 };
 use selo_verify::{VerificationPolicy, VerifiedKel, Verifier};
 use serde::Serialize;
@@ -43,6 +43,7 @@ const WITNESS: &str = "BGNhbGxlcgAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA";
 const TRANSFERABLE_BASIC: &str = "DGNhbGxlcgAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA";
 const SAID_ONE: &str = "EAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAB";
 const SAID_TWO: &str = "EAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAC";
+const SAID_THREE: &str = "EAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAD";
 
 fn binary<T: Serialize>(value: &T) -> Result<Vec<u8>, Box<dyn std::error::Error>> {
     let mut out = Vec::new();
@@ -804,6 +805,7 @@ fn wake_without_teaser() -> Result<RelayWakeSignal, Box<dyn std::error::Error>> 
         recipient_node_aid: DeviceNodeAid::parse(DEVICE)?,
         sender_aid: SenderAid::from(ControllerAid::parse(CONTROLLER)?),
         command_said: CommandSaid::parse(SAID_TWO)?,
+        envelope_said: EnvelopeSaid::parse(SAID_THREE)?,
         wake_class: WakeClass::UserActionRequired,
         collapse_key: CommandSaid::parse(SAID_ONE)?,
         push_teaser: None,
@@ -817,7 +819,7 @@ fn relay_wake_signal_carries_its_teaser_as_one_compact_json_string() -> TestOutc
     assert_eq!(
         bare,
         format!(
-            r#"{{"recipient_node_aid":"{DEVICE}","sender_aid":"{CONTROLLER}","command_said":"{SAID_TWO}","wake_class":"UserActionRequired","collapse_key":"{SAID_ONE}","push_teaser":null}}"#
+            r#"{{"recipient_node_aid":"{DEVICE}","sender_aid":"{CONTROLLER}","command_said":"{SAID_TWO}","envelope_said":"{SAID_THREE}","wake_class":"UserActionRequired","collapse_key":"{SAID_ONE}","push_teaser":null}}"#
         )
     );
     let with_teaser = RelayWakeSignal {
@@ -842,7 +844,7 @@ fn relay_wake_signal_carries_its_teaser_as_one_compact_json_string() -> TestOutc
 
 fn wake_json_with_teaser(teaser: &str) -> String {
     format!(
-        r#"{{"recipient_node_aid":"{DEVICE}","sender_aid":"{CONTROLLER}","command_said":"{SAID_TWO}","wake_class":"BackgroundSync","collapse_key":"{SAID_ONE}","push_teaser":{teaser}}}"#
+        r#"{{"recipient_node_aid":"{DEVICE}","sender_aid":"{CONTROLLER}","command_said":"{SAID_TWO}","envelope_said":"{SAID_THREE}","wake_class":"BackgroundSync","collapse_key":"{SAID_ONE}","push_teaser":{teaser}}}"#
     )
 }
 
@@ -887,7 +889,30 @@ fn a_wake_collapses_on_the_senders_key_or_else_on_the_command() -> TestOutcome {
     let wake = RelayWakeSignal::for_enqueue(&on_sender_key);
     assert_eq!(wake.collapse_key, CommandSaid::parse(SAID_ONE)?);
     assert_eq!(wake.command_said, CommandSaid::parse(SAID_TWO)?);
-    assert_eq!(wake.context(), on_sender_key.context());
+    Ok(())
+}
+
+#[test]
+fn a_wake_names_the_envelope_its_teaser_is_bound_to() -> TestOutcome {
+    let accepted = MailboxEnqueue {
+        envelope_said: EnvelopeSaid::parse(SAID_THREE)?,
+        ..enqueue(sealed_envelope(MIN_SEALED_WIRE_BYTES, 0x11)?, None)?
+    };
+    let bound = PushTeaserContext::new(
+        EnvelopeContext::new(
+            SenderAid::from(ControllerAid::parse(CONTROLLER)?),
+            DeviceNodeAid::parse(DEVICE)?,
+            CommandSaid::parse(SAID_TWO)?,
+            WakeClass::UserActionRequired,
+        ),
+        EnvelopeSaid::parse(SAID_THREE)?,
+    );
+
+    let wake = RelayWakeSignal::for_enqueue(&accepted);
+
+    assert_eq!(wake.envelope_said, EnvelopeSaid::parse(SAID_THREE)?);
+    assert_eq!(accepted.teaser_context(), bound);
+    assert_eq!(wake.teaser_context(), bound);
     Ok(())
 }
 
@@ -1013,15 +1038,16 @@ fn sealed_command() -> Result<SealedCommand, Box<dyn std::error::Error>> {
         COMMAND,
         &mut rng,
     )?;
+    let envelope_said = EnvelopeSaid::derive(&sealed_envelope)?;
     let push_teaser = seal_push_teaser(
-        &context,
+        &PushTeaserContext::new(context, envelope_said.clone()),
         teaser_keys.active_public_key(),
         &slot,
         &largest_teaser_text(),
         &mut rng,
     )?;
     let enqueue = MailboxEnqueue {
-        envelope_said: EnvelopeSaid::parse(SAID_ONE)?,
+        envelope_said,
         recipient_node: recipient_node.clone(),
         sender_aid,
         command_said,
@@ -1077,12 +1103,46 @@ fn a_largest_teaser_crosses_the_wake_topic_as_json_and_opens() -> TestOutcome {
     assert!(published.len() <= HIGH_ASSURANCE_MESH_WIRE_LIMITS.input_bytes.get());
 
     let opened = open_push_teaser(
-        &delivered.context(),
+        &delivered.teaser_context(),
         &sealed.teaser_keys,
         SenderAuthority::from(&sealed.sender.kel),
         teaser,
     )?;
     assert_eq!(opened.plaintext(), largest_teaser_text().as_slice());
+    assert_eq!(
+        opened.bound_envelope_said(),
+        &EnvelopeSaid::derive(&accepted.sealed_envelope)?
+    );
+    Ok(())
+}
+
+#[test]
+fn a_teaser_beside_a_wake_that_names_another_envelope_does_not_open() -> TestOutcome {
+    let sealed = sealed_command()?;
+    let swapped = RelayWakeSignal {
+        envelope_said: EnvelopeSaid::parse(SAID_THREE)?,
+        ..RelayWakeSignal::for_enqueue(&sealed.enqueue)
+    };
+    let Some(teaser) = &swapped.push_teaser else {
+        return Err("the wake carries the teaser".into());
+    };
+
+    let outcome = open_push_teaser(
+        &swapped.teaser_context(),
+        &sealed.teaser_keys,
+        SenderAuthority::from(&sealed.sender.kel),
+        teaser,
+    );
+
+    assert!(
+        matches!(
+            outcome,
+            Err(RelayCryptoError::HpkeOpen {
+                source: HpkeError::OpenError
+            })
+        ),
+        "a teaser moved beside another envelope answered {outcome:?}"
+    );
     Ok(())
 }
 

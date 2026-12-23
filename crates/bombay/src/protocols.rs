@@ -7,8 +7,8 @@
 
 use selo_core::{
     CesrFrame, CommandSaid, ControllerAid, DelEvidenceSaid, DeviceNodeAid, EnvelopeContext,
-    EnvelopeSaid, EventSaid, SealedPushTeaser, SealedRelayEnvelope, SenderAid, SequenceNo,
-    WakeClass,
+    EnvelopeSaid, EventSaid, PushTeaserContext, SealedPushTeaser, SealedRelayEnvelope, SenderAid,
+    SequenceNo, WakeClass,
 };
 use serde::{Deserialize, Deserializer, Serialize, de};
 
@@ -337,7 +337,7 @@ pub struct MailboxEnqueue {
 }
 
 impl MailboxEnqueue {
-    /// Context the sealed envelope and teaser are bound to.
+    /// Context the sealed envelope is bound to.
     #[must_use]
     pub fn context(&self) -> EnvelopeContext {
         EnvelopeContext::new(
@@ -346,6 +346,12 @@ impl MailboxEnqueue {
             self.command_said.clone(),
             self.wake_class,
         )
+    }
+
+    /// Context the push teaser is bound to: the envelope's own and the envelope's SAID.
+    #[must_use]
+    pub fn teaser_context(&self) -> PushTeaserContext {
+        PushTeaserContext::new(self.context(), self.envelope_said.clone())
     }
 
     /// This envelope as the recipient's mailbox holds it at `seq`.

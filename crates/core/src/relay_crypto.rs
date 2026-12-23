@@ -24,9 +24,11 @@ use selo_verify::VerifiedKel;
 use zeroize::{ZeroizeOnDrop, Zeroizing};
 
 use crate::custody::Signer;
-use crate::envelope_context::{EnvelopeContext, append_context_fields};
+use crate::envelope_context::{
+    EnvelopeContext, PushTeaserContext, append_context_fields, append_teaser_context_fields,
+};
 use crate::error::RelayCryptoError;
-use crate::identifiers::{InfraNodeAid, SenderAid};
+use crate::identifiers::{EnvelopeSaid, InfraNodeAid, SenderAid};
 use crate::sealed_inner::{
     MAX_INNER_SIGNATURES, encode_inner_payload, inner_payload_len, parse_inner_payload,
 };
@@ -49,9 +51,47 @@ const SIGNING_TRANSCRIPT_DOMAIN: &[u8] = b"selo.e2ee.sig.v1\0";
 const fn assert_zeroize_on_drop<T: ZeroizeOnDrop>() {}
 const _: () = assert_zeroize_on_drop::<aes_gcm::Aes256Gcm>();
 
+/// What a sealed frame's associated data and its sender's signed transcript cover.
+#[derive(Clone, Copy)]
+enum SealedBinding<'a> {
+    /// A relay envelope, bound to its routing context.
+    RelayEnvelope(&'a EnvelopeContext),
+    /// A push teaser, bound to its envelope's routing context and SAID.
+    PushTeaser(&'a PushTeaserContext),
+}
+
+impl<'a> SealedBinding<'a> {
+    const fn purpose(self) -> XWingKeyPurpose {
+        match self {
+            Self::RelayEnvelope(_) => XWingKeyPurpose::RelayEnvelope,
+            Self::PushTeaser(_) => XWingKeyPurpose::PushTeaser,
+        }
+    }
+
+    /// Routing context of the envelope: the frame's own, or the one a teaser announces.
+    const fn envelope(self) -> &'a EnvelopeContext {
+        match self {
+            Self::RelayEnvelope(context) => context,
+            Self::PushTeaser(teaser) => teaser.envelope(),
+        }
+    }
+
+    /// Append the purpose tag and then every field this binding covers.
+    fn append_to<E: core::error::Error>(
+        self,
+        out: &mut Vec<u8>,
+    ) -> Result<(), RelayCryptoError<E>> {
+        out.push(self.purpose().tag());
+        match self {
+            Self::RelayEnvelope(context) => append_context_fields(out, context),
+            Self::PushTeaser(teaser) => append_teaser_context_fields(out, teaser),
+        }
+    }
+}
+
 /// Sender signing capability paired with its active KERI key index (single-signer scope;
 /// multisig senders use [`envelope_signing_transcript`] + [`seal_relay_with_signatures`] or
-/// [`seal_push_teaser_with_signatures`]).
+/// [`push_teaser_signing_transcript`] + [`seal_push_teaser_with_signatures`]).
 pub struct SenderSigningSlot<'a, S: Signer> {
     signer: &'a S,
     key_index: u32,
@@ -195,7 +235,7 @@ impl OpenedRelayEnvelope {
 /// Decrypted and sender-authenticated Push Teaser (`ZeroizeOnDrop`, redacted `Debug`).
 pub struct OpenedPushTeaser {
     plaintext: Zeroizing<Vec<u8>>,
-    context: EnvelopeContext,
+    context: PushTeaserContext,
     decrypted_with: DecryptionKeySlot,
     verified_signature_count: usize,
 }
@@ -226,10 +266,19 @@ impl OpenedPushTeaser {
         self.plaintext
     }
 
-    /// Authenticated [`EnvelopeContext`] bound to HPKE AAD and the sender's KERI signature.
+    /// Authenticated [`PushTeaserContext`] bound to HPKE AAD and the sender's KERI signature.
     #[must_use]
-    pub const fn context(&self) -> &EnvelopeContext {
+    pub const fn context(&self) -> &PushTeaserContext {
         &self.context
+    }
+
+    /// SAID of the envelope this teaser was sealed and signed for.
+    ///
+    /// A teaser delivered beside a queued envelope announces that envelope only when this
+    /// equals the envelope's SAID.
+    #[must_use]
+    pub const fn bound_envelope_said(&self) -> &EnvelopeSaid {
+        self.context.envelope_said()
     }
 
     /// Keyring slot (`Active` or `Previous`) that decrypted this teaser.
@@ -245,23 +294,47 @@ impl OpenedPushTeaser {
     }
 }
 
-/// Compute the canonical sender signing transcript for multisig or external HSM co-signing.
+/// Compute the canonical transcript the sender of a Relay envelope signs, for multisig or
+/// external HSM co-signing.
 ///
 /// # Errors
 /// Returns [`RelayCryptoError::KeyPurposeMismatch`] or [`RelayCryptoError::InvalidContextEncoding`].
 pub fn envelope_signing_transcript(
-    purpose: XWingKeyPurpose,
     context: &EnvelopeContext,
     recipient_key: &XWingPublicKey,
     plaintext: &[u8],
 ) -> Result<Zeroizing<Vec<u8>>, RelayCryptoError<Infallible>> {
-    if recipient_key.purpose() != purpose {
-        return Err(RelayCryptoError::KeyPurposeMismatch {
-            expected: purpose,
-            actual: recipient_key.purpose(),
-        });
-    }
-    build_signing_transcript(purpose, context, recipient_key.key_hash(), plaintext)
+    signing_transcript(
+        SealedBinding::RelayEnvelope(context),
+        recipient_key,
+        plaintext,
+    )
+}
+
+/// Compute the canonical transcript the sender of a Push Teaser signs, for multisig or
+/// external HSM co-signing. It covers the SAID of the envelope the teaser announces.
+///
+/// # Errors
+/// Returns [`RelayCryptoError::KeyPurposeMismatch`] or [`RelayCryptoError::InvalidContextEncoding`].
+pub fn push_teaser_signing_transcript(
+    context: &PushTeaserContext,
+    recipient_push_key: &XWingPublicKey,
+    plaintext: &[u8],
+) -> Result<Zeroizing<Vec<u8>>, RelayCryptoError<Infallible>> {
+    signing_transcript(
+        SealedBinding::PushTeaser(context),
+        recipient_push_key,
+        plaintext,
+    )
+}
+
+fn signing_transcript(
+    binding: SealedBinding<'_>,
+    recipient_key: &XWingPublicKey,
+    plaintext: &[u8],
+) -> Result<Zeroizing<Vec<u8>>, RelayCryptoError<Infallible>> {
+    check_key_purpose(binding.purpose(), recipient_key.purpose())?;
+    build_signing_transcript(binding, recipient_key.key_hash(), plaintext)
 }
 
 /// Sign and seal a Relay envelope of up to `128 KiB` on the wire using RFC 9180 HPKE
@@ -279,8 +352,7 @@ pub fn seal_relay<S: Signer, R: CryptoRng>(
     csprng: &mut R,
 ) -> Result<SealedRelayEnvelope, RelayCryptoError<S::Error>> {
     let wire = seal_with_signer(
-        XWingKeyPurpose::RelayEnvelope,
-        context,
+        SealedBinding::RelayEnvelope(context),
         recipient_key,
         sender,
         plaintext,
@@ -303,8 +375,7 @@ pub fn seal_relay_with_signatures<R: CryptoRng>(
     csprng: &mut R,
 ) -> Result<SealedRelayEnvelope, RelayCryptoError<Infallible>> {
     let wire = seal_with_pre_signed(
-        XWingKeyPurpose::RelayEnvelope,
-        context,
+        SealedBinding::RelayEnvelope(context),
         recipient_key,
         signatures,
         plaintext,
@@ -330,9 +401,8 @@ pub fn open_relay(
     sender: SenderAuthority<'_>,
     sealed: &SealedRelayEnvelope,
 ) -> Result<OpenedRelayEnvelope, RelayCryptoError<Infallible>> {
-    let opened = open_envelope_core(
-        XWingKeyPurpose::RelayEnvelope,
-        context,
+    let opened = open_sealed(
+        SealedBinding::RelayEnvelope(context),
         keyring,
         sender,
         sealed.layout(),
@@ -346,21 +416,20 @@ pub fn open_relay(
 }
 
 /// Sign and seal a `<= 2 KiB` Push Teaser to a recipient's dedicated Push-Decrypt Subkey
-/// (`XWingKeyPurpose::PushTeaser`).
+/// (`XWingKeyPurpose::PushTeaser`), bound to the envelope `context` names.
 ///
 /// # Errors
 /// Returns [`RelayCryptoError::PushTeaserTooLarge`] if the sealed wire frame would exceed
 /// `2,048` bytes, or another [`RelayCryptoError`] if key purpose, signing, or HPKE fails.
 pub fn seal_push_teaser<S: Signer, R: CryptoRng>(
-    context: &EnvelopeContext,
+    context: &PushTeaserContext,
     recipient_push_key: &XWingPublicKey,
     sender: &SenderSigningSlot<'_, S>,
     plaintext: &[u8],
     csprng: &mut R,
 ) -> Result<SealedPushTeaser, RelayCryptoError<S::Error>> {
     let wire = seal_with_signer(
-        XWingKeyPurpose::PushTeaser,
-        context,
+        SealedBinding::PushTeaser(context),
         recipient_push_key,
         sender,
         plaintext,
@@ -370,21 +439,20 @@ pub fn seal_push_teaser<S: Signer, R: CryptoRng>(
 }
 
 /// Seal a `<= 2 KiB` Push Teaser using pre-collected KERI indexed signatures over
-/// [`envelope_signing_transcript`] (supports multisig AIDs and external co-signing).
+/// [`push_teaser_signing_transcript`] (supports multisig AIDs and external co-signing).
 ///
 /// # Errors
 /// Returns [`RelayCryptoError::PushTeaserTooLarge`] if the sealed wire frame would exceed
 /// `2,048` bytes, or another [`RelayCryptoError`] on validation or HPKE failure.
 pub fn seal_push_teaser_with_signatures<R: CryptoRng>(
-    context: &EnvelopeContext,
+    context: &PushTeaserContext,
     recipient_push_key: &XWingPublicKey,
     signatures: &[Siger<'static>],
     plaintext: &[u8],
     csprng: &mut R,
 ) -> Result<SealedPushTeaser, RelayCryptoError<Infallible>> {
     let wire = seal_with_pre_signed(
-        XWingKeyPurpose::PushTeaser,
-        context,
+        SealedBinding::PushTeaser(context),
         recipient_push_key,
         signatures,
         plaintext,
@@ -396,6 +464,9 @@ pub fn seal_push_teaser_with_signatures<R: CryptoRng>(
 /// Decrypt and sender-authenticate a `<= 2 KiB` [`SealedPushTeaser`] with zero network I/O
 /// (runs directly inside iOS Notification Service Extension and Android `FirebaseMessagingService`).
 ///
+/// The teaser opens only under the envelope SAID it was sealed and signed for: handed the
+/// SAID of any other envelope, it fails as any tampered frame does.
+///
 /// # Trust Scope
 /// Callers own KEL completeness, freshness, and witness-quorum policy for
 /// [`SenderAuthority::VerifiedKel`], and which infrastructure nodes the deployment trusts for
@@ -405,14 +476,13 @@ pub fn seal_push_teaser_with_signatures<R: CryptoRng>(
 /// Returns [`RelayCryptoError`] on purpose mismatch, sender AID mismatch, unknown recipient
 /// key, HPKE/AEAD failure, malformed inner payload, or failed KERI signature verification.
 pub fn open_push_teaser(
-    context: &EnvelopeContext,
+    context: &PushTeaserContext,
     push_keyring: &XWingEncryptionKeyring,
     sender: SenderAuthority<'_>,
     sealed: &SealedPushTeaser,
 ) -> Result<OpenedPushTeaser, RelayCryptoError<Infallible>> {
-    let opened = open_envelope_core(
-        XWingKeyPurpose::PushTeaser,
-        context,
+    let opened = open_sealed(
+        SealedBinding::PushTeaser(context),
         push_keyring,
         sender,
         sealed.layout(),
@@ -432,30 +502,29 @@ struct OpenedCore {
 }
 
 fn seal_with_signer<S: Signer, R: CryptoRng>(
-    purpose: XWingKeyPurpose,
-    context: &EnvelopeContext,
+    binding: SealedBinding<'_>,
     recipient_key: &XWingPublicKey,
     sender: &SenderSigningSlot<'_, S>,
     plaintext: &[u8],
     csprng: &mut R,
 ) -> Result<Vec<u8>, RelayCryptoError<S::Error>> {
+    let purpose = binding.purpose();
     check_key_purpose(purpose, recipient_key.purpose())?;
     // Pre-check plaintext ceiling before hashing or invoking hardware Signer.
     let min_single_sig_wire = MIN_SEALED_WIRE_BYTES
         .checked_add(plaintext.len())
         .ok_or(RelayCryptoError::WireLengthOverflow)?;
     check_wire_upper_bound(purpose, min_single_sig_wire)?;
-    validate_sender_signing_slot(context, sender)?;
+    validate_sender_signing_slot(binding.envelope(), sender)?;
 
-    let transcript =
-        build_signing_transcript(purpose, context, recipient_key.key_hash(), plaintext)?;
+    let transcript = build_signing_transcript(binding, recipient_key.key_hash(), plaintext)?;
     let sig = sender
         .signer
         .sign_indexed(transcript.as_slice(), sender.key_index, None)
         .map_err(|source| RelayCryptoError::Signer { source })?;
     drop(transcript);
 
-    seal_with_pre_signed(purpose, context, recipient_key, &[sig], plaintext, csprng)
+    seal_with_pre_signed(binding, recipient_key, &[sig], plaintext, csprng)
 }
 
 fn validate_sender_signing_slot<S: Signer>(
@@ -485,13 +554,13 @@ fn validate_sender_signing_slot<S: Signer>(
 }
 
 fn seal_with_pre_signed<E: core::error::Error, R: CryptoRng>(
-    purpose: XWingKeyPurpose,
-    context: &EnvelopeContext,
+    binding: SealedBinding<'_>,
     recipient_key: &XWingPublicKey,
     signatures: &[Siger<'static>],
     plaintext: &[u8],
     csprng: &mut R,
 ) -> Result<Vec<u8>, RelayCryptoError<E>> {
+    let purpose = binding.purpose();
     check_key_purpose(purpose, recipient_key.purpose())?;
     if signatures.is_empty() || signatures.len() > MAX_INNER_SIGNATURES {
         return Err(RelayCryptoError::InvalidSignatureCount {
@@ -508,7 +577,7 @@ fn seal_with_pre_signed<E: core::error::Error, R: CryptoRng>(
 
     let hpke_pk = recipient_key.to_hpke_public_key()?;
     let info = build_hpke_info(purpose, recipient_key.key_hash());
-    let aad = build_hpke_aad(purpose, context, recipient_key.key_hash())?;
+    let aad = build_hpke_aad(binding, recipient_key.key_hash())?;
     let (encapped_key, ciphertext) =
         single_shot_seal_with_rng::<AesGcm256, HkdfSha256, XWingRejectNonContrib>(
             &OpModeS::Base,
@@ -532,15 +601,15 @@ fn seal_with_pre_signed<E: core::error::Error, R: CryptoRng>(
     Ok(wire)
 }
 
-fn open_envelope_core(
-    purpose: XWingKeyPurpose,
-    context: &EnvelopeContext,
+fn open_sealed(
+    binding: SealedBinding<'_>,
     keyring: &XWingEncryptionKeyring,
     sender: SenderAuthority<'_>,
     sealed: SealedLayout<'_>,
 ) -> Result<OpenedCore, RelayCryptoError<Infallible>> {
+    let purpose = binding.purpose();
     check_key_purpose(purpose, keyring.purpose())?;
-    validate_sender_authority_pre_decap(context, sender)?;
+    validate_sender_authority_pre_decap(binding.envelope(), sender)?;
 
     let resolved = keyring.resolve_key_slot(sealed.recipient_key_id())?;
     let recipient_key_hash = resolved.slot.public_key().key_hash();
@@ -559,7 +628,7 @@ fn open_envelope_core(
         .map_err(|source| RelayCryptoError::HpkeOpen { source })?;
 
     let info = build_hpke_info(purpose, recipient_key_hash);
-    let aad = build_hpke_aad(purpose, context, recipient_key_hash)?;
+    let aad = build_hpke_aad(binding, recipient_key_hash)?;
     let mut decrypted = Zeroizing::new(ct_body.to_vec());
     single_shot_open_inout_detached::<AesGcm256, HkdfSha256, XWingRejectNonContrib>(
         &OpModeR::Base,
@@ -575,8 +644,7 @@ fn open_envelope_core(
     let parsed = parse_inner_payload(decrypted.as_slice())?;
     drop(decrypted);
 
-    let transcript =
-        build_signing_transcript(purpose, context, recipient_key_hash, &parsed.plaintext)?;
+    let transcript = build_signing_transcript(binding, recipient_key_hash, &parsed.plaintext)?;
     let verified_signature_count =
         verify_sender_signatures(sender, transcript.as_slice(), &parsed.signatures)?;
     drop(transcript);
@@ -649,21 +717,18 @@ fn build_hpke_info(
 }
 
 fn build_hpke_aad<E: core::error::Error>(
-    purpose: XWingKeyPurpose,
-    context: &EnvelopeContext,
+    binding: SealedBinding<'_>,
     recipient_key_hash: &[u8; KEY_HASH_BYTES],
 ) -> Result<Vec<u8>, RelayCryptoError<E>> {
     let mut aad = Vec::new();
     aad.extend_from_slice(HPKE_AAD_DOMAIN);
-    aad.push(purpose.tag());
-    append_context_fields(&mut aad, context)?;
+    binding.append_to(&mut aad)?;
     aad.extend_from_slice(recipient_key_hash);
     Ok(aad)
 }
 
 fn build_signing_transcript<E: core::error::Error>(
-    purpose: XWingKeyPurpose,
-    context: &EnvelopeContext,
+    binding: SealedBinding<'_>,
     recipient_key_hash: &[u8; KEY_HASH_BYTES],
     plaintext: &[u8],
 ) -> Result<Zeroizing<Vec<u8>>, RelayCryptoError<E>> {
@@ -682,8 +747,7 @@ fn build_signing_transcript<E: core::error::Error>(
 
     let mut transcript = Zeroizing::new(Vec::new());
     transcript.extend_from_slice(SIGNING_TRANSCRIPT_DOMAIN);
-    transcript.push(purpose.tag());
-    append_context_fields(&mut transcript, context)?;
+    binding.append_to(&mut transcript)?;
     transcript.extend_from_slice(recipient_key_hash);
     transcript.extend_from_slice(&pt_len.to_be_bytes());
     transcript.extend_from_slice(pt_digest.as_slice());
