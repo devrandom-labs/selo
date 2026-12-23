@@ -17,6 +17,15 @@ pub struct TrustedMailboxSenders {
 }
 
 impl TrustedMailboxSenders {
+    /// An empty allowlist, admitting only the mailbox owner to its reserved slice and placing
+    /// every other sender on the open slice.
+    #[must_use]
+    pub const fn empty() -> Self {
+        Self {
+            senders: BTreeSet::new(),
+        }
+    }
+
     pub(super) fn listing<'held>(senders: impl Iterator<Item = &'held SenderAid>) -> Self {
         Self {
             senders: senders.cloned().collect(),

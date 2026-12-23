@@ -13,6 +13,7 @@ extern crate self as selo_actors;
 mod backend_call;
 mod bada_directory;
 mod cbor;
+mod device_mailbox;
 mod escrow_store;
 mod in_memory_table;
 mod kel_commit_gate;
@@ -33,6 +34,12 @@ pub use bada_directory::{
     PublishDirectoryGrant, TrustedMailboxSenders,
 };
 pub use cbor::{Cbor, CborFault, KelCborCodec};
+pub use device_mailbox::{
+    DeviceMailboxActor, FailSafeOwnershipResolver, MailboxAckAnswer, MailboxBackend,
+    MailboxCommand, MailboxEnqueueAnswer, MailboxFetchAnswer, MailboxOperation,
+    MailboxOperationKind, MailboxOutcome, MailboxSettlement, MailboxTicket, MailboxWorker,
+    ReadTrustedSenders, ResolveDeviceController, TopicWakeAnnouncer,
+};
 pub use escrow_store::{
     EscrowEviction, EscrowLimits, EscrowParkRefusal, EscrowParking, EscrowRelease, EscrowSlot,
     EscrowStore, EscrowTableCall, EvictExpired, InMemoryEscrowStore, InMemoryEscrowTable,
