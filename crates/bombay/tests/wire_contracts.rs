@@ -429,6 +429,7 @@ fn mailbox_contracts_round_trip_on_the_binary_wire() -> TestOutcome {
         RelayRefusal::ExternalQuotaExceeded,
         RelayRefusal::UnauthorizedCaller,
         RelayRefusal::MisroutedEnvelope,
+        RelayRefusal::EnvelopeSaidMismatch,
         RelayRefusal::UnknownRecipient,
         RelayRefusal::CommitUncertain,
         RelayRefusal::Unavailable,

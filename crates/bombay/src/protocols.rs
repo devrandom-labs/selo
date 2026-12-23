@@ -559,6 +559,12 @@ pub enum RelayRefusal {
     /// The envelope is sealed to a different device than the mailbox the call reached.
     #[error("the envelope is sealed to a different device than this mailbox's")]
     MisroutedEnvelope,
+    /// The SAID the envelope states is not the one its sealed bytes derive.
+    ///
+    /// A mailbox deduplicates on that SAID and its wake names it, so an envelope queued
+    /// under another's SAID would take that envelope's place.
+    #[error("the envelope's SAID is not the digest of its sealed bytes")]
+    EnvelopeSaidMismatch,
     /// The relay hosts no mailbox for the recipient.
     #[error("the recipient has no mailbox on this relay")]
     UnknownRecipient,

@@ -10,12 +10,14 @@
 #[cfg(test)]
 extern crate self as selo_actors;
 
+mod backend_call;
 mod bada_directory;
 mod cbor;
 mod escrow_store;
 mod in_memory_table;
 mod kel_commit_gate;
 mod kel_entity;
+mod mailbox_delivery;
 mod receipt_store;
 mod relay_queue;
 mod store_fault;
@@ -45,6 +47,10 @@ pub use kel_entity::{
     CommittedKelRecord, DelegationAnchor, KelAggregateId, KelAggregateState, KelEntity,
     KelEventLimit, KelLedgerEvent, KelLogHealth, KelRejection, KelSnapshotFault, SubmitKelEvent,
     SupersededKelTransition, WitnessAdmissionPolicy,
+};
+pub use mailbox_delivery::{
+    AnnounceWake, DeliverEnvelope, Delivered, DeliveryRefusal, MailboxDelivery,
+    MailboxOwnerRefusal, MailboxOwnership, ResolveMailboxOwner, WakeAnnouncement,
 };
 pub use receipt_store::{
     InMemoryReceiptStore, InMemoryReceiptTable, PlaceReceipt, ReadReceipt, ReadReceiptRange,

@@ -17,6 +17,7 @@ use bombay::behavior::{Never, OwnedItem};
 use selo_bombay::{EscrowCause, WitnessAck};
 use selo_core::{CesrFrame, ControllerAid, EventSaid, PreVerifiedEventError, SequenceNo};
 
+use crate::backend_call::asked;
 use crate::escrow_store::{EscrowParkRefusal, EscrowSlot, ParkEvent, ParkedEvent};
 use crate::kel_commit_gate::{
     CommitKelEvent, CommittedKelProof, KelCommitRefusal, KelCommitUncertainty,
@@ -176,18 +177,6 @@ fn refused(reason: WitnessingRefusal) -> Unsettled {
 
 fn uncertain(reason: WitnessingUncertainty) -> Unsettled {
     Unsettled::Uncertain(Box::new(reason))
-}
-
-/// Run `operation` on `backend`.
-async fn asked<Backend, Operation, Uncertainty>(
-    backend: &mut Backend,
-    operation: Operation,
-) -> Outcome<Operation, Uncertainty>
-where
-    Backend: Service<Operation, Uncertainty>,
-    Operation: OwnedItem,
-{
-    Backend::run(backend.prepare(), operation).await
 }
 
 /// The position and digest of the key event `frame` carries, in the log it names.
