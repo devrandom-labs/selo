@@ -10,6 +10,7 @@
 #[cfg(test)]
 extern crate self as selo_actors;
 
+mod bada_directory;
 mod cbor;
 mod escrow_store;
 mod in_memory_table;
@@ -24,6 +25,11 @@ mod witness_ingress;
 mod witness_receipting;
 mod witness_signer;
 
+pub use bada_directory::{
+    BadaDirectoryEntity, BadaDirectoryEvent, BadaDirectoryId, BadaDirectoryState, BadaRejection,
+    DirectoryEntryLimit, DirectoryGrant, DirectoryRecord, DirectoryStanding, DirectoryVersion,
+    PublishDirectoryGrant, TrustedMailboxSenders,
+};
 pub use cbor::{Cbor, CborFault, KelCborCodec};
 pub use escrow_store::{
     EscrowEviction, EscrowLimits, EscrowParkRefusal, EscrowParking, EscrowRelease, EscrowSlot,

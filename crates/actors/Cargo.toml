@@ -29,6 +29,7 @@ thiserror = { workspace = true, features = ["std"] }
 selo-store-conformance = { workspace = true }
 mnesis-inmemory = { workspace = true }
 mnesis-store = { workspace = true, features = ["json"] }
+proptest = { workspace = true }
 tokio = { workspace = true, features = ["macros", "rt-multi-thread", "sync", "time"] }
 
 [lints]

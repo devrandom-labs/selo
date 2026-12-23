@@ -57,6 +57,17 @@ pub(crate) fn controller_key(seed_byte: u8) -> Result<ControllerKey, FixtureErro
     })
 }
 
+impl ControllerKey {
+    /// This key's signature over `bytes`, indexed at its place `index` in the key list.
+    pub(crate) fn sign_indexed(
+        &self,
+        bytes: &[u8],
+        index: u32,
+    ) -> Result<Siger<'static>, FixtureError> {
+        Ok(self.signing.sign_indexed(bytes, index, IndexMode::Both)?)
+    }
+}
+
 /// One witness node: its non-transferable identifier and the key behind it.
 pub(crate) struct WitnessKey {
     pair: SoftwareKeyPair,

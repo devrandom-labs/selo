@@ -30,6 +30,13 @@ pub const DEVICE_MAILBOX_PROTOCOL: &str = "selo.relay";
 /// Protocol name of the watcher ingress actor.
 pub const WATCHER_PROTOCOL: &str = "selo.watcher";
 
+/// Endpoint role in which a controller's root keys list one of its devices in its directory.
+pub const DEVICE_DIRECTORY_ROLE: &str = "selo.device";
+
+/// Endpoint role in which a controller's root keys allowlist a sender for the trusted slice
+/// of its devices' mailboxes.
+pub const TRUSTED_MAILBOX_SENDER_ROLE: &str = "selo.trusted-mailbox-sender";
+
 /// Read-only request for a contiguous run of one controller's key events.
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
