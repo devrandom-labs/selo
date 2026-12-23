@@ -15,11 +15,13 @@ mod bada_directory;
 mod cbor;
 mod device_mailbox;
 mod escrow_store;
+mod handle_entity;
 mod in_memory_table;
 mod kel_commit_gate;
 mod kel_entity;
 mod mailbox_delivery;
 mod receipt_store;
+mod registrar;
 mod relay_queue;
 mod store_fault;
 mod store_instant;
@@ -45,6 +47,10 @@ pub use escrow_store::{
     EscrowStore, EscrowTableCall, EvictExpired, InMemoryEscrowStore, InMemoryEscrowTable,
     ParkEvent, ParkedEvent, ParkedEvents, ReadParked, ReleaseParked,
 };
+pub use handle_entity::{
+    ClaimHandleCommand, HANDLE_CLAIM_ROUTE, HandleAggregateId, HandleClaimRecord, HandleEntity,
+    HandleEvent, HandleRejection, HandleStanding, canonical_handle_claim_payload,
+};
 pub use kel_commit_gate::{
     CommitKelEvent, CommittedKelProof, HostedKelLogs, KelCommitGate, KelCommitRefusal,
     KelCommitUncertainty, KelDecision, KelDecisionFault, KelProofRefusal, KelReadFault,
@@ -64,6 +70,12 @@ pub use receipt_store::{
     ReceiptCoordinate, ReceiptLookup, ReceiptPlacement, ReceiptPlacementRefusal, ReceiptRange,
     ReceiptStore, ReceiptSupersession, ReceiptSupersessionRefusal, ReceiptTableCall,
     RecordedReceipt, SupersedeReceipt,
+};
+pub use registrar::{
+    DirectoryPublishAnswer, HandleClaimAnswer, HandleResolutionAnswer, HostedDirectoryAllowlists,
+    RegistrarBackend, RegistrarCommand, RegistrarIngress, RegistrarOperation,
+    RegistrarOperationKind, RegistrarOutcome, RegistrarSettlement, RegistrarTicket,
+    RegistrarWorker, ResolveControllerKeyState, TrustedSendersAnswer,
 };
 pub use relay_queue::{
     AckEnvelopes, EnqueueEnvelope, FetchEnvelopes, InMemoryRelayQueue, InMemoryRelayTable,
