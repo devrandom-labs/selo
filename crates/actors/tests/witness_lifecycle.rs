@@ -34,10 +34,11 @@ use selo_actors::{
     GapFreeTopicCatchUp, InMemoryEscrowStore, InMemoryEscrowTable, InMemoryReceiptStore,
     InMemoryReceiptTable, KelCborCodec, KelCommitGate, KelEntity, KelEventLimit, KelReadHandle,
     PlaceReceipt, PublishingWitnessReceipting, ReadReceipt, ReceiptCoordinate, ReceiptLookup,
-    SequencedTopicEvent, SoftwareWitnessSigner, StoreFault, StoreInstant, SupersedeReceipt,
-    SweepExpiredEscrow, TopicCatchUpPhase, WitnessActor, WitnessAdmissionPolicy,
-    WitnessCommitTerms, WitnessIngress, WitnessKelEvent, WitnessKelQuery, WitnessQueryWorker,
-    WitnessReceipting, WitnessTicket, WitnessedKelEvent, WitnessingRefusal,
+    ResolveControllerKeyState, SequencedTopicEvent, SoftwareWitnessSigner, StoreFault,
+    StoreInstant, SupersedeReceipt, SweepExpiredEscrow, TopicCatchUpPhase, WitnessActor,
+    WitnessAdmissionPolicy, WitnessCommitTerms, WitnessIngress, WitnessKelEvent, WitnessKelQuery,
+    WitnessQueryWorker, WitnessQuorumKeyStates, WitnessReceipting, WitnessTicket,
+    WitnessedKelEvent, WitnessingRefusal,
 };
 use selo_bombay::{
     EscrowCause, KelRangeLimit, KelRangeQuery, RangeCompleteness, WITNESS_PROTOCOL, WitnessAck,
@@ -422,15 +423,18 @@ async fn causal_escrow_wake_drains_out_of_order_and_delegated_events_and_serves_
         receipts: tables.receipts.clone(),
         escrow: tables.escrow.clone(),
     };
+    let notices = NoticeRecorder {
+        log: tables.notices.clone(),
+    };
     let publishing = PublishingWitnessReceipting {
         inner: base_receipting.clone(),
         witness: witness.aid.clone(),
-        receipt_announcements: NoticeRecorder {
-            log: tables.notices.clone(),
-        },
+        receipt_announcements: notices.clone(),
         escrow_wake: EscrowDrainer {
             escrow: tables.escrow.clone(),
             witness: base_receipting,
+            witness_aid: witness.aid.clone(),
+            receipt_announcements: notices,
         },
     };
     let capacity = MailboxCapacity::new(8)?;
@@ -502,7 +506,9 @@ async fn causal_escrow_wake_drains_out_of_order_and_delegated_events_and_serves_
     let page2 = within(ingress.query_kel_range(query2)).await???;
     assert_eq!(page2.frames().frames().len(), 1);
     assert_eq!(page2.completeness(), RangeCompleteness::Complete);
-    assert_eq!(within(tables.notices.notices()).await??.len(), 2);
+    // All 4 receipted events (icp, anchor ixn1, causally drained ixn2, causally drained dip)
+    // emit WitnessReceipted notices strictly after durable receipt persistence (M3).
+    assert_eq!(within(tables.notices.notices()).await??.len(), 4);
 
     within(witness_app.shutdown()).await??;
     tables.shutdown().await
@@ -571,6 +577,10 @@ async fn escrow_global_cap_blocks_throwaway_flood_and_ttl_sweep_reclaims_space()
     let mut drainer = EscrowDrainer {
         escrow: tables.escrow.clone(),
         witness: receipting.clone(),
+        witness_aid: witness.aid.clone(),
+        receipt_announcements: NoticeRecorder {
+            log: tables.notices.clone(),
+        },
     };
 
     for seed in 40_u8..43 {
@@ -682,4 +692,326 @@ fn gap_free_topic_catch_up_stashes_live_events_and_deduplicates_watermark() {
     assert_eq!(applied, vec![101, 102, 103, 104, 105]);
     assert_eq!(catch_up.phase(), TopicCatchUpPhase::Live { watermark: 5 });
     assert_eq!(catch_up.stashed_len(), 0);
+}
+
+fn submit_event(ticket: u64, frame: CesrFrame) -> WitnessKelEvent {
+    WitnessKelEvent {
+        ticket: WitnessTicket::new(ticket),
+        frame,
+        received_at: T0,
+    }
+}
+
+#[tokio::test]
+async fn h1_junk_signed_out_of_order_refused_and_cannot_poison_escrow_slot() -> TestOutcome {
+    let witness = witness_key(71)?;
+    let (k0, k1, attacker) = (
+        controller_key(72)?,
+        controller_key(73)?,
+        controller_key(74)?,
+    );
+    let icp = inception(&k0, &k1, WitnessSet::of(&[&witness], 1))?;
+    let subject = subject_of(&icp);
+    let ixn1 = interaction(&icp, &subject, 1, vec![digest_seal(b"sn1")?])?;
+    let ixn2 = interaction(&ixn1, &subject, 2, vec![digest_seal(b"sn2")?])?;
+
+    let tables = WitnessTables::start(default_limits()?).await?;
+    let mut receipting = WitnessReceipting {
+        gate: KelCommitGate::new(
+            tables.logs.clone(),
+            WitnessCommitTerms {
+                witness: witness.aid.clone(),
+                admission: WitnessAdmissionPolicy::DesignatedWitnessOnly,
+                event_limit: KelEventLimit::new(NonZeroU32::new(16).ok_or("nz")?),
+            },
+        ),
+        signer: SoftwareWitnessSigner::new(witness_pair(71)?)?,
+        receipts: tables.receipts.clone(),
+        escrow: tables.escrow.clone(),
+    };
+    let notices = NoticeRecorder {
+        log: tables.notices.clone(),
+    };
+    let mut publishing = PublishingWitnessReceipting {
+        inner: receipting.clone(),
+        witness: witness.aid.clone(),
+        receipt_announcements: notices.clone(),
+        escrow_wake: EscrowDrainer {
+            escrow: tables.escrow.clone(),
+            witness: receipting.clone(),
+            witness_aid: witness.aid.clone(),
+            receipt_announcements: notices,
+        },
+    };
+
+    assert!(matches!(
+        run_service(
+            &mut receipting,
+            submit_event(1, signed_frame(&icp, &k0, &[])?)
+        )
+        .await,
+        Outcome::Completed(WitnessedKelEvent {
+            ack: WitnessAck::Receipted { .. },
+            ..
+        })
+    ));
+
+    // H1 defect inversion: junk-signed copy of (subject, sn=2, SAID) is refused before escrow.
+    let junk = run_service(
+        &mut receipting,
+        submit_event(2, signed_frame(&ixn2, &attacker, &[])?),
+    )
+    .await;
+    assert!(matches!(
+        junk,
+        Outcome::Rejected { ref reason, .. } if reason.to_wire() == WitnessRefusal::InvalidEvent
+    ));
+
+    // Genuine sn=2 parks in the unpoisoned slot, then commits and announces on sn=1 arrival!
+    assert!(matches!(
+        run_service(
+            &mut receipting,
+            submit_event(3, signed_frame(&ixn2, &k0, &[])?)
+        )
+        .await,
+        Outcome::Completed(WitnessedKelEvent {
+            ack: WitnessAck::Escrowed {
+                cause: EscrowCause::OutOfOrder
+            },
+            ..
+        })
+    ));
+    assert!(matches!(
+        run_service(
+            &mut publishing,
+            submit_event(4, signed_frame(&ixn1, &k0, &[])?)
+        )
+        .await,
+        Outcome::Completed(WitnessedKelEvent {
+            ack: WitnessAck::Receipted { .. },
+            ..
+        })
+    ));
+
+    let expected_notices = vec![
+        WitnessReceipted::new(
+            subject.clone(),
+            SequenceNo::new(1),
+            EventSaid::new(ixn1.said().clone()),
+            witness.aid.clone(),
+        ),
+        WitnessReceipted::new(
+            subject,
+            SequenceNo::new(2),
+            EventSaid::new(ixn2.said().clone()),
+            witness.aid,
+        ),
+    ];
+    assert_eq!(within(tables.notices.notices()).await??, expected_notices);
+
+    tables.shutdown().await
+}
+
+#[tokio::test]
+async fn h2_throwaway_delegations_rejected_or_capped_leaving_controller_quota_intact() -> TestOutcome
+{
+    let witness = witness_key(81)?;
+    let other_witness = witness_key(82)?;
+    let (k0, k1) = (controller_key(83)?, controller_key(84)?);
+    let icp = inception(&k0, &k1, WitnessSet::of(&[&witness], 1))?;
+    let victim = subject_of(&icp);
+    let ixn1 = interaction(&icp, &victim, 1, vec![digest_seal(b"v1")?])?;
+    let ixn2 = interaction(&ixn1, &victim, 2, vec![digest_seal(b"v2")?])?;
+
+    let limits = EscrowLimits {
+        per_controller: NonZeroU32::new(4).ok_or("nz")?,
+        total: NonZeroU32::new(16).ok_or("nz")?,
+        time_to_live: Duration::from_secs(60),
+    };
+    let tables = WitnessTables::start(limits).await?;
+    let mut receipting = WitnessReceipting {
+        gate: KelCommitGate::new(
+            tables.logs.clone(),
+            WitnessCommitTerms {
+                witness: witness.aid.clone(),
+                admission: WitnessAdmissionPolicy::DesignatedWitnessOnly,
+                event_limit: KelEventLimit::new(NonZeroU32::new(16).ok_or("nz")?),
+            },
+        ),
+        signer: SoftwareWitnessSigner::new(witness_pair(81)?)?,
+        receipts: tables.receipts.clone(),
+        escrow: tables.escrow.clone(),
+    };
+
+    assert!(matches!(
+        run_service(
+            &mut receipting,
+            submit_event(1, signed_frame(&icp, &k0, &[])?)
+        )
+        .await,
+        Outcome::Completed(WitnessedKelEvent {
+            ack: WitnessAck::Receipted { .. },
+            ..
+        })
+    ));
+
+    // H2a: non-designated throwaway dip is rejected before touching escrow.
+    let (un_k0, un_k1) = (controller_key(90)?, controller_key(91)?);
+    let non_designated_dip = delegated_inception(
+        &victim,
+        &un_k0,
+        &un_k1,
+        WitnessSet::of(&[&other_witness], 1),
+    )?;
+    let nd = run_service(
+        &mut receipting,
+        submit_event(2, signed_frame(&non_designated_dip, &un_k0, &[])?),
+    )
+    .await;
+    assert!(matches!(
+        nd,
+        Outcome::Rejected { ref reason, .. } if reason.to_wire() == WitnessRefusal::UnknownSubject
+    ));
+
+    // H2b: validly self-signed throwaway dips cap at per_controller / 2 = 2, leaving victim's
+    // own out-of-order sn=2 event free to park cleanly!
+    for idx in 0_u8..3 {
+        let (dk0, dk1) = (
+            controller_key(100 + idx * 2)?,
+            controller_key(101 + idx * 2)?,
+        );
+        let dip = delegated_inception(&victim, &dk0, &dk1, WitnessSet::of(&[&witness], 1))?;
+        let outcome = run_service(
+            &mut receipting,
+            submit_event(10 + u64::from(idx), signed_frame(&dip, &dk0, &[])?),
+        )
+        .await;
+        if idx < 2 {
+            assert!(matches!(
+                outcome,
+                Outcome::Completed(WitnessedKelEvent {
+                    ack: WitnessAck::Escrowed {
+                        cause: EscrowCause::UnanchoredDelegation
+                    },
+                    ..
+                })
+            ));
+        } else {
+            assert!(matches!(
+                outcome,
+                Outcome::Rejected { ref reason, .. } if reason.to_wire() == WitnessRefusal::QuotaExceeded
+            ));
+        }
+    }
+
+    assert!(matches!(
+        run_service(
+            &mut receipting,
+            submit_event(20, signed_frame(&ixn2, &k0, &[])?)
+        )
+        .await,
+        Outcome::Completed(WitnessedKelEvent {
+            ack: WitnessAck::Escrowed {
+                cause: EscrowCause::OutOfOrder
+            },
+            ..
+        })
+    ));
+
+    tables.shutdown().await
+}
+
+#[tokio::test]
+async fn h3_quorum_key_states_prefers_freshest_verified_witness_and_refuses_conflicts()
+-> TestOutcome {
+    let w1 = witness_key(121)?;
+    let w2 = witness_key(122)?;
+    let (k0, k1, k2) = (
+        controller_key(123)?,
+        controller_key(124)?,
+        controller_key(125)?,
+    );
+    let icp = inception(&k0, &k1, WitnessSet::of(&[&w1], 1))?;
+    let subject = subject_of(&icp);
+    let icp_frame = signed_frame(&icp, &k0, &[w1.receipt(&icp, 0)?])?;
+    let rot_to_w2 = keri_codec::RotationBuilder::new()
+        .prefix(subject.as_identifier().clone())
+        .prior_event_said(icp.said().clone())
+        .keys(vec![k1.verifying.clone()])
+        .prior_witnesses(vec![w1.prefix()])
+        .sn(1)
+        .threshold(keri_events::SigningThreshold::Simple(1))
+        .next_keys(vec![k2.commitment.clone()])
+        .next_threshold(keri_events::SigningThreshold::Simple(1))
+        .witness_removals(vec![w1.prefix()])
+        .witness_additions(vec![w2.prefix()])
+        .witness_threshold(1)
+        .build()?;
+    let rot_frame = signed_frame(&rot_to_w2, &k1, &[w2.receipt(&rot_to_w2, 0)?])?;
+
+    let lag_tables = WitnessTables::start(default_limits()?).await?;
+    let fresh_tables = WitnessTables::start(default_limits()?).await?;
+
+    let mut lag_gate = KelCommitGate::new(
+        lag_tables.logs.clone(),
+        WitnessCommitTerms {
+            witness: w1.aid.clone(),
+            admission: WitnessAdmissionPolicy::DesignatedWitnessOnly,
+            event_limit: KelEventLimit::new(NonZeroU32::new(16).ok_or("nz")?),
+        },
+    );
+    let mut fresh_gate = KelCommitGate::new(
+        fresh_tables.logs.clone(),
+        WitnessCommitTerms {
+            witness: w2.aid.clone(),
+            admission: WitnessAdmissionPolicy::AcceptAnyValidEvent,
+            event_limit: KelEventLimit::new(NonZeroU32::new(16).ok_or("nz")?),
+        },
+    );
+
+    // Witness 1 only has sn = 0 (stale pre-rotation key k0); Witness 2 has sn = 0..=1 (k1).
+    let _ = run_service(
+        &mut lag_gate,
+        selo_actors::CommitKelEvent {
+            subject: subject.clone(),
+            frame: icp_frame.clone(),
+        },
+    )
+    .await;
+    let _ = run_service(
+        &mut fresh_gate,
+        selo_actors::CommitKelEvent {
+            subject: subject.clone(),
+            frame: icp_frame,
+        },
+    )
+    .await;
+    let _ = run_service(
+        &mut fresh_gate,
+        selo_actors::CommitKelEvent {
+            subject: subject.clone(),
+            frame: rot_frame,
+        },
+    )
+    .await;
+
+    let mut quorum = WitnessQuorumKeyStates::new(vec![
+        KelReadHandle::new(lag_tables.logs.clone(), w1.aid),
+        KelReadHandle::new(fresh_tables.logs.clone(), w2.aid),
+    ]);
+    let resolved = run_service(
+        &mut quorum,
+        ResolveControllerKeyState {
+            controller: subject,
+        },
+    )
+    .await;
+    let Outcome::Completed(snapshot) = resolved else {
+        return Err("expected freshest quorum key state".into());
+    };
+    assert_eq!(snapshot.view().sn().value(), 1);
+    assert_eq!(snapshot.view().keys(), &[k1.verifying]);
+
+    lag_tables.shutdown().await?;
+    fresh_tables.shutdown().await
 }

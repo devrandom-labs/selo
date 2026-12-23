@@ -17,8 +17,8 @@ use bombay::durable::{BackendSnapshots, Entities};
 use bombay::ports::identity::{ActorName, ConcreteSegmentError, IdentityNameError, TopicName};
 use bombay::ports::topic::TopicPublisherConfig;
 use bombay::prelude::{
-    ActorExt, ActorRef, App, LocalCallError, ShutdownError, StartupError, StopOnShutdown,
-    VirtualActors, VirtualActorsSpec,
+    ActorExt, ActorRef, App, LocalCallError, ShutdownError, StartupError, StopHandle,
+    StopOnShutdown, VirtualActors, VirtualActorsSpec,
 };
 use bombay::remote::{MeshControl, MeshIdentity, RemoteActor, TopicPublisher, TopicSubscriberGate};
 use mnesis_fjall::FjallStore;
@@ -27,8 +27,8 @@ use selo_actors::{
     HandleEntity, HostedDirectoryAllowlists, KelCborCodec, KelEntity, KelReadHandle,
     KelReadKeyStates, MailboxBackend, MailboxWorker, RegistrarBackend, RegistrarIngress,
     RegistrarWorker, ResolveDeviceController, StoreFault, WatcherBackend, WatcherIngress,
-    WatcherWorker, WitnessActor, WitnessIngress, WitnessKelQuery, WitnessQueryWorker,
-    WitnessSigner,
+    WatcherWorker, WitnessActor, WitnessAdmissionPolicy, WitnessIngress, WitnessKelQuery,
+    WitnessQueryWorker, WitnessSigner,
 };
 use selo_bombay::{RelayWakeSignal, SeloTopic, WitnessReceipted};
 use selo_core::{DeviceNodeAid, InfraNodeAid};
@@ -76,10 +76,17 @@ pub struct HubNodeConfig {
 
 impl HubNodeConfig {
     /// Standard defaults for a multi-role hub whose witness identity is `witness_aid`.
+    ///
+    /// Combined hubs host `Registrar` beside `Witness`, so witness admission defaults to
+    /// [`WitnessAdmissionPolicy::AcceptAnyValidEvent`] to ensure rotations that move a
+    /// controller off this witness still advance the hub's KEL when carrying quorum
+    /// receipts from the new witness set (`Sharp Edge #4`).
     #[must_use]
     pub fn standard(witness_aid: InfraNodeAid) -> Self {
+        let mut witness = WitnessRoleConfig::standard(witness_aid);
+        witness.admission = WitnessAdmissionPolicy::AcceptAnyValidEvent;
         Self {
-            witness: WitnessRoleConfig::standard(witness_aid),
+            witness,
             registrar: RegistrarRoleConfig::standard(),
             relay: RelayRoleConfig::standard(),
             watcher: WatcherRoleConfig::standard(),
@@ -125,21 +132,40 @@ pub enum HubShutdownError {
     Storage(#[from] NodeStorageFault),
 }
 
-/// Sealed static shutdown capability implemented for a started hub's [`bombay::RunningApp`].
-pub trait HubShutdown: Send {
+/// Sealed static lifecycle capability implemented for a started hub's [`bombay::RunningApp`].
+pub trait HubLifecycle: Send {
+    /// Obtain a [`StopHandle`] requesting graceful hub stop.
+    fn stop_handle(&self) -> StopHandle;
+    /// Await a stop request, actor termination, or [`bombay::durable::StoreFaultEscalation::FailClosedShutdown`].
+    fn wait_stopped(&mut self) -> impl Future<Output = ()> + Send;
     /// Drain and retire every actor (and mesh session, if meshed) in reverse registration order.
     fn shutdown_app(self) -> impl Future<Output = Result<(), ShutdownError>> + Send;
 }
 
-struct ClosureShutdown<F>(F);
+struct AppLifecycle<Stopped, Shut> {
+    stop_handle: StopHandle,
+    stopped: Option<Stopped>,
+    shutdown: Shut,
+}
 
-impl<F, Fut> HubShutdown for ClosureShutdown<F>
+impl<Stopped, Shut, ShutFut> HubLifecycle for AppLifecycle<Stopped, Shut>
 where
-    F: FnOnce() -> Fut + Send,
-    Fut: Future<Output = Result<(), ShutdownError>> + Send,
+    Stopped: Future<Output = ()> + Send,
+    Shut: FnOnce() -> ShutFut + Send,
+    ShutFut: Future<Output = Result<(), ShutdownError>> + Send,
 {
+    fn stop_handle(&self) -> StopHandle {
+        self.stop_handle.clone()
+    }
+
+    async fn wait_stopped(&mut self) {
+        if let Some(stopped) = self.stopped.take() {
+            stopped.await;
+        }
+    }
+
     fn shutdown_app(self) -> impl Future<Output = Result<(), ShutdownError>> + Send {
-        (self.0)()
+        (self.shutdown)()
     }
 }
 
@@ -158,7 +184,19 @@ pub struct LocalHubNode<S> {
     duplicities: Entities<DuplicityEntity, FjallStore, KelCborCodec>,
 }
 
-impl<S: HubShutdown> LocalHubNode<S> {
+impl<S: HubLifecycle> LocalHubNode<S> {
+    /// Handle requesting hub stop.
+    #[must_use]
+    pub fn stop_handle(&self) -> StopHandle {
+        self.app.stop_handle()
+    }
+
+    /// Wait until a stop is requested, an actor terminates, or a store fault trips
+    /// [`bombay::durable::StoreFaultEscalation::FailClosedShutdown`].
+    pub async fn wait_stopped(&mut self) {
+        self.app.wait_stopped().await;
+    }
+
     /// Witness ingress actor (`submit` + read-only `query_kel_range`).
     #[must_use]
     pub const fn witness_ingress(&self) -> &ActorRef<WitnessIngress> {
@@ -250,8 +288,10 @@ impl<S: HubShutdown> LocalHubNode<S> {
         drop(handles);
         drop(directories);
         drop(duplicities);
-        app.shutdown_app().await?;
-        durability.close().await?;
+        let app_result = app.shutdown_app().await;
+        let storage_result = durability.close().await;
+        app_result?;
+        storage_result?;
         Ok(())
     }
 }
@@ -274,7 +314,19 @@ pub struct MeshedHubNode<S, Id: MeshIdentity + 'static> {
     wake_publisher: Arc<TopicPublisher<RelayWakeSignal, Id>>,
 }
 
-impl<S: HubShutdown, Id: MeshIdentity + 'static> MeshedHubNode<S, Id> {
+impl<S: HubLifecycle, Id: MeshIdentity + 'static> MeshedHubNode<S, Id> {
+    /// Handle requesting hub stop.
+    #[must_use]
+    pub fn stop_handle(&self) -> StopHandle {
+        self.app.stop_handle()
+    }
+
+    /// Wait until a stop is requested, an actor terminates, or a store fault trips
+    /// [`bombay::durable::StoreFaultEscalation::FailClosedShutdown`].
+    pub async fn wait_stopped(&mut self) {
+        self.app.wait_stopped().await;
+    }
+
     /// Local reference to the exposed [`WitnessIngress`] actor.
     #[must_use]
     pub const fn witness_ingress(&self) -> &ActorRef<WitnessIngress> {
@@ -378,8 +430,10 @@ impl<S: HubShutdown, Id: MeshIdentity + 'static> MeshedHubNode<S, Id> {
         drop(escrow_sweeper);
         drop(kel_logs);
         drop(duplicities);
-        app.shutdown_app().await?;
-        durability.close().await?;
+        let app_result = app.shutdown_app().await;
+        let storage_result = durability.close().await;
+        app_result?;
+        storage_result?;
         Ok(())
     }
 }
@@ -398,7 +452,7 @@ pub async fn start_local_hub<Signer, Controllers>(
     config: HubNodeConfig,
     signer: Signer,
     device_controllers: Controllers,
-) -> Result<LocalHubNode<impl HubShutdown>, HubStartupError>
+) -> Result<LocalHubNode<impl HubLifecycle>, HubStartupError>
 where
     Signer: WitnessSigner + Clone + Sync + 'static,
     Controllers: Service<ResolveDeviceController, StoreFault> + Clone + Sync + 'static,
@@ -524,8 +578,15 @@ where
     let directories = app.entities::<BadaDirectoryEntity, _>();
     let duplicities = app.entities::<DuplicityEntity, _>();
 
+    let stop_handle = app.stop_handle();
+    let stopped = app.stopped();
+
     Ok(LocalHubNode {
-        app: ClosureShutdown(move || app.shutdown()),
+        app: AppLifecycle {
+            stop_handle,
+            stopped: Some(stopped),
+            shutdown: move || app.shutdown(),
+        },
         durability,
         witness_ingress,
         registrar_ingress,
@@ -557,7 +618,7 @@ pub async fn start_meshed_hub<Id, Signer, Controllers>(
     identity: Id,
     signer: Signer,
     device_controllers: Controllers,
-) -> Result<MeshedHubNode<impl HubShutdown, Id>, HubStartupError>
+) -> Result<MeshedHubNode<impl HubLifecycle, Id>, HubStartupError>
 where
     Id: MeshIdentity + 'static,
     Signer: WitnessSigner + Clone + Sync + 'static,
@@ -684,40 +745,56 @@ where
         .start()
         .await?;
 
-    let gated = TopicPublisherConfig::standard()
-        .with_subscriber_gate(TopicSubscriberGate::verified_no_replay());
-    let receipt_actor = ActorName::try_from(Box::<str>::from("selo-witness-receipted"))
-        .map_err(HubStartupError::ActorName)?;
-    let wake_actor = ActorName::try_from(Box::<str>::from("selo-relay-wake"))
-        .map_err(HubStartupError::ActorName)?;
-    let receipt_topic = TopicName::try_from(SeloTopic::WitnessReceipted)?;
-    let wake_topic = TopicName::try_from(SeloTopic::RelayWakeSignal)?;
+    let topic_setup = async {
+        let gated = TopicPublisherConfig::standard()
+            .with_subscriber_gate(TopicSubscriberGate::verified_no_replay());
+        let receipt_actor = ActorName::try_from(Box::<str>::from("selo-witness-receipted"))
+            .map_err(HubStartupError::ActorName)?;
+        let wake_actor = ActorName::try_from(Box::<str>::from("selo-relay-wake"))
+            .map_err(HubStartupError::ActorName)?;
+        let receipt_topic = TopicName::try_from(SeloTopic::WitnessReceipted)?;
+        let wake_topic = TopicName::try_from(SeloTopic::RelayWakeSignal)?;
 
-    let receipt_publisher = Arc::new(
-        app.topic_publisher::<WitnessIngress, WitnessReceipted, _>(
-            receipt_topic,
-            gated.clone().with_actor_name(receipt_actor),
-        )
-        .await
-        .map_err(|err| HubStartupError::TopicPublisher {
-            reason: err.to_string(),
-        })?,
-    );
-    let wake_publisher = Arc::new(
-        app.topic_publisher::<WakeTopicSlot<Id>, RelayWakeSignal, _>(
-            wake_topic,
-            gated.with_actor_name(wake_actor),
-        )
-        .await
-        .map_err(|err| HubStartupError::TopicPublisher {
-            reason: err.to_string(),
-        })?,
-    );
+        let receipt_publisher = Arc::new(
+            app.topic_publisher::<WitnessIngress, WitnessReceipted, _>(
+                receipt_topic,
+                gated.clone().with_actor_name(receipt_actor),
+            )
+            .await
+            .map_err(|err| HubStartupError::TopicPublisher {
+                reason: err.to_string(),
+            })?,
+        );
+        let wake_publisher = Arc::new(
+            app.topic_publisher::<WakeTopicSlot<Id>, RelayWakeSignal, _>(
+                wake_topic,
+                gated.with_actor_name(wake_actor),
+            )
+            .await
+            .map_err(|err| HubStartupError::TopicPublisher {
+                reason: err.to_string(),
+            })?,
+        );
 
-    let receipt_slot = TopicSlotHandle::new(app.actor::<ReceiptTopicSlot<Id>, _>());
-    let wake_slot = TopicSlotHandle::new(app.actor::<WakeTopicSlot<Id>, _>());
-    receipt_slot.attach(Arc::clone(&receipt_publisher)).await?;
-    wake_slot.attach(Arc::clone(&wake_publisher)).await?;
+        let receipt_slot = TopicSlotHandle::new(app.actor::<ReceiptTopicSlot<Id>, _>());
+        let wake_slot = TopicSlotHandle::new(app.actor::<WakeTopicSlot<Id>, _>());
+        receipt_slot.attach(Arc::clone(&receipt_publisher)).await?;
+        if let Err(err) = wake_slot.attach(Arc::clone(&wake_publisher)).await {
+            let _ = receipt_slot.detach().await;
+            return Err(HubStartupError::TopicSlot(err));
+        }
+        Ok::<_, HubStartupError>((receipt_slot, wake_slot, receipt_publisher, wake_publisher))
+    }
+    .await;
+
+    let (receipt_slot, wake_slot, receipt_publisher, wake_publisher) = match topic_setup {
+        Ok(handles) => handles,
+        Err(err) => {
+            let _ = app.shutdown().await;
+            let _ = durability.close().await;
+            return Err(err);
+        }
+    };
 
     let witness_ingress = app.actor::<WitnessIngress, _>();
     let registrar_ingress = app.actor::<RegistrarIngress, _>();
@@ -727,9 +804,15 @@ where
     let kel_logs = app.entities::<KelEntity, _>();
     let duplicities = app.entities::<DuplicityEntity, _>();
     let mesh_control = app.mesh_control();
+    let stop_handle = app.stop_handle();
+    let stopped = app.stopped();
 
     Ok(MeshedHubNode {
-        app: ClosureShutdown(move || app.shutdown()),
+        app: AppLifecycle {
+            stop_handle,
+            stopped: Some(stopped),
+            shutdown: move || app.shutdown(),
+        },
         durability,
         witness_ingress,
         registrar_ingress,

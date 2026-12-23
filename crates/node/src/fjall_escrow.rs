@@ -4,9 +4,7 @@ use std::num::NonZeroU32;
 use std::time::Duration;
 
 use bombay::actors::external::{Outcome, Service};
-use fjall::{
-    Guard, Iter, Readable, SingleWriterTxDatabase, SingleWriterTxKeyspace, SingleWriterWriteTx,
-};
+use fjall::{Readable, SingleWriterTxDatabase, SingleWriterTxKeyspace, SingleWriterWriteTx};
 use selo_actors::{
     EscrowEviction, EscrowLimits, EscrowParkRefusal, EscrowParking, EscrowRelease, EscrowSlot,
     EvictExpired, ParkEvent, ParkedEvent, ParkedEvents, ReadParked, ReleaseParked, StoreFault,
@@ -37,19 +35,15 @@ fn parked_key(slot: &EscrowSlot) -> Vec<u8> {
         .collect()
 }
 
+/// Cap on [`EscrowCause::UnanchoredDelegation`] entries parked under one awaited controller,
+/// reserving at least half of `per_controller` for the controller's own out-of-order events.
+fn unanchored_delegation_cap(per_controller: NonZeroU32) -> NonZeroU32 {
+    NonZeroU32::new(per_controller.get() / 2).unwrap_or(NonZeroU32::MIN)
+}
+
 /// Whether `held` events are `limit` events or more.
 fn reaches(held: u64, limit: NonZeroU32) -> bool {
     held >= u64::from(limit.get())
-}
-
-/// How many records `records` reads.
-fn counted(records: Iter) -> Result<u64, SideTableFault> {
-    records.map(Guard::key).try_fold(0_u64, |count, key| {
-        key?;
-        count
-            .checked_add(1)
-            .ok_or(SideTableFault::EscrowCountExhausted { counted: count })
-    })
 }
 
 /// A parked event as the escrow stores it.
@@ -127,15 +121,43 @@ impl FjallEscrowStore {
         if parked_already {
             return Ok(EscrowParking::AlreadyParked);
         }
-        let under_controller =
-            counted(writing.prefix(&self.escrow, identifier_prefix(&slot.awaited.to_qb64())))
+        let mut under_controller: u64 = 0;
+        let mut delegated_under_controller: u64 = 0;
+        for entry in writing.prefix(&self.escrow, identifier_prefix(&slot.awaited.to_qb64())) {
+            let raw = entry
+                .value()
+                .map_err(SideTableFault::Engine)
                 .map_err(refused_before_writing)?;
+            let stored: StoredParked = read_stored(&raw).map_err(refused_before_writing)?;
+            under_controller = under_controller
+                .checked_add(1)
+                .ok_or(SideTableFault::EscrowCountExhausted {
+                    counted: under_controller,
+                })
+                .map_err(refused_before_writing)?;
+            if stored.cause == EscrowCause::UnanchoredDelegation {
+                delegated_under_controller = delegated_under_controller
+                    .checked_add(1)
+                    .ok_or(SideTableFault::EscrowCountExhausted {
+                        counted: delegated_under_controller,
+                    })
+                    .map_err(refused_before_writing)?;
+            }
+        }
         if reaches(under_controller, self.limits.per_controller) {
             return Err(WriteHalt::Refused(
                 EscrowParkRefusal::ControllerQuotaExceeded {
                     limit: self.limits.per_controller,
                 },
             ));
+        }
+        if parking.event.cause == EscrowCause::UnanchoredDelegation {
+            let cap = unanchored_delegation_cap(self.limits.per_controller);
+            if reaches(delegated_under_controller, cap) {
+                return Err(WriteHalt::Refused(
+                    EscrowParkRefusal::ControllerQuotaExceeded { limit: cap },
+                ));
+            }
         }
         let in_all = self
             .parked_in_all(&writing)

@@ -37,6 +37,7 @@ struct KelLog {
     key_state: Option<KeyStateSnapshot>,
     records: Vec<CommittedKelRecord>,
     governing: Vec<GoverningWitnesses>,
+    branch_generation: u64,
     health: KelLogHealth,
 }
 
@@ -73,9 +74,14 @@ impl KelLog {
             self.health = KelLogHealth::Corrupted;
             return;
         };
+        let Some(next_generation) = self.branch_generation.checked_add(1) else {
+            self.health = KelLogHealth::Corrupted;
+            return;
+        };
         self.records.truncate(kept);
         self.governing.retain(|set| set.since < transition.from_sn);
         self.key_state = rewound;
+        self.branch_generation = next_generation;
         self.push(&transition.replacement, replacement.event());
     }
 
@@ -212,6 +218,7 @@ impl AggregateState for KelAggregateState {
                 key_state: None,
                 records: Vec::new(),
                 governing: Vec::new(),
+                branch_generation: 0,
                 health: KelLogHealth::Sound,
             }),
         }
@@ -238,6 +245,18 @@ impl KelAggregateState {
     #[must_use]
     pub fn health(&self) -> KelLogHealth {
         self.log.health
+    }
+
+    /// Monotonic supersession branch generation (`0` before any Rule A superseding recovery,
+    /// incremented by `1` on each superseding transition).
+    #[must_use]
+    pub fn branch_generation(&self) -> u64 {
+        self.log.branch_generation
+    }
+
+    pub(super) fn with_branch_generation(mut self, branch_generation: u64) -> Self {
+        Arc::make_mut(&mut self.log).branch_generation = branch_generation;
+        self
     }
 
     /// Number of committed events.

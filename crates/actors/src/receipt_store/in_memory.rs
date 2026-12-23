@@ -45,13 +45,15 @@ impl ReceiptPosition {
 /// The receipt a position holds, and the event it covers.
 #[derive(Clone, Debug)]
 struct LiveReceipt {
+    branch_generation: u64,
     event_said: EventSaid,
     receipt: CesrFrame,
 }
 
 impl LiveReceipt {
-    fn of(coordinate: &ReceiptCoordinate, receipt: &CesrFrame) -> Self {
+    fn of(coordinate: &ReceiptCoordinate, branch_generation: u64, receipt: &CesrFrame) -> Self {
         Self {
+            branch_generation,
             event_said: coordinate.event_said.clone(),
             receipt: receipt.clone(),
         }
@@ -61,15 +63,27 @@ impl LiveReceipt {
 /// The receipts of one witness, held in the memory of the actor that runs this table.
 #[derive(Debug, Default)]
 pub struct InMemoryReceiptTable {
+    generations: BTreeMap<ControllerAid, u64>,
     receipts: BTreeMap<ReceiptPosition, LiveReceipt>,
 }
 
 impl InMemoryReceiptTable {
     fn place(&mut self, placement: &PlaceReceipt) -> TableVerdict<PlaceReceipt> {
         let covered = &placement.coordinate;
-        match self.receipts.entry(ReceiptPosition::of(covered)) {
+        let current = self.generations.get(&covered.subject).copied().unwrap_or(0);
+        if placement.branch_generation < current {
+            return Err(ReceiptPlacementRefusal::StaleBranchGeneration {
+                current,
+                offered: placement.branch_generation,
+            });
+        }
+        let outcome = match self.receipts.entry(ReceiptPosition::of(covered)) {
             Entry::Vacant(empty) => {
-                empty.insert(LiveReceipt::of(covered, &placement.receipt));
+                empty.insert(LiveReceipt::of(
+                    covered,
+                    placement.branch_generation,
+                    &placement.receipt,
+                ));
                 Ok(ReceiptPlacement::Stored)
             }
             Entry::Occupied(held) if held.get().event_said == covered.event_said => {
@@ -80,11 +94,27 @@ impl InMemoryReceiptTable {
             Entry::Occupied(held) => Err(ReceiptPlacementRefusal::OtherEventRecorded {
                 recorded: held.get().event_said.clone(),
             }),
+        };
+        if outcome.is_ok() && placement.branch_generation > current {
+            self.generations
+                .insert(covered.subject.clone(), placement.branch_generation);
         }
+        outcome
     }
 
     fn supersede(&mut self, supersession: &SupersedeReceipt) -> TableVerdict<SupersedeReceipt> {
         let superseding = &supersession.coordinate;
+        let current = self
+            .generations
+            .get(&superseding.subject)
+            .copied()
+            .unwrap_or(0);
+        if supersession.branch_generation < current {
+            return Err(ReceiptSupersessionRefusal::StaleBranchGeneration {
+                current,
+                offered: supersession.branch_generation,
+            });
+        }
         let position = ReceiptPosition::of(superseding);
         let Some(held) = self.receipts.get_mut(&position) else {
             return Err(ReceiptSupersessionRefusal::NothingRecorded);
@@ -99,13 +129,29 @@ impl InMemoryReceiptTable {
                 recorded: held.event_said.clone(),
             });
         }
-        *held = LiveReceipt::of(superseding, &supersession.receipt);
-        self.discard_after(&position);
+        if supersession.branch_generation <= held.branch_generation {
+            return Err(ReceiptSupersessionRefusal::StaleBranchGeneration {
+                current: held.branch_generation,
+                offered: supersession.branch_generation,
+            });
+        }
+        *held = LiveReceipt::of(
+            superseding,
+            supersession.branch_generation,
+            &supersession.receipt,
+        );
+        self.generations.insert(
+            superseding.subject.clone(),
+            current.max(supersession.branch_generation),
+        );
+        self.discard_older_after(&position, supersession.branch_generation);
         Ok(ReceiptSupersession::Superseded)
     }
 
-    /// Discard the receipts of the positions that follow `position` in its KEL.
-    fn discard_after(&mut self, position: &ReceiptPosition) {
+    /// Discard receipts at positions following `position` that belong to a superseded branch
+    /// generation (`branch_generation < current_generation`), preserving live receipts already
+    /// stored on the superseding branch.
+    fn discard_older_after(&mut self, position: &ReceiptPosition, current_generation: u64) {
         let later = (
             Bound::Excluded(position),
             Bound::Included(&ReceiptPosition::last_of(&position.subject)),
@@ -113,6 +159,7 @@ impl InMemoryReceiptTable {
         let discarded: Vec<ReceiptPosition> = self
             .receipts
             .range::<ReceiptPosition, _>(later)
+            .filter(|(_later_position, live)| live.branch_generation < current_generation)
             .map(|(later_position, _)| later_position.clone())
             .collect();
         for later_position in &discarded {

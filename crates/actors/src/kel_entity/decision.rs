@@ -1,6 +1,6 @@
 //! The decision a key event log takes on one submitted event.
 
-use keri::{Disposition, EvidenceKind, KeyState, KeyStateSnapshot, Rejection};
+use keri::{Authority, Disposition, EvidenceKind, KeyState, KeyStateSnapshot, Rejection};
 use keri_events::KeriEvent;
 use mnesis::{Events, events};
 use selo_bombay::EscrowCause;
@@ -88,7 +88,7 @@ pub(super) fn admit_after(
             ReceiptStanding::Met,
         ),
         Err(rejection) => {
-            let shortfall = receipt_shortfall(rejection)?;
+            let shortfall = receipt_shortfall(prior, event, submission, rejection)?;
             // Every other check passed before the shortfall was reported, so the event's
             // effect on the key state is known without validating it again.
             let Some(next) = folded(prior.cloned(), event.frame().event()) else {
@@ -128,15 +128,84 @@ fn validated_state(
     }
 }
 
+/// Verify controller signatures before parking an out-of-order event in escrow so
+/// unauthenticated or junk-signed submissions can neither exhaust escrow quotas nor
+/// poison `(awaited, sn, SAID)` slots (`Sharp Edge #3`).
+fn verify_out_of_order_signatures(
+    prior: Option<&KeyStateSnapshot>,
+    event: &PreVerifiedEvent,
+    rejection: Rejection,
+) -> Result<Rejection, KelRejection> {
+    let body = event.frame().body();
+    let sigs = event.frame().controller_sigs();
+    match event.frame().event() {
+        KeriEvent::Rotation(rot) => {
+            Authority::new(rot.keys(), rot.threshold())
+                .verify(body, sigs)
+                .map_err(KelRejection::Refused)?;
+            Ok(rejection)
+        }
+        KeriEvent::DelegatedRotation(drt) => {
+            let rot = drt.rotation();
+            Authority::new(rot.keys(), rot.threshold())
+                .verify(body, sigs)
+                .map_err(KelRejection::Refused)?;
+            Ok(rejection)
+        }
+        KeriEvent::Interaction(_) => {
+            let Some(prior_state) = prior else {
+                return Err(KelRejection::Refused(rejection));
+            };
+            let view = prior_state.view();
+            Authority::new(view.keys(), view.threshold())
+                .verify(body, sigs)
+                .map_err(KelRejection::Refused)?;
+            Ok(rejection)
+        }
+        KeriEvent::Inception(_) | KeriEvent::DelegatedInception(_) => Ok(rejection),
+    }
+}
+
+/// Check witness admission before parking an unanchored delegation or out-of-order
+/// establishment event so non-designated throwaway events are refused immediately
+/// rather than consuming escrow quota (`Sharp Edge #3`).
+fn check_escrow_designation(
+    prior: Option<&KeyStateSnapshot>,
+    event: &PreVerifiedEvent,
+    submission: &SubmitKelEvent,
+) -> Result<(), KelRejection> {
+    if let Some(next) = folded(prior.cloned(), event.frame().event()) {
+        admit(
+            &next,
+            &submission.witness,
+            submission.admission,
+            ReceiptStanding::Met,
+        )?;
+    }
+    Ok(())
+}
+
 /// `rejection` when it reports only that too few witnesses receipted an otherwise valid
 /// event; any other rejection as the refusal it means for the submitter.
-fn receipt_shortfall(rejection: Rejection) -> Result<Rejection, KelRejection> {
-    let cause = match rejection.disposition() {
+fn receipt_shortfall(
+    prior: Option<&KeyStateSnapshot>,
+    event: &PreVerifiedEvent,
+    submission: &SubmitKelEvent,
+    rejection: Rejection,
+) -> Result<Rejection, KelRejection> {
+    let (cause, awaited) = match rejection.disposition() {
         Disposition::Awaiting(EvidenceKind::WitnessReceipts { .. }) => return Ok(rejection),
-        Disposition::Awaiting(EvidenceKind::PriorEvents { .. }) => EscrowCause::OutOfOrder,
-        Disposition::Awaiting(EvidenceKind::Signatures) => EscrowCause::PartialSignatures,
+        Disposition::Awaiting(EvidenceKind::PriorEvents { .. }) => {
+            let awaited = verify_out_of_order_signatures(prior, event, rejection)?;
+            check_escrow_designation(prior, event, submission)?;
+            (EscrowCause::OutOfOrder, awaited)
+        }
+        Disposition::Awaiting(EvidenceKind::Signatures) => {
+            (EscrowCause::PartialSignatures, rejection)
+        }
         Disposition::Awaiting(EvidenceKind::DelegationEvidence) => {
-            EscrowCause::UnanchoredDelegation
+            check_escrow_designation(prior, event, submission)?;
+            (EscrowCause::UnanchoredDelegation, rejection)
         }
         Disposition::Terminal
         | Disposition::Contested
@@ -160,8 +229,5 @@ fn receipt_shortfall(rejection: Rejection) -> Result<Rejection, KelRejection> {
             | EvidenceKind::TelAnchor { .. },
         ) => return Err(KelRejection::Refused(rejection)),
     };
-    Err(KelRejection::AwaitingEvidence {
-        cause,
-        awaited: rejection,
-    })
+    Err(KelRejection::AwaitingEvidence { cause, awaited })
 }

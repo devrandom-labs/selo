@@ -9,30 +9,45 @@ use selo_actors::{
     ReceiptPlacement, ReceiptPlacementRefusal, ReceiptRange, ReceiptSupersession,
     ReceiptSupersessionRefusal, RecordedReceipt, StoreFault, SupersedeReceipt,
 };
-use selo_core::{CesrFrame, EventSaid, SequenceNo};
+use selo_core::{CesrFrame, ControllerAid, EventSaid, SequenceNo};
 use serde::{Deserialize, Serialize};
 
 use crate::side_tables::{
-    SideTableFault, WriteHalt, commit, durable_write, position_key, read_record, read_stored,
-    refused_before_writing, settle_read, settle_write, written_record,
+    SideTableFault, WriteHalt, commit, durable_write, identifier_prefix, position_key, read_record,
+    read_stored, refused_before_writing, settle_read, settle_write, written_record,
 };
 
 /// The last position a key event log can have.
 const LAST_POSITION: SequenceNo = SequenceNo::new(u128::MAX);
+
+/// Prefix byte reserved for per-subject branch-generation metadata. Every Base64
+/// identifier begins with an ASCII character (`>= 0x2D`), so this keyspace prefix
+/// never collides with any receipt position key or position range scan.
+const GENERATION_PREFIX: u8 = 0;
+
+fn generation_key(subject: &ControllerAid) -> Vec<u8> {
+    [GENERATION_PREFIX]
+        .into_iter()
+        .chain(identifier_prefix(&subject.to_qb64()))
+        .collect()
+}
 
 /// The receipt a position holds, and the event it covers.
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct StoredReceipt {
     sn: SequenceNo,
+    #[serde(default)]
+    branch_generation: u64,
     event_said: EventSaid,
     receipt: CesrFrame,
 }
 
 impl StoredReceipt {
-    fn of(covered: &ReceiptCoordinate, receipt: &CesrFrame) -> Self {
+    fn of(covered: &ReceiptCoordinate, branch_generation: u64, receipt: &CesrFrame) -> Self {
         Self {
             sn: covered.sn,
+            branch_generation,
             event_said: covered.event_said.clone(),
             receipt: receipt.clone(),
         }
@@ -60,18 +75,45 @@ impl FjallReceiptStore {
     ) -> Result<ReceiptPlacement, WriteHalt<ReceiptPlacementRefusal>> {
         let covered = &placement.coordinate;
         let key = position_key(&covered.subject, covered.sn);
+        let gen_key = generation_key(&covered.subject);
         let mut writing = durable_write(&self.database);
+        let current_generation: u64 = read_record(&writing, &self.receipts, &gen_key)
+            .map_err(refused_before_writing)?
+            .unwrap_or(0);
+        if placement.branch_generation < current_generation {
+            return Err(WriteHalt::Refused(
+                ReceiptPlacementRefusal::StaleBranchGeneration {
+                    current: current_generation,
+                    offered: placement.branch_generation,
+                },
+            ));
+        }
         let held: Option<StoredReceipt> =
             read_record(&writing, &self.receipts, &key).map_err(refused_before_writing)?;
         match held {
             None => {
-                let record = written_record(&StoredReceipt::of(covered, &placement.receipt))
-                    .map_err(refused_before_writing)?;
+                let record = written_record(&StoredReceipt::of(
+                    covered,
+                    placement.branch_generation,
+                    &placement.receipt,
+                ))
+                .map_err(refused_before_writing)?;
                 writing.insert(&self.receipts, key, record);
+                if placement.branch_generation > current_generation {
+                    let encoded_gen = written_record(&placement.branch_generation)
+                        .map_err(refused_before_writing)?;
+                    writing.insert(&self.receipts, gen_key, encoded_gen);
+                }
                 commit(writing)?;
                 Ok(ReceiptPlacement::Stored)
             }
             Some(held) if held.event_said == covered.event_said => {
+                if placement.branch_generation > current_generation {
+                    let encoded_gen = written_record(&placement.branch_generation)
+                        .map_err(refused_before_writing)?;
+                    writing.insert(&self.receipts, gen_key, encoded_gen);
+                    commit(writing)?;
+                }
                 Ok(ReceiptPlacement::AlreadyStored {
                     receipt: held.receipt,
                 })
@@ -90,7 +132,19 @@ impl FjallReceiptStore {
     ) -> Result<ReceiptSupersession, WriteHalt<ReceiptSupersessionRefusal>> {
         let superseding = &supersession.coordinate;
         let key = position_key(&superseding.subject, superseding.sn);
+        let gen_key = generation_key(&superseding.subject);
         let mut writing = durable_write(&self.database);
+        let current_generation: u64 = read_record(&writing, &self.receipts, &gen_key)
+            .map_err(refused_before_writing)?
+            .unwrap_or(0);
+        if supersession.branch_generation < current_generation {
+            return Err(WriteHalt::Refused(
+                ReceiptSupersessionRefusal::StaleBranchGeneration {
+                    current: current_generation,
+                    offered: supersession.branch_generation,
+                },
+            ));
+        }
         let held: Option<StoredReceipt> =
             read_record(&writing, &self.receipts, &key).map_err(refused_before_writing)?;
         let Some(held) = held else {
@@ -110,18 +164,39 @@ impl FjallReceiptStore {
                 },
             ));
         }
-        let record = written_record(&StoredReceipt::of(superseding, &supersession.receipt))
-            .map_err(refused_before_writing)?;
+        if supersession.branch_generation <= held.branch_generation {
+            return Err(WriteHalt::Refused(
+                ReceiptSupersessionRefusal::StaleBranchGeneration {
+                    current: held.branch_generation,
+                    offered: supersession.branch_generation,
+                },
+            ));
+        }
+        let record = written_record(&StoredReceipt::of(
+            superseding,
+            supersession.branch_generation,
+            &supersession.receipt,
+        ))
+        .map_err(refused_before_writing)?;
+        let next_generation = current_generation.max(supersession.branch_generation);
+        let encoded_gen = written_record(&next_generation).map_err(refused_before_writing)?;
         let later = (
             Bound::Excluded(key.clone()),
             Bound::Included(position_key(&superseding.subject, LAST_POSITION)),
         );
-        let discarded = writing
-            .range(&self.receipts, later)
-            .map(|position| position.key().map_err(SideTableFault::Engine))
-            .collect::<Result<Vec<_>, _>>()
-            .map_err(refused_before_writing)?;
+        let mut discarded = Vec::new();
+        for position in writing.range(&self.receipts, later) {
+            let (entry_key, raw_value) = position
+                .into_inner()
+                .map_err(SideTableFault::Engine)
+                .map_err(refused_before_writing)?;
+            let stored: StoredReceipt = read_stored(&raw_value).map_err(refused_before_writing)?;
+            if stored.branch_generation < supersession.branch_generation {
+                discarded.push(entry_key);
+            }
+        }
         writing.insert(&self.receipts, key, record);
+        writing.insert(&self.receipts, gen_key, encoded_gen);
         for position in discarded {
             writing.remove(&self.receipts, position);
         }

@@ -27,6 +27,7 @@ pub enum KelSnapshotFault {
 #[derive(Serialize)]
 struct SnapshotView<'log> {
     records: &'log [CommittedKelRecord],
+    branch_generation: u64,
 }
 
 /// The committed records a snapshot holds.
@@ -34,6 +35,8 @@ struct SnapshotView<'log> {
 #[serde(deny_unknown_fields)]
 struct SnapshotRecord {
     records: Vec<CommittedKelRecord>,
+    #[serde(default)]
+    branch_generation: u64,
 }
 
 impl Serialize for KelAggregateState {
@@ -41,6 +44,7 @@ impl Serialize for KelAggregateState {
         match self.health() {
             KelLogHealth::Sound => SnapshotView {
                 records: self.records(),
+                branch_generation: self.branch_generation(),
             }
             .serialize(serializer),
             KelLogHealth::Corrupted => Err(ser::Error::custom(KelSnapshotFault::CorruptedLog)),
@@ -50,11 +54,13 @@ impl Serialize for KelAggregateState {
 
 impl<'de> Deserialize<'de> for KelAggregateState {
     fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
-        let restored = SnapshotRecord::deserialize(deserializer)?
+        let snapshot = SnapshotRecord::deserialize(deserializer)?;
+        let restored = snapshot
             .records
             .into_iter()
             .map(KelLedgerEvent::EventCommitted)
-            .fold(Self::initial(), |log, committed| log.apply(&committed));
+            .fold(Self::initial(), |log, committed| log.apply(&committed))
+            .with_branch_generation(snapshot.branch_generation);
         match restored.health() {
             KelLogHealth::Sound => Ok(restored),
             KelLogHealth::Corrupted => Err(de::Error::custom(KelSnapshotFault::UnfoldableRecords)),

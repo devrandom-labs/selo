@@ -41,10 +41,11 @@ fn other_refusal(reason: &impl std::fmt::Debug) -> ConformanceError {
     }
 }
 
-/// Place `receipt` for `event` and require `placement`.
-async fn places<Store: ReceiptStore>(
+/// Place `receipt` for `event` at `branch_generation` and require `placement`.
+async fn places_at<Store: ReceiptStore>(
     store: &mut Store,
     event: &ReceiptCoordinate,
+    branch_generation: u64,
     receipt: &CesrFrame,
     placement: ReceiptPlacement,
 ) -> Result<(), ConformanceError> {
@@ -52,6 +53,7 @@ async fn places<Store: ReceiptStore>(
         store,
         PlaceReceipt {
             coordinate: event.clone(),
+            branch_generation,
             receipt: receipt.clone(),
         },
     )
@@ -60,13 +62,40 @@ async fn places<Store: ReceiptStore>(
     Ok(())
 }
 
-/// Place `receipt` for `event` and require the position to have been empty.
+/// Place `receipt` for `event` at generation `0` and require `placement`.
+async fn places<Store: ReceiptStore>(
+    store: &mut Store,
+    event: &ReceiptCoordinate,
+    receipt: &CesrFrame,
+    placement: ReceiptPlacement,
+) -> Result<(), ConformanceError> {
+    places_at(store, event, 0, receipt, placement).await
+}
+
+/// Place `receipt` for `event` at generation `0` and require the position to have been empty.
 async fn stores<Store: ReceiptStore>(
     store: &mut Store,
     event: &ReceiptCoordinate,
     receipt: &CesrFrame,
 ) -> Result<(), ConformanceError> {
-    places(store, event, receipt, ReceiptPlacement::Stored).await
+    places_at(store, event, 0, receipt, ReceiptPlacement::Stored).await
+}
+
+/// Place `receipt` for `event` at `branch_generation` and require the position to have been empty.
+async fn stores_at<Store: ReceiptStore>(
+    store: &mut Store,
+    event: &ReceiptCoordinate,
+    branch_generation: u64,
+    receipt: &CesrFrame,
+) -> Result<(), ConformanceError> {
+    places_at(
+        store,
+        event,
+        branch_generation,
+        receipt,
+        ReceiptPlacement::Stored,
+    )
+    .await
 }
 
 /// Read the receipt of `event` and require `lookup`.
@@ -195,6 +224,7 @@ pub async fn second_event_at_a_position_is_refused<Store: ReceiptStore>(
     let first_receipt = frame(0xA1)?;
     let rival_placement = PlaceReceipt {
         coordinate: rival.clone(),
+        branch_generation: 0,
         receipt: frame(0xA2)?,
     };
     let first_seen_stands = ReceiptLookup::OtherEventRecorded {
@@ -265,6 +295,7 @@ pub async fn supersession_replaces_the_receipt_and_discards_later_positions<Stor
 
     let supersession = SupersedeReceipt {
         coordinate: superseding.clone(),
+        branch_generation: 1,
         superseded: superseded.event_said.clone(),
         receipt: superseding_receipt.clone(),
     };
@@ -297,6 +328,7 @@ pub async fn replayed_supersession_keeps_the_superseding_receipt<Store: ReceiptS
     let successor_receipt = frame(0xC2)?;
     let supersession = SupersedeReceipt {
         coordinate: superseding.clone(),
+        branch_generation: 1,
         superseded: superseded.event_said.clone(),
         receipt: superseding_receipt.clone(),
     };
@@ -310,7 +342,7 @@ pub async fn replayed_supersession_keeps_the_superseding_receipt<Store: ReceiptS
 
     stores(store, &superseded, &frame(0xA1)?).await?;
     supersedes(store, supersession, ReceiptSupersession::Superseded).await?;
-    stores(store, &successor, &successor_receipt).await?;
+    stores_at(store, &successor, 1, &successor_receipt).await?;
 
     supersedes(store, replay, kept_first).await?;
     holds_receipt(store, &superseding, &superseding_receipt).await?;
@@ -331,6 +363,7 @@ pub async fn supersession_of_an_empty_position_is_refused<Store: ReceiptStore>(
     let superseding = coordinate(ALICE, 1, 15)?;
     let supersession = SupersedeReceipt {
         coordinate: superseding.clone(),
+        branch_generation: 1,
         superseded: event_said(11)?,
         receipt: frame(0xC1)?,
     };
@@ -361,6 +394,7 @@ pub async fn supersession_naming_an_unrecorded_event_is_refused<Store: ReceiptSt
     let successor_receipt = frame(0xA2)?;
     let supersession = SupersedeReceipt {
         coordinate: coordinate(ALICE, 1, 15)?,
+        branch_generation: 1,
         superseded: event_said(19)?,
         receipt: frame(0xC1)?,
     };
@@ -463,4 +497,93 @@ pub async fn positions_order_numerically_up_to_the_largest_sequence_number<Store
 
     ranges(store, window(u128::MAX), stored[7..].to_vec()).await?;
     ranges(store, window(0), stored).await
+}
+
+/// A delayed receipt from a superseded branch generation cannot populate a later position
+/// vacated by a superseding recovery (`Sharp Edge #1` orphaned-receipt race).
+///
+/// # Errors
+/// Returns the [`ConformanceError`] of the first operation that did not settle as required.
+///
+/// # Panics
+/// Panics, showing both values, when an operation completes with another value than the
+/// one the law requires.
+pub async fn stale_branch_generation_is_refused_on_vacated_later_position<Store: ReceiptStore>(
+    store: &mut Store,
+) -> Result<(), ConformanceError> {
+    let superseded = coordinate(ALICE, 1, 11)?;
+    let superseding = coordinate(ALICE, 1, 15)?;
+    let delayed_old_branch = coordinate(ALICE, 2, 12)?;
+
+    stores(store, &superseded, &frame(0xA1)?).await?;
+    supersedes(
+        store,
+        SupersedeReceipt {
+            coordinate: superseding,
+            branch_generation: 1,
+            superseded: superseded.event_said,
+            receipt: frame(0xC1)?,
+        },
+        ReceiptSupersession::Superseded,
+    )
+    .await?;
+
+    let refused = rejected(
+        store,
+        PlaceReceipt {
+            coordinate: delayed_old_branch.clone(),
+            branch_generation: 0,
+            receipt: frame(0xA2)?,
+        },
+    )
+    .await?;
+    let ReceiptPlacementRefusal::StaleBranchGeneration { current, offered } = refused.reason else {
+        return Err(other_refusal(&refused.reason));
+    };
+    assert_eq!((current, offered), (1, 0));
+    holds(store, &delayed_old_branch, ReceiptLookup::Absent).await
+}
+
+/// A delayed supersession landing after a successor on the same superseding branch was
+/// already receipted preserves that newer-branch successor while discarding older-branch
+/// receipts (`Sharp Edge #1` lost-receipt race).
+///
+/// # Errors
+/// Returns the [`ConformanceError`] of the first operation that did not settle as required.
+///
+/// # Panics
+/// Panics, showing both values, when an operation completes with another value than the
+/// one the law requires.
+pub async fn delayed_supersession_preserves_newer_branch_receipts_at_later_positions<
+    Store: ReceiptStore,
+>(
+    store: &mut Store,
+) -> Result<(), ConformanceError> {
+    let superseded = coordinate(ALICE, 1, 11)?;
+    let superseding = coordinate(ALICE, 1, 15)?;
+    let live_new_branch = coordinate(ALICE, 2, 16)?;
+    let obsolete_old_branch = coordinate(ALICE, 3, 13)?;
+    let live_receipt = frame(0xD2)?;
+    let superseding_receipt = frame(0xC1)?;
+
+    stores(store, &superseded, &frame(0xA1)?).await?;
+    stores(store, &obsolete_old_branch, &frame(0xA3)?).await?;
+    // The new branch (generation 1) receipts sn = 2 before sn = 1's supersession lands.
+    stores_at(store, &live_new_branch, 1, &live_receipt).await?;
+
+    supersedes(
+        store,
+        SupersedeReceipt {
+            coordinate: superseding.clone(),
+            branch_generation: 1,
+            superseded: superseded.event_said,
+            receipt: superseding_receipt.clone(),
+        },
+        ReceiptSupersession::Superseded,
+    )
+    .await?;
+
+    holds_receipt(store, &superseding, &superseding_receipt).await?;
+    holds_receipt(store, &live_new_branch, &live_receipt).await?;
+    holds(store, &obsolete_old_branch, ReceiptLookup::Absent).await
 }

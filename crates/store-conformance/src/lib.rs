@@ -69,6 +69,8 @@ macro_rules! receipt_store_laws {
             supersession_naming_an_unrecorded_event_is_refused,
             range_is_ascending_bounded_and_scoped_to_its_subject,
             positions_order_numerically_up_to_the_largest_sequence_number,
+            stale_branch_generation_is_refused_on_vacated_later_position,
+            delayed_supersession_preserves_newer_branch_receipts_at_later_positions,
         }
     };
 }

@@ -363,6 +363,7 @@ async fn receipt_kept_first_for_an_event_is_the_one_every_submission_is_answered
         &mut host.receipts.clone(),
         PlaceReceipt {
             coordinate: coordinate_of(&log.subject, 0, &log.icp),
+            branch_generation: 0,
             receipt: kept_first.clone(),
         },
     )
@@ -918,6 +919,7 @@ async fn receipt_already_replaced_for_the_event_is_the_one_it_is_answered_with()
         &mut host.receipts.clone(),
         PlaceReceipt {
             coordinate: coordinate_of(&log.subject, 0, &log.icp),
+            branch_generation: 0,
             receipt: replaced_first.clone(),
         },
     )

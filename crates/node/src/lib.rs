@@ -22,7 +22,7 @@ pub use fjall_escrow::FjallEscrowStore;
 pub use fjall_receipts::FjallReceiptStore;
 pub use fjall_relay::FjallRelayQueue;
 pub use hub::{
-    HubNodeConfig, HubShutdown, HubShutdownError, HubStartupError, LocalHubNode, MeshedHubNode,
+    HubLifecycle, HubNodeConfig, HubShutdownError, HubStartupError, LocalHubNode, MeshedHubNode,
     RoutingMode, start_local_hub, start_meshed_hub,
 };
 pub use registrar::RegistrarRoleConfig;

@@ -58,6 +58,12 @@ fn reaches(held: usize, limit: NonZeroU32) -> bool {
     u32::try_from(held).map_or(true, |held| held >= limit.get())
 }
 
+/// Cap on [`EscrowCause::UnanchoredDelegation`] entries parked under one awaited controller,
+/// reserving at least half of `per_controller` for the controller's own out-of-order events.
+fn unanchored_delegation_cap(per_controller: NonZeroU32) -> NonZeroU32 {
+    NonZeroU32::new(per_controller.get() / 2).unwrap_or(NonZeroU32::MIN)
+}
+
 /// The escrow of one witness, held in the memory of the actor that runs this table.
 #[derive(Debug)]
 pub struct InMemoryEscrowTable {
@@ -95,6 +101,18 @@ impl InMemoryEscrowTable {
             return Err(EscrowParkRefusal::ControllerQuotaExceeded {
                 limit: self.limits.per_controller,
             });
+        }
+        if parking.event.cause == EscrowCause::UnanchoredDelegation {
+            let cap = unanchored_delegation_cap(self.limits.per_controller);
+            let delegated_count = under_controller.map_or(0, |under| {
+                under
+                    .values()
+                    .filter(|record| record.cause == EscrowCause::UnanchoredDelegation)
+                    .count()
+            });
+            if reaches(delegated_count, cap) {
+                return Err(EscrowParkRefusal::ControllerQuotaExceeded { limit: cap });
+            }
         }
         if reaches(self.parked_in_all(), self.limits.total) {
             return Err(EscrowParkRefusal::EscrowFull {

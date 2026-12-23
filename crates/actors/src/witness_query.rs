@@ -17,6 +17,7 @@ use selo_bombay::{
     RangeCompleteness, WitnessRefusal,
 };
 use selo_core::SequenceNo;
+use selo_verify::{VerificationPolicy, VerifiedKel, Verifier};
 
 use crate::backend_call::asked;
 use crate::kel_commit_gate::ReadKelLog;
@@ -253,6 +254,123 @@ impl QueryTicketCounter {
 
 type QuerySettled = Outcome<QueryKelRange, Infallible>;
 type WitnessQueryEvent = EventLayer<QuerySettled, User<MailAddr, WitnessRangeRequest>>;
+
+/// Multi-witness quorum [`ResolveControllerKeyState`] resolver (`Sharp Edge #4`).
+///
+/// Queries every configured witness reader, verifies each returned KEL stream's signatures
+/// and witness receipt threshold (`toad`) with [`selo_verify::Verifier`], selects the
+/// highest verified sequence number across the pool (never allowing a lagging or removed
+/// witness to pin stale pre-rotation keys), and refuses fail-closed if two witnesses serve
+/// conflicting quorum-verified histories at the same sequence number.
+#[derive(Clone, Debug)]
+pub struct WitnessQuorumKeyStates<Reader> {
+    witnesses: Vec<Reader>,
+}
+
+impl<Reader> WitnessQuorumKeyStates<Reader> {
+    /// Resolve controller key states across `witnesses`.
+    #[must_use]
+    pub const fn new(witnesses: Vec<Reader>) -> Self {
+        Self { witnesses }
+    }
+}
+
+fn verify_quorum_kel(log: &KelAggregateState) -> Result<VerifiedKel, StoreFault> {
+    if log.health() == KelLogHealth::Corrupted || log.is_empty() {
+        return Err(StoreFault::new(io::Error::other(
+            "witness returned empty or corrupted KEL",
+        )));
+    }
+    let mut stream = Vec::new();
+    for record in log.records() {
+        stream.extend_from_slice(record.frame.as_bytes());
+    }
+    Verifier::new(VerificationPolicy::standard())
+        .verify_kel_stream(&stream)
+        .map_err(StoreFault::new)
+}
+
+fn histories_conflict(left: &VerifiedKel, right: &VerifiedKel) -> bool {
+    let common_head = left.state().sn().value().min(right.state().sn().value());
+    (0..=common_head).any(|sn| {
+        left.event_at(sn)
+            .map(selo_verify::VerifiedEvent::coordinate)
+            != right
+                .event_at(sn)
+                .map(selo_verify::VerifiedEvent::coordinate)
+    })
+}
+
+impl<Reader> Service<ResolveControllerKeyState, StoreFault> for WitnessQuorumKeyStates<Reader>
+where
+    Reader: Service<ReadKelLog, Infallible> + Clone + 'static,
+{
+    type Runner = Self;
+
+    fn prepare(&mut self) -> Self {
+        self.clone()
+    }
+
+    async fn run(
+        mut resolver: Self,
+        operation: ResolveControllerKeyState,
+    ) -> Outcome<ResolveControllerKeyState, StoreFault> {
+        let mut freshest: Option<VerifiedKel> = None;
+        let mut last_fault: Option<StoreFault> = None;
+
+        for reader in &mut resolver.witnesses {
+            let outcome = asked(
+                reader,
+                ReadKelLog {
+                    subject: operation.controller.clone(),
+                },
+            )
+            .await;
+            let log = match outcome {
+                Outcome::Completed(log) => log,
+                Outcome::Rejected { reason, .. } => {
+                    last_fault = Some(StoreFault::new(reason));
+                    continue;
+                }
+                Outcome::Uncertain { reason, .. } => match reason {},
+            };
+            let verified = match verify_quorum_kel(&log) {
+                Ok(kel) => kel,
+                Err(fault) => {
+                    last_fault = Some(fault);
+                    continue;
+                }
+            };
+            if let Some(best) = &freshest {
+                if histories_conflict(best, &verified) {
+                    return Outcome::Rejected {
+                        operation,
+                        reason: StoreFault::new(io::Error::other(
+                            "conflicting quorum-verified KEL histories across witness pool",
+                        )),
+                    };
+                }
+                if verified.state().sn().value() > best.state().sn().value() {
+                    freshest = Some(verified);
+                }
+            } else {
+                freshest = Some(verified);
+            }
+        }
+
+        match freshest {
+            Some(kel) => Outcome::Completed(keri::KeyStateSnapshot::from(&kel.state())),
+            None => Outcome::Uncertain {
+                operation,
+                reason: last_fault.unwrap_or_else(|| {
+                    StoreFault::new(io::Error::other(
+                        "no witness in pool returned a quorum-verified KEL",
+                    ))
+                }),
+            },
+        }
+    }
+}
 
 /// Runs bounded concurrent read-only KEL range queries for [`crate::WitnessIngress`].
 #[derive(Debug)]

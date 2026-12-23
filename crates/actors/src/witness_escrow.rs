@@ -6,7 +6,7 @@
 //! controller, and [`TopicReceiptAnnouncer`] publishes [`WitnessReceipted`] strictly after
 //! the receipt is durably kept in [`crate::ReceiptStore`].
 
-use std::collections::VecDeque;
+use std::collections::{BTreeSet, VecDeque};
 use std::sync::Arc;
 
 use bombay::actors::external::{Outcome, Service};
@@ -18,12 +18,15 @@ use selo_core::{ControllerAid, EventSaid, InfraNodeAid, SequenceNo};
 use crate::backend_call::asked;
 use crate::escrow_store::{EvictExpired, ReadParked, ReleaseParked};
 use crate::kel_commit_gate::KelCommitRefusal;
-use crate::kel_entity::parse_key_event;
+use crate::kel_entity::{KelRejection, parse_key_event};
 use crate::store_fault::StoreFault;
 use crate::store_instant::StoreInstant;
 use crate::witness_receipting::{
     WitnessKelEvent, WitnessTicket, WitnessedKelEvent, WitnessingRefusal, WitnessingUncertainty,
 };
+
+/// Maximum distinct controllers cascaded through one causal escrow drain pass.
+const MAX_CASCADE_CONTROLLERS: usize = 16;
 
 /// Announce that this witness durably persisted its receipt for a committed key event.
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -122,19 +125,27 @@ impl OwnedItem for SweepExpiredEscrow {
     type Prerequisite = Never;
 }
 
-/// Drains parked escrows causally when an awaited controller commits, and sweeps expired entries.
+/// Drains parked escrows causally when an awaited controller commits, announces
+/// [`WitnessReceipted`] for every newly receipted event, cascades to unblock child
+/// dependents (bounded per pass), and sweeps expired entries.
 #[derive(Clone, Debug)]
-pub struct EscrowDrainer<Escrow, Witness> {
+pub struct EscrowDrainer<Escrow, Witness, Announcer> {
     /// Escrow store holding parked events.
     pub escrow: Escrow,
     /// Witnessing backend re-processing newly unblocked events.
     pub witness: Witness,
+    /// This witness's infrastructure identifier stamped on published notices.
+    pub witness_aid: InfraNodeAid,
+    /// Publishes [`WitnessReceipted`] notices for events newly receipted from escrow.
+    pub receipt_announcements: Announcer,
 }
 
-impl<Escrow, Witness> Service<SweepExpiredEscrow, StoreFault> for EscrowDrainer<Escrow, Witness>
+impl<Escrow, Witness, Announcer> Service<SweepExpiredEscrow, StoreFault>
+    for EscrowDrainer<Escrow, Witness, Announcer>
 where
     Escrow: Service<EvictExpired, StoreFault> + Clone + 'static,
     Witness: Clone + Send + 'static,
+    Announcer: Clone + Send + 'static,
 {
     type Runner = Self;
 
@@ -154,10 +165,60 @@ where
     }
 }
 
-impl<Escrow, Witness> Service<WakeEscrowedForAid, StoreFault> for EscrowDrainer<Escrow, Witness>
+const fn is_terminal_event_rejection(rejection: &KelRejection) -> bool {
+    matches!(
+        rejection,
+        KelRejection::Duplicity { .. }
+            | KelRejection::RecoveryOutranked { .. }
+            | KelRejection::Frame(_)
+            | KelRejection::Inadmissible(_)
+            | KelRejection::OtherSubject { .. }
+            | KelRejection::Refused(_)
+            | KelRejection::Unauthenticated(_)
+            | KelRejection::Contest(_)
+            | KelRejection::NotDesignated
+    )
+}
+
+impl<Escrow, Witness, Announcer> EscrowDrainer<Escrow, Witness, Announcer>
+where
+    Announcer: Service<AnnounceWitnessReceipt, StoreFault> + Clone + 'static,
+{
+    async fn announce_and_cascade(
+        &mut self,
+        frame: &selo_core::CesrFrame,
+        visited: &mut BTreeSet<ControllerAid>,
+        queue: &mut VecDeque<ControllerAid>,
+    ) {
+        let Ok(parsed) = parse_key_event(frame) else {
+            return;
+        };
+        let Ok(subject) = ControllerAid::new(parsed.subject_aid().clone()) else {
+            return;
+        };
+        let notice = WitnessReceipted::new(
+            subject.clone(),
+            SequenceNo::from(parsed.sequence_no()),
+            EventSaid::new(parsed.event_said().clone()),
+            self.witness_aid.clone(),
+        );
+        let _announced = asked(
+            &mut self.receipt_announcements,
+            AnnounceWitnessReceipt { notice },
+        )
+        .await;
+        if visited.len() < MAX_CASCADE_CONTROLLERS && visited.insert(subject.clone()) {
+            queue.push_back(subject);
+        }
+    }
+}
+
+impl<Escrow, Witness, Announcer> Service<WakeEscrowedForAid, StoreFault>
+    for EscrowDrainer<Escrow, Witness, Announcer>
 where
     Escrow: Service<ReadParked, StoreFault> + Service<ReleaseParked, StoreFault> + Clone + 'static,
     Witness: Service<WitnessKelEvent, WitnessingUncertainty> + Clone + 'static,
+    Announcer: Service<AnnounceWitnessReceipt, StoreFault> + Clone + 'static,
 {
     type Runner = Self;
 
@@ -169,51 +230,62 @@ where
         mut drainer: Self,
         operation: WakeEscrowedForAid,
     ) -> Outcome<WakeEscrowedForAid, StoreFault> {
-        let parked = match asked(
-            &mut drainer.escrow,
-            ReadParked {
-                awaited: operation.awaited.clone(),
-            },
-        )
-        .await
-        {
-            Outcome::Completed(list) => list.events,
-            Outcome::Rejected { reason, .. } => return Outcome::Rejected { operation, reason },
-            Outcome::Uncertain { reason, .. } => return Outcome::Uncertain { operation, reason },
-        };
-
+        let mut queue = VecDeque::from([operation.awaited.clone()]);
+        let mut visited = BTreeSet::from([operation.awaited.clone()]);
         let mut report = EscrowWakeReport::default();
-        for (index, event) in parked.into_iter().enumerate() {
-            let resubmit = WitnessKelEvent {
-                ticket: WitnessTicket::new(u64::try_from(index).unwrap_or(u64::MAX)),
-                frame: event.frame,
-                received_at: operation.now,
+        let mut next_ticket: u64 = 0;
+
+        while let Some(awaited) = queue.pop_front() {
+            let parked = match asked(&mut drainer.escrow, ReadParked { awaited }).await {
+                Outcome::Completed(list) => list.events,
+                Outcome::Rejected { reason, .. } => return Outcome::Rejected { operation, reason },
+                Outcome::Uncertain { reason, .. } => {
+                    return Outcome::Uncertain { operation, reason };
+                }
             };
-            match asked(&mut drainer.witness, resubmit).await {
-                Outcome::Completed(WitnessedKelEvent {
-                    ack: WitnessAck::Receipted { .. },
-                    ..
-                }) => {
-                    let _released =
-                        asked(&mut drainer.escrow, ReleaseParked { slot: event.slot }).await;
-                    report.receipted = report.receipted.saturating_add(1);
-                }
-                Outcome::Rejected {
-                    reason: WitnessingRefusal::Commit(KelCommitRefusal::Rejected(_)),
-                    ..
-                } => {
-                    // Terminally invalid or superseded/duplicitous parked frame: release slot.
-                    let _released =
-                        asked(&mut drainer.escrow, ReleaseParked { slot: event.slot }).await;
-                    report.discarded = report.discarded.saturating_add(1);
-                }
-                Outcome::Completed(WitnessedKelEvent {
-                    ack: WitnessAck::Escrowed { .. },
-                    ..
-                })
-                | Outcome::Rejected { .. }
-                | Outcome::Uncertain { .. } => {
-                    report.still_parked = report.still_parked.saturating_add(1);
+
+            for event in parked {
+                let ticket = WitnessTicket::new(next_ticket);
+                next_ticket = next_ticket.checked_add(1).unwrap_or(next_ticket);
+                let frame = event.frame;
+                let resubmit = WitnessKelEvent {
+                    ticket,
+                    frame: frame.clone(),
+                    received_at: operation.now,
+                };
+                match asked(&mut drainer.witness, resubmit).await {
+                    Outcome::Completed(WitnessedKelEvent {
+                        ack: WitnessAck::Receipted { .. },
+                        ..
+                    }) => {
+                        let _released =
+                            asked(&mut drainer.escrow, ReleaseParked { slot: event.slot }).await;
+                        report.receipted =
+                            report.receipted.checked_add(1).unwrap_or(report.receipted);
+                        drainer
+                            .announce_and_cascade(&frame, &mut visited, &mut queue)
+                            .await;
+                    }
+                    Outcome::Rejected {
+                        reason: WitnessingRefusal::Commit(KelCommitRefusal::Rejected(ref rej)),
+                        ..
+                    } if is_terminal_event_rejection(rej) => {
+                        let _released =
+                            asked(&mut drainer.escrow, ReleaseParked { slot: event.slot }).await;
+                        report.discarded =
+                            report.discarded.checked_add(1).unwrap_or(report.discarded);
+                    }
+                    Outcome::Completed(WitnessedKelEvent {
+                        ack: WitnessAck::Escrowed { .. },
+                        ..
+                    })
+                    | Outcome::Rejected { .. }
+                    | Outcome::Uncertain { .. } => {
+                        report.still_parked = report
+                            .still_parked
+                            .checked_add(1)
+                            .unwrap_or(report.still_parked);
+                    }
                 }
             }
         }

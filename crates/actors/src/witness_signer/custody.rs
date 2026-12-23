@@ -80,6 +80,7 @@ where
             .map_err(WitnessSigningRefusal::Framing)?;
         Ok(SignedWitnessReceipt {
             coordinate: proof.coordinate().clone(),
+            branch_generation: proof.branch_generation(),
             receipt,
         })
     }

@@ -272,6 +272,7 @@ where
     ) -> Result<CesrFrame, Unsettled> {
         let placement = PlaceReceipt {
             coordinate: signed.coordinate,
+            branch_generation: signed.branch_generation,
             receipt: signed.receipt.clone(),
         };
         match asked(&mut self.receipts, placement).await {
@@ -281,6 +282,16 @@ where
                 operation,
                 reason: ReceiptPlacementRefusal::OtherEventRecorded { recorded },
             } => self.supersede(operation, recorded, frame).await,
+            Outcome::Rejected {
+                operation,
+                reason: reason @ ReceiptPlacementRefusal::StaleBranchGeneration { .. },
+            } => {
+                // The log advanced to a newer supersession branch while this receipt was in
+                // flight: re-check the log so a superseded submitter receives the authoritative
+                // duplicity/invalid-event refusal instead of an opaque unavailability error.
+                let _still_held = self.commit(&operation.coordinate.subject, frame).await?;
+                Err(refused(WitnessingRefusal::Receipt(reason)))
+            }
             Outcome::Rejected { reason, .. } => Err(refused(WitnessingRefusal::Receipt(reason))),
             Outcome::Uncertain { reason, .. } => {
                 Err(uncertain(WitnessingUncertainty::Receipt(reason)))
@@ -299,7 +310,7 @@ where
         recorded: EventSaid,
         frame: &CesrFrame,
     ) -> Result<CesrFrame, Unsettled> {
-        let Committing::Committed(_still_held) =
+        let Committing::Committed(still_held) =
             self.commit(&placement.coordinate.subject, frame).await?
         else {
             return Err(refused(WitnessingRefusal::Receipt(
@@ -308,6 +319,7 @@ where
         };
         let supersession = SupersedeReceipt {
             coordinate: placement.coordinate,
+            branch_generation: still_held.branch_generation(),
             superseded: recorded,
             receipt: placement.receipt.clone(),
         };

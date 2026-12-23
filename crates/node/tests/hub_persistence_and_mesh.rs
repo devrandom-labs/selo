@@ -470,7 +470,7 @@ async fn fjall_sync_all_hub_restart_preserves_kel_receipts_handles_allowlists_an
         within(reopened.witness_ingress().submit(fixture.conflicting_sn1)).await??;
     assert!(conflict_answer.is_err());
 
-    within(reopened.shutdown()).await??;
+    Box::pin(within(reopened.shutdown())).await??;
     Ok(())
 }
 

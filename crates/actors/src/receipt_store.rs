@@ -24,11 +24,14 @@ pub struct ReceiptCoordinate {
     pub event_said: EventSaid,
 }
 
-/// Keep `receipt` as the live receipt of its position, unless the position already holds one.
+/// Keep `receipt` as the live receipt of its position, unless the position already holds one
+/// or the subject has moved to a newer supersession branch generation.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct PlaceReceipt {
     /// The event the receipt covers.
     pub coordinate: ReceiptCoordinate,
+    /// Supersession branch generation at which the event was proved committed.
+    pub branch_generation: u64,
     /// The witness's signed receipt.
     pub receipt: CesrFrame,
 }
@@ -53,6 +56,14 @@ pub enum ReceiptPlacementRefusal {
     OtherEventRecorded {
         /// The event the position's receipt covers.
         recorded: EventSaid,
+    },
+    /// The subject's KEL has advanced to a newer supersession branch generation.
+    #[error("receipt branch generation {offered} is behind current generation {current}")]
+    StaleBranchGeneration {
+        /// Current supersession branch generation recorded for the subject.
+        current: u64,
+        /// Stale branch generation carried by the delayed receipt.
+        offered: u64,
     },
     /// The backend failed before placing anything.
     #[error("the receipt store failed before placing the receipt")]
@@ -80,6 +91,8 @@ impl OwnedItem for PlaceReceipt {
 pub struct SupersedeReceipt {
     /// The superseding event.
     pub coordinate: ReceiptCoordinate,
+    /// Supersession branch generation of the superseding recovery.
+    pub branch_generation: u64,
     /// The event it supersedes at the same position.
     pub superseded: EventSaid,
     /// The witness's signed receipt of the superseding event.
@@ -110,6 +123,14 @@ pub enum ReceiptSupersessionRefusal {
     OtherEventRecorded {
         /// The event the position's receipt covers.
         recorded: EventSaid,
+    },
+    /// The subject's KEL has advanced past `offered` to a newer supersession generation.
+    #[error("supersession branch generation {offered} is behind current generation {current}")]
+    StaleBranchGeneration {
+        /// Current supersession branch generation recorded for the subject.
+        current: u64,
+        /// Stale branch generation carried by the delayed supersession.
+        offered: u64,
     },
     /// The backend failed before superseding anything.
     #[error("the receipt store failed before superseding the receipt")]

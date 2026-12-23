@@ -107,7 +107,8 @@ pub use witness_escrow::{
 pub use witness_ingress::{WitnessClock, WitnessIngress};
 pub use witness_query::{
     KelRangeAnswer, KelRangeSettlement, KelReadKeyStates, QueryKelRange, QueryTicket,
-    WitnessKelQuery, WitnessQueryWorker, WitnessRangeRequest, paginate_committed_log,
+    WitnessKelQuery, WitnessQueryWorker, WitnessQuorumKeyStates, WitnessRangeRequest,
+    paginate_committed_log,
 };
 pub use witness_receipting::{
     WitnessKelEvent, WitnessReceipting, WitnessTicket, WitnessedKelEvent, WitnessingRefusal,

@@ -7,6 +7,7 @@
 //! to publish onto the live mTLS Zenoh mesh as soon as the topic publisher is attached.
 
 use std::future::{Future, ready};
+use std::io;
 use std::sync::Arc;
 
 use bombay::actors::external::{Outcome, Service};
@@ -202,7 +203,14 @@ impl<Id: MeshIdentity + 'static> Service<AnnounceWitnessReceipt, StoreFault>
     ) -> Outcome<AnnounceWitnessReceipt, StoreFault> {
         let publisher = match announcer.slot.current().await {
             Ok(Some(publisher)) => publisher,
-            Ok(None) => return Outcome::Completed(()),
+            Ok(None) => {
+                return Outcome::Uncertain {
+                    operation,
+                    reason: StoreFault::new(io::Error::other(
+                        "witness receipt topic publisher not attached",
+                    )),
+                };
+            }
             Err(err) => {
                 return Outcome::Uncertain {
                     operation,
@@ -254,7 +262,14 @@ impl<Id: MeshIdentity + 'static> Service<AnnounceWake, StoreFault> for DeferredW
     async fn run(announcer: Self, operation: AnnounceWake) -> Outcome<AnnounceWake, StoreFault> {
         let publisher = match announcer.slot.current().await {
             Ok(Some(publisher)) => publisher,
-            Ok(None) => return Outcome::Completed(()),
+            Ok(None) => {
+                return Outcome::Uncertain {
+                    operation,
+                    reason: StoreFault::new(io::Error::other(
+                        "relay wake topic publisher not attached",
+                    )),
+                };
+            }
             Err(err) => {
                 return Outcome::Uncertain {
                     operation,

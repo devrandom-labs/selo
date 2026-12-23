@@ -185,7 +185,7 @@ pub struct EscrowSweepActor {
     clock: WitnessClock,
     activity: SweepActivity,
     counters: EscrowSweepCounters,
-    pending_reply: Option<Reply<EscrowSweepCounters>>,
+    pending_replies: Vec<Reply<EscrowSweepCounters>>,
 }
 
 impl EscrowSweepActor {
@@ -200,7 +200,7 @@ impl EscrowSweepActor {
                 evicted_events: 0,
                 failed_sweeps: 0,
             },
-            pending_reply: None,
+            pending_replies: Vec::new(),
         }
     }
 
@@ -208,6 +208,14 @@ impl EscrowSweepActor {
     #[must_use]
     pub fn periodic(clock: WitnessClock, interval: Duration) -> Periodic<Self> {
         Periodic::new(Self::new(clock), interval, Self::on_tick)
+    }
+
+    fn reply_all(&mut self) -> EscrowSweepActions {
+        let mut actions = Actions::cont();
+        for reply in self.pending_replies.drain(..) {
+            actions = actions.with_send(reply.respond(self.counters));
+        }
+        actions
     }
 
     fn start_sweep(&mut self) -> EscrowSweepActions {
@@ -220,11 +228,10 @@ impl EscrowSweepActor {
                 Actions::cont().with_send(AsyncRequest::new(EvictExpired { now }))
             }
             Err(_clock_fault) => {
-                self.counters.failed_sweeps = self.counters.failed_sweeps.saturating_add(1);
-                match self.pending_reply.take() {
-                    Some(reply) => Actions::cont().with_send(reply.respond(self.counters)),
-                    None => Actions::cont(),
+                if let Some(bumped) = self.counters.failed_sweeps.checked_add(1) {
+                    self.counters.failed_sweeps = bumped;
                 }
+                self.reply_all()
             }
         }
     }
@@ -261,36 +268,30 @@ impl Behavior for EscrowSweepActor {
                     Actions::cont().with_send(reply.respond(self.counters))
                 }
                 EscrowSweepCommand::SweepNow(reply) => {
-                    if self.activity == SweepActivity::Running {
-                        if let Some(previous) = self.pending_reply.replace(reply) {
-                            Actions::cont().with_send(previous.respond(self.counters))
-                        } else {
-                            Actions::cont()
-                        }
-                    } else {
-                        self.pending_reply = Some(reply);
-                        self.start_sweep()
-                    }
+                    self.pending_replies.push(reply);
+                    self.start_sweep()
                 }
             },
             EventLayer::Owned(outcome) => {
                 self.activity = SweepActivity::Idle;
                 match outcome {
                     Outcome::Completed(eviction) => {
-                        self.counters.completed_sweeps =
-                            self.counters.completed_sweeps.saturating_add(1);
-                        let evicted = u64::try_from(eviction.evicted).unwrap_or(u64::MAX);
-                        self.counters.evicted_events =
-                            self.counters.evicted_events.saturating_add(evicted);
+                        if let Some(bumped) = self.counters.completed_sweeps.checked_add(1) {
+                            self.counters.completed_sweeps = bumped;
+                        }
+                        if let Ok(evicted) = u64::try_from(eviction.evicted)
+                            && let Some(bumped) = self.counters.evicted_events.checked_add(evicted)
+                        {
+                            self.counters.evicted_events = bumped;
+                        }
                     }
                     Outcome::Rejected { .. } | Outcome::Uncertain { .. } => {
-                        self.counters.failed_sweeps = self.counters.failed_sweeps.saturating_add(1);
+                        if let Some(bumped) = self.counters.failed_sweeps.checked_add(1) {
+                            self.counters.failed_sweeps = bumped;
+                        }
                     }
                 }
-                match self.pending_reply.take() {
-                    Some(reply) => Actions::cont().with_send(reply.respond(self.counters)),
-                    None => Actions::cont(),
-                }
+                self.reply_all()
             }
         })
     }
@@ -304,6 +305,7 @@ pub type FjallWitnessService<Logs, Signer, Announcer> = PublishingWitnessReceipt
     EscrowDrainer<
         FjallEscrowStore,
         WitnessReceipting<KelCommitGate<Logs>, Signer, FjallReceiptStore, FjallEscrowStore>,
+        Announcer,
     >,
 >;
 
@@ -332,6 +334,8 @@ where
     let escrow_wake = EscrowDrainer {
         escrow,
         witness: inner.clone(),
+        witness_aid: config.witness_aid.clone(),
+        receipt_announcements: receipt_announcements.clone(),
     };
     PublishingWitnessReceipting {
         inner,
