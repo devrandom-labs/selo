@@ -192,7 +192,16 @@
             commonArgs
             // {
               inherit cargoArtifacts;
-              cargoClippyExtraArgs = "--workspace --all-targets -- --deny warnings";
+              cargoClippyExtraArgs = "--workspace --all-targets --all-features -- --deny warnings";
+            }
+          );
+          selo-postgres-test = craneLib.cargoTest (
+            commonArgs
+            // {
+              inherit cargoArtifacts;
+              pnameSuffix = "-postgres-test";
+              nativeBuildInputs = (commonArgs.nativeBuildInputs or [ ]) ++ [ pkgs.postgresql ];
+              cargoTestExtraArgs = "-p selo-node --features postgres --test postgres_store_conformance";
             }
           );
           selo-doc = craneLib.cargoDoc (

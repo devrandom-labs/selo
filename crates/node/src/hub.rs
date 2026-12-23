@@ -21,7 +21,10 @@ use bombay::prelude::{
     ActorExt, ActorRef, App, LocalCallError, ShutdownError, StartupError, StopHandle,
     StopOnShutdown, VirtualActors, VirtualActorsSpec,
 };
-use bombay::remote::{MeshControl, MeshIdentity, RemoteActor, TopicPublisher, TopicSubscriberGate};
+use bombay::remote::{
+    MeshControl, MeshIdentity, RemoteActor, TopicPublisher, TopicReplayCapacity,
+    TopicSubscriberGate,
+};
 use mnesis_fjall::FjallStore;
 use selo_actors::{
     BadaDirectoryEntity, DeviceMailboxActor, DuplicityEntity, FailSafeOwnershipResolver,
@@ -791,8 +794,9 @@ where
     };
 
     let topic_setup = async {
-        let gated = TopicPublisherConfig::standard()
-            .with_subscriber_gate(TopicSubscriberGate::verified_no_replay());
+        let gated = TopicPublisherConfig::standard().with_subscriber_gate(
+            TopicSubscriberGate::verified_with_replay(TopicReplayCapacity::STANDARD),
+        );
         let receipt_actor = ActorName::try_from(Box::<str>::from("selo-witness-receipted"))
             .map_err(HubStartupError::ActorName)?;
         let wake_actor = ActorName::try_from(Box::<str>::from("selo-relay-wake"))

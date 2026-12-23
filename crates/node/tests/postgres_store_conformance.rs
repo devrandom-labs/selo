@@ -94,10 +94,12 @@ impl TempPostgresServer {
     }
 
     fn boot() -> Result<Self, Box<dyn Error>> {
-        // Keep the Unix socket path short under /tmp so macOS's 104-byte sun_path limit holds.
+        // Keep the Unix socket path short under /tmp on macOS (104-byte sun_path limit),
+        // falling back to the sandbox TMPDIR when /tmp is read-only.
         let root = tempfile::Builder::new()
-            .prefix("selo-pg-")
-            .tempdir_in("/tmp")?;
+            .prefix("spg-")
+            .tempdir_in("/tmp")
+            .or_else(|_err| tempfile::Builder::new().prefix("spg-").tempdir())?;
         let data_dir = root.path().join("data");
         let socket_dir = root.path().join("sock");
         std::fs::create_dir_all(&socket_dir)?;
@@ -744,5 +746,28 @@ async fn postgres_hub_persists_kel_receipts_handles_and_mailboxes_across_restart
     assert_eq!(fetched.items()[0].envelope_said, envelope.envelope_said);
 
     hub_2.shutdown().await?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn unmigrated_side_tables_fail_closed_at_startup() -> TestOutcome {
+    let server = TempPostgresServer::acquire()?;
+    let (_db_name, pool) = server.create_isolated_database().await?;
+    // Migrate mnesis.* ONLY, intentionally omitting selo.* side tables.
+    mnesis_postgres::PostgresStore::migrate(&pool).await?;
+    let err = PostgresNodeDurability::from_pool(pool.clone())
+        .await
+        .err()
+        .ok_or("expected from_pool to fail closed when selo.* side tables are absent")?;
+    assert!(
+        matches!(
+            err,
+            selo_node::postgres::PostgresStorageFault::SideTables(
+                PostgresSideTableFault::CorruptRow { .. }
+            )
+        ),
+        "unexpected error for unmigrated side tables: {err:?}"
+    );
+    pool.close().await;
     Ok(())
 }

@@ -139,6 +139,16 @@ where
     }
 }
 
+/// Begin a read-write transaction explicitly pinned to `READ COMMITTED` so concurrent
+/// `FOR UPDATE` row locks never see stale `REPEATABLE READ` snapshots during pruning.
+pub(crate) async fn begin_read_committed(
+    pool: &PgPool,
+) -> Result<Transaction<'_, Postgres>, PostgresSideTableFault> {
+    Ok(pool
+        .begin_with("BEGIN ISOLATION LEVEL READ COMMITTED READ WRITE")
+        .await?)
+}
+
 /// Fail-closed check matching `mnesis-postgres`: refuses commits whenever PostgreSQL
 /// disables `fsync`, `full_page_writes`, or `synchronous_commit` without weakening
 /// stronger modes (`remote_write`, `remote_apply`).
@@ -300,6 +310,46 @@ impl PostgresSideTables {
         Ok(())
     }
 
+    /// Verify PostgreSQL durability settings and confirm every required `selo.*`
+    /// side table and singleton row exists before runtime startup.
+    ///
+    /// # Errors
+    /// Returns [`PostgresSideTableFault`] if durability is weakened or the `selo.*`
+    /// schema has not been migrated.
+    pub async fn validate(pool: &PgPool) -> Result<(), PostgresSideTableFault> {
+        let mut conn = pool.acquire().await?;
+        validate_durability(&mut conn).await?;
+        let tables_present: bool = sqlx::query_scalar(
+            "SELECT \
+             pg_catalog.to_regclass('selo.receipt_generations') IS NOT NULL AND \
+             pg_catalog.to_regclass('selo.receipts') IS NOT NULL AND \
+             pg_catalog.to_regclass('selo.escrow_meta') IS NOT NULL AND \
+             pg_catalog.to_regclass('selo.escrow') IS NOT NULL AND \
+             pg_catalog.to_regclass('selo.relay_mailboxes') IS NOT NULL AND \
+             pg_catalog.to_regclass('selo.relay_senders') IS NOT NULL AND \
+             pg_catalog.to_regclass('selo.relay_envelopes') IS NOT NULL",
+        )
+        .fetch_one(&mut *conn)
+        .await?;
+        if !tables_present {
+            return Err(PostgresSideTableFault::CorruptRow {
+                detail: String::from(
+                    "selo side-table schema is not migrated; run PostgresSideTables::migrate first",
+                ),
+            });
+        }
+        let escrow_seeded: bool =
+            sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM selo.escrow_meta WHERE singleton = 1)")
+                .fetch_one(&mut *conn)
+                .await?;
+        if !escrow_seeded {
+            return Err(PostgresSideTableFault::CorruptRow {
+                detail: String::from("selo.escrow_meta singleton row is missing"),
+            });
+        }
+        Ok(())
+    }
+
     /// Wrap an already-migrated PostgreSQL pool.
     #[must_use]
     pub const fn new(pool: PgPool) -> Self {
@@ -354,11 +404,9 @@ impl PostgresNodeDurability {
     ///
     /// # Errors
     /// Returns [`PostgresStorageFault`] if `pool` has fewer than 2 connections, durability
-    /// validation fails, or schema validation fails.
+    /// validation fails, or either `mnesis.*` or `selo.*` schema validation fails.
     pub async fn from_pool(pool: PgPool) -> Result<Self, PostgresStorageFault> {
-        let mut conn = pool.acquire().await.map_err(PostgresSideTableFault::Sqlx)?;
-        validate_durability(&mut conn).await?;
-        drop(conn);
+        PostgresSideTables::validate(&pool).await?;
         let events = PostgresStore::from_pool(pool.clone())
             .await
             .map_err(Box::new)?;

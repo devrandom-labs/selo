@@ -13,8 +13,9 @@ use selo_core::{EventSaid, SequenceNo};
 use sqlx::{PgPool, Postgres, Transaction};
 
 use super::{
-    PgWriteHalt, PostgresSideTableFault, commit_durable, parse_cesr_frame, parse_u64_be,
-    parse_u128_be, pg_refused_before_commit, settle_pg_read, settle_pg_write, u64_be, u128_be,
+    PgWriteHalt, PostgresSideTableFault, begin_read_committed, commit_durable, parse_cesr_frame,
+    parse_u64_be, parse_u128_be, pg_refused_before_commit, settle_pg_read, settle_pg_write, u64_be,
+    u128_be,
 };
 
 #[derive(sqlx::FromRow)]
@@ -121,11 +122,9 @@ impl PostgresReceiptStore {
         let sn_bytes = u128_be(covered.sn.value());
         let record_gen_bytes = u64_be(placement.branch_generation);
 
-        let mut tx = self
-            .pool
-            .begin()
+        let mut tx = begin_read_committed(&self.pool)
             .await
-            .map_err(|err| pg_refused_before_commit(PostgresSideTableFault::Sqlx(err)))?;
+            .map_err(pg_refused_before_commit)?;
         let current_generation = lock_subject_generation(&mut tx, &subject)
             .await
             .map_err(pg_refused_before_commit)?;
@@ -214,11 +213,9 @@ impl PostgresReceiptStore {
         let sn_bytes = u128_be(superseding.sn.value());
         let offered_gen_bytes = u64_be(supersession.branch_generation);
 
-        let mut tx = self
-            .pool
-            .begin()
+        let mut tx = begin_read_committed(&self.pool)
             .await
-            .map_err(|err| pg_refused_before_commit(PostgresSideTableFault::Sqlx(err)))?;
+            .map_err(pg_refused_before_commit)?;
         let current_generation = lock_subject_generation(&mut tx, &subject)
             .await
             .map_err(pg_refused_before_commit)?;

@@ -20,8 +20,8 @@ use selo_bombay::{
 use sqlx::{PgPool, Postgres, Transaction};
 
 use super::{
-    PgWriteHalt, PostgresSideTableFault, commit_durable, parse_u64_be, pg_refused_before_commit,
-    settle_pg_read, settle_pg_write, u64_be,
+    PgWriteHalt, PostgresSideTableFault, begin_read_committed, commit_durable, parse_u64_be,
+    pg_refused_before_commit, settle_pg_read, settle_pg_write, u64_be,
 };
 
 const CLASS_OWNER: i16 = 0;
@@ -319,11 +319,9 @@ impl PostgresRelayQueue {
         let sender_aid = envelope.sender_aid.to_qb64();
         let class_code = encode_sender_class(enqueue.sender_class);
 
-        let mut tx = self
-            .pool
-            .begin()
+        let mut tx = begin_read_committed(&self.pool)
             .await
-            .map_err(|err| pg_refused_before_commit(PostgresSideTableFault::Sqlx(err)))?;
+            .map_err(pg_refused_before_commit)?;
         let mailbox = lock_mailbox(&mut tx, &recipient)
             .await
             .map_err(pg_refused_before_commit)?;
@@ -445,11 +443,9 @@ impl PostgresRelayQueue {
             acked_through: ack.through,
         };
 
-        let mut tx = self
-            .pool
-            .begin()
+        let mut tx = begin_read_committed(&self.pool)
             .await
-            .map_err(|err| pg_refused_before_commit(PostgresSideTableFault::Sqlx(err)))?;
+            .map_err(pg_refused_before_commit)?;
         let counts = lock_mailbox(&mut tx, &recipient)
             .await
             .map_err(pg_refused_before_commit)?;

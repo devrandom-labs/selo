@@ -14,8 +14,8 @@ use selo_core::{ControllerAid, EventSaid, SequenceNo};
 use sqlx::{PgPool, Postgres, Transaction};
 
 use super::{
-    PgWriteHalt, PostgresSideTableFault, commit_durable, parse_cesr_frame, parse_u128_be,
-    pg_refused_before_commit, settle_pg_read, settle_pg_write, u64_be, u128_be,
+    PgWriteHalt, PostgresSideTableFault, begin_read_committed, commit_durable, parse_cesr_frame,
+    parse_u128_be, pg_refused_before_commit, settle_pg_read, settle_pg_write, u64_be, u128_be,
 };
 
 const CAUSE_OUT_OF_ORDER: i16 = 0;
@@ -105,11 +105,9 @@ impl PostgresEscrowStore {
         let sn_bytes = u128_be(slot.sn.value());
         let said = slot.event_said.to_qb64();
 
-        let mut tx = self
-            .pool
-            .begin()
+        let mut tx = begin_read_committed(&self.pool)
             .await
-            .map_err(|err| pg_refused_before_commit(PostgresSideTableFault::Sqlx(err)))?;
+            .map_err(pg_refused_before_commit)?;
         let in_all = lock_escrow_count(&mut tx)
             .await
             .map_err(pg_refused_before_commit)?;
@@ -247,11 +245,9 @@ impl PostgresEscrowStore {
         let sn_bytes = u128_be(release.slot.sn.value());
         let said = release.slot.event_said.to_qb64();
 
-        let mut tx = self
-            .pool
-            .begin()
+        let mut tx = begin_read_committed(&self.pool)
             .await
-            .map_err(|err| pg_refused_before_commit(PostgresSideTableFault::Sqlx(err)))?;
+            .map_err(pg_refused_before_commit)?;
         let in_all = lock_escrow_count(&mut tx)
             .await
             .map_err(pg_refused_before_commit)?;
@@ -289,11 +285,9 @@ impl PostgresEscrowStore {
             return Ok(EscrowEviction { evicted: 0 });
         };
         let cutoff_bytes = u64_be(cutoff_millis);
-        let mut tx = self
-            .pool
-            .begin()
+        let mut tx = begin_read_committed(&self.pool)
             .await
-            .map_err(|err| pg_refused_before_commit(PostgresSideTableFault::Sqlx(err)))?;
+            .map_err(pg_refused_before_commit)?;
         let in_all = lock_escrow_count(&mut tx)
             .await
             .map_err(pg_refused_before_commit)?;
