@@ -9,6 +9,7 @@ members = [
     "crates/store-conformance",
     "crates/node",
     "crates/push",
+    "crates/gateway",
     "tools/mutants-gate",
 ]
 exclude = [

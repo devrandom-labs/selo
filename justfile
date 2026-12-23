@@ -15,6 +15,7 @@ local-gate:
     ! cargo tree -p selo-actors --edges normal,build | grep -E "axum|fjall|mnesis-postgres|sqlx|kms"
     ! cargo tree -p selo-node | grep -E "axum"
     ! cargo tree -p selo-push --edges normal,build | grep -E "axum|fjall|mnesis-fjall|mnesis-postgres|sqlx"
+    ! cargo tree -p selo-gateway --edges normal,build | grep -E "fjall|mnesis-fjall|mnesis-postgres|sqlx"
 
 # Full Nix CI gate.
 gate:
