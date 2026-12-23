@@ -183,13 +183,19 @@ fn refused(settled: Settled) -> Result<Refused, Box<dyn Error>> {
     }
 }
 
-fn held_as_unanchored(reason: &KelCommitRefusal, expected: &DelegationError) -> bool {
+/// Whether `reason` holds a delegated event until `delegator` commits its seal.
+fn held_as_unanchored(
+    reason: &KelCommitRefusal,
+    expected: &DelegationError,
+    delegator: &ControllerAid,
+) -> bool {
     matches!(
         reason,
-        KelCommitRefusal::Rejected(KelRejection::AwaitingEvidence {
+        KelCommitRefusal::AwaitingEvidence {
             cause: EscrowCause::UnanchoredDelegation,
+            released_by,
             awaited: Rejection::Delegation(awaited),
-        }) if awaited == expected
+        } if awaited == expected && released_by == delegator
     )
 }
 
@@ -419,6 +425,39 @@ async fn delegated_inception_is_committed_on_the_seal_in_the_delegators_hosted_l
 }
 
 #[tokio::test]
+async fn event_past_the_next_sequence_number_waits_on_its_own_identifiers_next_commit()
+-> TestOutcome {
+    let witness = witness_key(40)?;
+    let log = incepted(&witness)?;
+    let early = interaction(&log.ixn, &log.subject, 2, vec![])?;
+    let early_frame = signed_frame(&early, &controller_key(1)?, &[])?;
+    let app = started_on(&Store::new(InMemoryStore::new())).await?;
+    let mut gate = designated(&app, &witness);
+    proved(commit(&mut gate, &log.subject, &log.icp_frame).await?)?;
+
+    let refusal = refused(commit(&mut gate, &log.subject, &early_frame).await?)?;
+
+    assert!(
+        matches!(
+            &refusal.reason,
+            KelCommitRefusal::AwaitingEvidence {
+                cause: EscrowCause::OutOfOrder,
+                released_by,
+                awaited: Rejection::OutOfOrder {
+                    expected: 1,
+                    actual: 2
+                },
+            } if *released_by == log.subject
+        ),
+        "sequence number 2 cannot follow 0, and the gate answered {:?}",
+        refusal.reason
+    );
+    assert_eq!(refusal.operation.frame, early_frame);
+    within(app.shutdown()).await??;
+    Ok(())
+}
+
+#[tokio::test]
 async fn delegated_inception_waits_while_the_witness_holds_nothing_of_its_delegator() -> TestOutcome
 {
     let witness = witness_key(40)?;
@@ -429,7 +468,11 @@ async fn delegated_inception_waits_while_the_witness_holds_nothing_of_its_delega
     let refusal = refused(commit(&mut gate, &held.delegate, &held.dip_frame).await?)?;
 
     assert!(
-        held_as_unanchored(&refusal.reason, &DelegationError::EvidenceRequired),
+        held_as_unanchored(
+            &refusal.reason,
+            &DelegationError::EvidenceRequired,
+            &held.delegator
+        ),
         "the witness holds no log of the delegator, and the gate answered {:?}",
         refusal.reason
     );
@@ -448,12 +491,52 @@ async fn delegated_inception_waits_while_the_delegators_hosted_log_holds_no_seal
     let refusal = refused(commit(&mut gate, &held.delegate, &held.dip_frame).await?)?;
 
     assert!(
-        held_as_unanchored(&refusal.reason, &DelegationError::SealNotFound),
+        held_as_unanchored(
+            &refusal.reason,
+            &DelegationError::SealNotFound,
+            &held.delegator
+        ),
         "the delegator has sealed nothing, and the gate answered {:?}",
         refusal.reason
     );
     let hosted = within(app.entity::<KelEntity, _>(held.delegate.clone()).state()).await??;
     assert!(hosted.is_empty());
+    within(app.shutdown()).await??;
+    Ok(())
+}
+
+#[tokio::test]
+async fn delegated_identifiers_event_past_the_next_sequence_number_waits_on_its_own_commit()
+-> TestOutcome {
+    let witness = witness_key(40)?;
+    let held = delegation(&witness)?;
+    let sealing = held.sealing(&held.delegator_icp, 1, &held.dip, 0)?;
+    let skipped = interaction(&held.dip, &held.delegate, 1, vec![])?;
+    let early = interaction(&skipped, &held.delegate, 2, vec![])?;
+    let early_frame = signed_frame(&early, &controller_key(1)?, &[])?;
+    let app = started_on(&Store::new(InMemoryStore::new())).await?;
+    let mut gate = designated(&app, &witness);
+    proved(commit(&mut gate, &held.delegator, &held.delegator_icp_frame).await?)?;
+    proved(commit(&mut gate, &held.delegator, &sealing).await?)?;
+    proved(commit(&mut gate, &held.delegate, &held.dip_frame).await?)?;
+
+    let refusal = refused(commit(&mut gate, &held.delegate, &early_frame).await?)?;
+
+    assert!(
+        matches!(
+            &refusal.reason,
+            KelCommitRefusal::AwaitingEvidence {
+                cause: EscrowCause::OutOfOrder,
+                released_by,
+                awaited: Rejection::OutOfOrder {
+                    expected: 1,
+                    actual: 2
+                },
+            } if *released_by == held.delegate
+        ),
+        "the delegate's own next event releases it, and the gate answered {:?}",
+        refusal.reason
+    );
     within(app.shutdown()).await??;
     Ok(())
 }
@@ -500,7 +583,11 @@ async fn delegated_rotation_is_committed_on_the_delegator_its_committed_log_name
     let proof = proved(commit(&mut gate, &held.delegate, &drt_frame).await?)?;
 
     assert!(
-        held_as_unanchored(&unsealed.reason, &DelegationError::SealNotFound),
+        held_as_unanchored(
+            &unsealed.reason,
+            &DelegationError::SealNotFound,
+            &held.delegator
+        ),
         "the delegator had not yet sealed the rotation, and the gate answered {:?}",
         unsealed.reason
     );

@@ -18,7 +18,9 @@ mod tests;
 use bombay::actors::external::{Outcome, Service};
 use bombay::behavior::{Never, OwnedItem};
 use bombay::durable::Decision;
+use keri::Rejection;
 use keri_events::KeriEvent;
+use selo_bombay::EscrowCause;
 use selo_core::{CesrFrame, ControllerAid, InfraNodeAid, PreVerifiedEvent};
 
 pub use self::hosted_logs::{HostedKelLogs, KelDecision, KelDecisionFault, KelReadFault};
@@ -51,6 +53,17 @@ pub enum KelCommitRefusal {
     /// The log of the event's identifier decided against it.
     #[error("the key event log decided against the event")]
     Rejected(#[source] KelRejection),
+    /// The log holds the event back: it may commit once missing evidence arrives.
+    #[error("the event waits on {cause:?}, which a commit of {released_by} may resolve")]
+    AwaitingEvidence {
+        /// What the event waits on.
+        cause: EscrowCause,
+        /// The identifier whose next commit may bring the evidence.
+        released_by: ControllerAid,
+        /// The validation failure the evidence would cure.
+        #[source]
+        awaited: Rejection,
+    },
     /// The witness's log of the event's delegator cannot be read for the delegator's seal.
     #[error("the delegator's key event log cannot be read for its seal")]
     DelegatorLog(#[source] KelRejection),
@@ -107,6 +120,26 @@ fn awaits_delegator(event: &PreVerifiedEvent) -> bool {
         event.frame().event(),
         KeriEvent::DelegatedInception(_) | KeriEvent::DelegatedRotation(_)
     )
+}
+
+/// What the log's `rejection` of `event` means for whoever submitted it.
+///
+/// An event held for evidence names the identifier whose next commit may bring it: the
+/// delegator for a seal, and otherwise the event's own identifier.
+fn refusal_of(rejection: KelRejection, event: &PreVerifiedEvent) -> KelCommitRefusal {
+    match rejection {
+        KelRejection::AwaitingEvidence { cause, awaited } => {
+            let delegator = event
+                .delegator()
+                .filter(|_named| cause == EscrowCause::UnanchoredDelegation);
+            KelCommitRefusal::AwaitingEvidence {
+                cause,
+                released_by: delegator.unwrap_or_else(|| event.subject()).clone(),
+                awaited,
+            }
+        }
+        decided => KelCommitRefusal::Rejected(decided),
+    }
 }
 
 /// The witness a gate commits for, and which events that witness commits.
@@ -179,9 +212,7 @@ impl<Logs: HostedKelLogs> KelCommitGate<Logs> {
                     Unsettled::Uncertain(KelCommitUncertainty::CommitNotObserved(unheld))
                 })
             }
-            Decision::Rejected(rejection) => {
-                Err(Unsettled::Refused(KelCommitRefusal::Rejected(rejection)))
-            }
+            Decision::Rejected(rejection) => Err(Unsettled::Refused(refusal_of(rejection, &event))),
         }
     }
 
