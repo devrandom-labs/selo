@@ -24,11 +24,12 @@ use keri::{
     DiscoveryError, DiscoveryVerdict, ExchangeError, KeyStateSnapshot, KramAcceptance, KramAuth,
     KramError, KramPolicy, KramTransaction, KramWindows, Rejection, ReplyVersion, UtcTimestamp,
 };
+use keri_codec::error::{CodecError, DeserializeError};
 use keri_codec::{Deserialize, InceptionBuilder, JsonLimits};
-use keri_events::{KeriEvent, ProtocolGenusVersion, Said, SigningThreshold};
+use keri_events::{Identifier, KeriEvent, ProtocolGenusVersion, Said, SigningThreshold};
 use selo_verify::{
-    ReplyEvidence, RequestFramingError, TimelinessEvidence, VerificationPolicy, VerifiedKel,
-    Verifier, VerifyError,
+    EndpointRoleStanding, ReplyEvidence, RequestFramingError, TimelinessEvidence,
+    VerificationPolicy, VerifiedKel, Verifier, VerifyError,
 };
 use serde_json::Value;
 
@@ -1125,6 +1126,254 @@ fn request_carrying_two_signer_groups_names_no_single_signer() -> TestOutcome {
             ))
         ),
         "{outcome:?}"
+    );
+    Ok(())
+}
+
+/// A single-key identifier, its key and its verified log.
+struct Authorizer {
+    key: ControllerKey,
+    prefix: Said<'static>,
+    kel: VerifiedKel,
+}
+
+impl Authorizer {
+    fn incept(seed_byte: u8) -> Result<Self, Box<dyn std::error::Error>> {
+        let key = ed25519_key(seed_byte)?;
+        let icp = inception(&key, &ed25519_key(seed_byte.wrapping_add(1))?)?;
+        let kel = genus_1().verify_kel_stream(&sign_frame(&icp, &key)?)?;
+        Ok(Self {
+            key,
+            prefix: icp.said().clone(),
+            kel,
+        })
+    }
+
+    fn identifier(&self) -> Identifier<'static> {
+        Identifier::SelfAddressing(self.prefix.clone())
+    }
+
+    /// `body` signed by this identifier's key as its inception.
+    fn signed(&self, body: &[u8]) -> Result<Vec<u8>, Box<dyn std::error::Error>> {
+        let group = SigningEstablishment {
+            prefix: &self.prefix,
+            sn: 0,
+            said: &self.prefix,
+            keys: &[&self.key],
+        }
+        .group(body)?;
+        signed_by_groups(body, &[group])
+    }
+
+    fn evidence(&self) -> ReplyEvidence<'_> {
+        ReplyEvidence {
+            historical_signer: Some(self.kel.snapshot()),
+            ..no_evidence()
+        }
+    }
+}
+
+const ADD_ROLE: &str = "/end/role/add";
+const CUT_ROLE: &str = "/end/role/cut";
+const MAILBOX_ROLE: &str = "mailbox";
+const END_ADD_DATETIME: &str = "2026-10-01T00:00:01.000000+00:00";
+
+/// KERI 1.0 reply on `route` in which `controller` names `endpoint` in `role`.
+struct EndpointRoleReply<'t> {
+    route: &'t str,
+    controller: &'t Authorizer,
+    role: &'t str,
+    endpoint: &'t Authorizer,
+}
+
+impl EndpointRoleReply<'_> {
+    fn body(&self) -> Result<Vec<u8>, Box<dyn std::error::Error>> {
+        let (route, role) = (self.route, self.role);
+        let controller = self.controller.prefix.to_qb64();
+        let endpoint = self.endpoint.prefix.to_qb64();
+        sealed_body(|size, said| {
+            Ok(format!(
+                r#"{{"v":"KERI10JSON{size:06x}_","t":"rpy","d":"{said}","dt":"{END_ADD_DATETIME}","r":"{route}","a":{{"cid":"{controller}","role":"{role}","eid":"{endpoint}"}}}}"#
+            ))
+        })
+    }
+}
+
+#[test]
+fn endpoint_role_reply_states_who_authorized_whom_in_which_role_and_when() -> TestOutcome {
+    let controller = Authorizer::incept(0x71)?;
+    let endpoint = Authorizer::incept(0x73)?;
+    let body = EndpointRoleReply {
+        route: ADD_ROLE,
+        controller: &controller,
+        role: MAILBOX_ROLE,
+        endpoint: &endpoint,
+    }
+    .body()?;
+
+    let authorization =
+        genus_1().judge_endpoint_role_reply(&controller.signed(&body)?, controller.evidence())?;
+
+    assert_eq!(authorization.controller(), &controller.identifier());
+    assert_eq!(authorization.endpoint(), &endpoint.identifier());
+    assert_eq!(authorization.role(), MAILBOX_ROLE);
+    assert_eq!(authorization.standing(), EndpointRoleStanding::Authorized);
+    assert_eq!(
+        authorization.version(),
+        ReplyVersion {
+            establishment_sn: 0,
+            utc_nanos: END_ADD_UTC_NANOS,
+        }
+    );
+    Ok(())
+}
+
+#[test]
+fn endpoint_role_cut_reply_states_the_authorization_withdrawn() -> TestOutcome {
+    let controller = Authorizer::incept(0x71)?;
+    let endpoint = Authorizer::incept(0x73)?;
+    let body = EndpointRoleReply {
+        route: CUT_ROLE,
+        controller: &controller,
+        role: MAILBOX_ROLE,
+        endpoint: &endpoint,
+    }
+    .body()?;
+
+    let authorization =
+        genus_1().judge_endpoint_role_reply(&controller.signed(&body)?, controller.evidence())?;
+
+    assert_eq!(authorization.controller(), &controller.identifier());
+    assert_eq!(authorization.endpoint(), &endpoint.identifier());
+    assert_eq!(authorization.standing(), EndpointRoleStanding::Withdrawn);
+    Ok(())
+}
+
+#[test]
+fn endpoint_role_reply_signed_by_the_endpoint_it_names_is_refused() -> TestOutcome {
+    let controller = Authorizer::incept(0x71)?;
+    let endpoint = Authorizer::incept(0x73)?;
+    let body = EndpointRoleReply {
+        route: ADD_ROLE,
+        controller: &controller,
+        role: MAILBOX_ROLE,
+        endpoint: &endpoint,
+    }
+    .body()?;
+
+    let outcome =
+        genus_1().judge_endpoint_role_reply(&endpoint.signed(&body)?, endpoint.evidence());
+
+    assert!(
+        matches!(
+            outcome,
+            Err(VerifyError::Discovery(DiscoveryError::WrongSigner))
+        ),
+        "{outcome:?}"
+    );
+    Ok(())
+}
+
+#[test]
+fn endpoint_role_reply_awaits_its_controllers_state_and_is_stale_once_accepted() -> TestOutcome {
+    let controller = Authorizer::incept(0x71)?;
+    let endpoint = Authorizer::incept(0x73)?;
+    let body = EndpointRoleReply {
+        route: ADD_ROLE,
+        controller: &controller,
+        role: MAILBOX_ROLE,
+        endpoint: &endpoint,
+    }
+    .body()?;
+    let signed = controller.signed(&body)?;
+    let accepted = ReplyVersion {
+        establishment_sn: 0,
+        utc_nanos: END_ADD_UTC_NANOS,
+    };
+    let after = |previous: ReplyVersion| {
+        genus_1().judge_endpoint_role_reply(
+            &signed,
+            ReplyEvidence {
+                previous: Some(previous),
+                ..controller.evidence()
+            },
+        )
+    };
+
+    let awaiting = genus_1().judge_endpoint_role_reply(&signed, no_evidence());
+    let replayed = after(accepted);
+    let newer = after(ReplyVersion {
+        utc_nanos: END_ADD_UTC_NANOS - 1,
+        ..accepted
+    })?;
+
+    assert!(
+        matches!(
+            awaiting,
+            Err(VerifyError::Discovery(DiscoveryError::MissingSignerState))
+        ),
+        "{awaiting:?}"
+    );
+    assert!(
+        matches!(replayed, Err(VerifyError::Discovery(DiscoveryError::Stale))),
+        "{replayed:?}"
+    );
+    assert_eq!(newer.version(), accepted);
+    Ok(())
+}
+
+#[test]
+fn reply_on_another_discovery_route_is_no_endpoint_role_authorization() -> TestOutcome {
+    let state = signer_state(&KERI10_ROWS, "rpy_end_add")?;
+
+    for case in ["rpy_loc_scheme", "rpy_ksn", "rpy_oobi_untrusted"] {
+        let outcome = genus_1().judge_endpoint_role_reply(
+            field(&KERI10_ROWS, case, "signed")?.as_bytes(),
+            ReplyEvidence {
+                historical_signer: Some(&state),
+                accepted_subject: Some(&state),
+                previous: None,
+            },
+        );
+        assert!(
+            matches!(
+                outcome,
+                Err(VerifyError::Discovery(DiscoveryError::UnsupportedRoute))
+            ),
+            "{case}: {outcome:?}"
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn endpoint_role_reply_naming_no_role_is_refused_as_malformed() -> TestOutcome {
+    let controller = Authorizer::incept(0x71)?;
+    let endpoint = Authorizer::incept(0x73)?;
+    let body = EndpointRoleReply {
+        route: ADD_ROLE,
+        controller: &controller,
+        role: "",
+        endpoint: &endpoint,
+    }
+    .body()?;
+
+    let outcome =
+        genus_1().judge_endpoint_role_reply(&controller.signed(&body)?, controller.evidence());
+
+    let Err(VerifyError::EndpointRoleWire(source)) = outcome else {
+        return Err(format!("a reply naming no role answered {outcome:?}").into());
+    };
+    assert!(
+        matches!(
+            *source,
+            CodecError::Deserialize(DeserializeError::NonCanonical {
+                offset: 0,
+                expected: "nonempty endpoint role",
+                found: Some(b'{'),
+            })
+        ),
+        "{source:?}"
     );
     Ok(())
 }

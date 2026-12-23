@@ -1,11 +1,16 @@
 //! Signed routed messages (`qry`, `rpy`): BADA discovery judgment and KRAM
 //! request timeliness over one bounded, exactly-framed message.
 
+use alloc::boxed::Box;
+use alloc::string::String;
+
 use keri::{
-    AuthenticatedLogsQuery, DiscoveryJudge, DiscoveryVerdict, KeyState, KeyStateSnapshot,
-    KramAcceptance, KramPolicy, KramRequest, KramTransaction, ReplyVersion, UtcTimestamp,
+    AuthenticatedLogsQuery, DiscoveryError, DiscoveryJudge, DiscoveryVerdict, KeyState,
+    KeyStateSnapshot, KramAcceptance, KramPolicy, KramRequest, KramTransaction, ReplyVersion,
+    UtcTimestamp,
 };
-use keri_codec::{RoutedMessage, TransferableReceipt};
+use keri_codec::{DiscoveryClaim, RoutedMessage, TransferableReceipt};
+use keri_events::Identifier;
 
 use crate::VerificationPolicy;
 use crate::error::{RequestFramingError, VerifyError};
@@ -87,21 +92,117 @@ fn signed_as_current_establishment(
     }
 }
 
-pub(crate) fn judge_reply(
-    policy: VerificationPolicy,
-    signed_reply: &[u8],
+fn judge_parsed_reply(
+    message: &RoutedMessage<'_>,
     evidence: ReplyEvidence<'_>,
 ) -> Result<DiscoveryVerdict, VerifyError> {
-    let message = parse_single_routed(policy, signed_reply)?;
     let historical_signer = evidence.historical_signer.map(KeyStateSnapshot::view);
     let accepted_subject = evidence.accepted_subject.map(KeyStateSnapshot::view);
     DiscoveryJudge::reply(
-        &message,
+        message,
         historical_signer.as_ref(),
         accepted_subject.as_ref(),
         evidence.previous,
     )
     .map_err(VerifyError::Discovery)
+}
+
+pub(crate) fn judge_reply(
+    policy: VerificationPolicy,
+    signed_reply: &[u8],
+    evidence: ReplyEvidence<'_>,
+) -> Result<DiscoveryVerdict, VerifyError> {
+    judge_parsed_reply(&parse_single_routed(policy, signed_reply)?, evidence)
+}
+
+/// Whether a controller's endpoint-role reply grants the role or takes it back.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum EndpointRoleStanding {
+    /// `/end/role/add`: the controller authorizes the endpoint in the role.
+    Authorized,
+    /// `/end/role/cut`: the controller withdraws the endpoint from the role.
+    Withdrawn,
+}
+
+/// What one authenticated endpoint-role reply states: a controller grants an endpoint a
+/// role, or takes it back.
+///
+/// Constructible solely through [`crate::Verifier::judge_endpoint_role_reply`], so holding
+/// one proves the controller signed it and it was newer than the reply accepted before.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct EndpointRoleAuthorization {
+    controller: Identifier<'static>,
+    endpoint: Identifier<'static>,
+    role: String,
+    standing: EndpointRoleStanding,
+    version: ReplyVersion,
+}
+
+impl EndpointRoleAuthorization {
+    /// The controller that signed the reply (`cid`).
+    #[must_use]
+    pub const fn controller(&self) -> &Identifier<'static> {
+        &self.controller
+    }
+
+    /// The endpoint the reply is about (`eid`).
+    #[must_use]
+    pub const fn endpoint(&self) -> &Identifier<'static> {
+        &self.endpoint
+    }
+
+    /// The role text, never empty. The verifier gives it no meaning.
+    #[must_use]
+    pub fn role(&self) -> &str {
+        &self.role
+    }
+
+    /// Whether the role is granted or taken back.
+    #[must_use]
+    pub const fn standing(&self) -> EndpointRoleStanding {
+        self.standing
+    }
+
+    /// The replay marker to persist for this controller, role and endpoint.
+    #[must_use]
+    pub const fn version(&self) -> ReplyVersion {
+        self.version
+    }
+}
+
+pub(crate) fn judge_endpoint_role(
+    policy: VerificationPolicy,
+    signed_reply: &[u8],
+    evidence: ReplyEvidence<'_>,
+) -> Result<EndpointRoleAuthorization, VerifyError> {
+    let message = parse_single_routed(policy, signed_reply)?;
+    let claim = message
+        .routed()
+        .discovery_claim()
+        .map_err(|source| VerifyError::EndpointRoleWire(Box::new(source)))?;
+    let Some(DiscoveryClaim::EndpointRole {
+        add,
+        controller,
+        endpoint,
+        role,
+    }) = claim
+    else {
+        return Err(VerifyError::Discovery(DiscoveryError::UnsupportedRoute));
+    };
+    let DiscoveryVerdict::Authenticated(version) = judge_parsed_reply(&message, evidence)? else {
+        return Err(VerifyError::Discovery(DiscoveryError::UnsupportedRoute));
+    };
+    Ok(EndpointRoleAuthorization {
+        controller: controller.into_static(),
+        endpoint: endpoint.into_static(),
+        role: String::from(role),
+        standing: if add {
+            EndpointRoleStanding::Authorized
+        } else {
+            EndpointRoleStanding::Withdrawn
+        },
+        version,
+    })
 }
 
 pub(crate) fn authenticate_query(

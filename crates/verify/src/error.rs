@@ -110,6 +110,9 @@ pub enum VerifyError {
     /// A signed discovery reply or `/logs` query failed BADA judgment.
     #[error(transparent)]
     Discovery(DiscoveryError),
+    /// An endpoint-role reply's route payload failed decoding.
+    #[error(transparent)]
+    EndpointRoleWire(Box<CodecError>),
     /// A signed request's framing cannot name one signing sender.
     #[error(transparent)]
     RequestFraming(#[from] RequestFramingError),

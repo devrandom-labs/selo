@@ -47,7 +47,9 @@ pub use event_coordinate::EventCoordinate;
 pub use kel::{VerifiedEvent, VerifiedKel};
 pub use prior_state::{ControllerAuthenticatedFrame, SameSnFrameVerdict, ServedFrameSlot};
 pub use receipt::{VerifiedReceipt, WitnessReceiptSet};
-pub use routed::{ReplyEvidence, TimelinessEvidence};
+pub use routed::{
+    EndpointRoleAuthorization, EndpointRoleStanding, ReplyEvidence, TimelinessEvidence,
+};
 
 /// Maximum bounded signed KERI frame size (`1 MiB`) enforced at untrusted wire boundaries.
 pub const MAX_WIRE_FRAME_BYTES: usize = 1_048_576;
@@ -530,6 +532,26 @@ impl Verifier {
         evidence: ReplyEvidence<'_>,
     ) -> Result<DiscoveryVerdict, VerifyError> {
         routed::judge_reply(self.policy, signed_reply, evidence)
+    }
+
+    /// Judge one signed endpoint-role reply (`/end/role/add` or `/end/role/cut`) under the
+    /// BADA rules of [`Self::judge_discovery_reply`] and return what it states: which
+    /// controller grants which endpoint which role, or takes it back.
+    ///
+    /// `evidence.previous` is the version last accepted for the same controller, role and
+    /// endpoint; `evidence.accepted_subject` is not consulted.
+    ///
+    /// # Errors
+    /// Returns the framing errors of [`Self::judge_discovery_reply`],
+    /// [`VerifyError::EndpointRoleWire`] if the route's payload does not decode,
+    /// [`VerifyError::Discovery`] with `UnsupportedRoute` for a reply on any other route,
+    /// and [`VerifyError::Discovery`] with the upstream rejection otherwise.
+    pub fn judge_endpoint_role_reply(
+        &self,
+        signed_reply: &[u8],
+        evidence: ReplyEvidence<'_>,
+    ) -> Result<EndpointRoleAuthorization, VerifyError> {
+        routed::judge_endpoint_role(self.policy, signed_reply, evidence)
     }
 
     /// Authenticate one signed `/logs` query (`qry`) against its signer's
