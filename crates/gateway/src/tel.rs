@@ -265,9 +265,13 @@ pub fn verify_head_not_superseded_in_kel(
     if let Some(latest) = highest_sealed_registry_event(verified_kel, parsed.registry())
         && latest.sn > u128::from(head.tel_sn)
     {
+        let head_sn =
+            u64::try_from(latest.sn).map_err(|_overflow| TelProofError::InvalidTelEvent {
+                reason: String::from("sealed TEL sequence number exceeds u64"),
+            })?;
         return Err(TelProofError::Superseded {
             queried_subject: head.subject_said.clone(),
-            head_sn: u64::try_from(latest.sn).unwrap_or(u64::MAX),
+            head_sn,
             head_said: latest.said.to_qb64(),
         });
     }

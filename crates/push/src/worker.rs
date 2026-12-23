@@ -373,7 +373,7 @@ impl RuntimeReplayState {
                     self.consecutive_failures = next;
                 }
                 self.retry_not_before =
-                    Some(tokio::time::Instant::now() + Duration::from_millis(delay_ms));
+                    tokio::time::Instant::now().checked_add(Duration::from_millis(delay_ms));
             }
         }
     }
@@ -494,10 +494,7 @@ impl<S: PushLifecycle, Id: MeshIdentity + 'static> PushWorkerNode<S, Id> {
                 return Ok(Some(wake));
             }
 
-            if self.subscription_ended
-                && self.pending_settlements == 0
-                && !self.runtime_replay.is_active()
-            {
+            if self.subscription_ended && self.pending_settlements == 0 {
                 return Ok(None);
             }
 
@@ -1003,6 +1000,22 @@ mod tests {
                     previous_runtime: prev_rt,
                     current_runtime: cur_rt,
                     sequence: 3,
+                },
+                false,
+                Some(9),
+            ),
+            PendingReplay::FromStart
+        );
+        assert_eq!(
+            replay_needed_for_delivery(
+                &TopicSequenceProvenance::EpochReset {
+                    previous: bombay::ports::identity::DiscoveryEpoch::Fenced(
+                        std::num::NonZeroU64::new(1).ok_or("nz")?
+                    ),
+                    current: bombay::ports::identity::DiscoveryEpoch::Fenced(
+                        std::num::NonZeroU64::new(2).ok_or("nz")?
+                    ),
+                    sequence: 2,
                 },
                 false,
                 Some(9),
