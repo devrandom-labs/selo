@@ -6,9 +6,14 @@
 //! an actor names what it asks for and the node binds the backend that answers. This crate
 //! holds the contracts and the in-memory backends; the durable backends live in the node.
 
+// The shared key event fixtures name this crate as its integration tests do.
+#[cfg(test)]
+extern crate self as selo_actors;
+
 mod cbor;
 mod escrow_store;
 mod in_memory_table;
+mod kel_commit_gate;
 mod kel_entity;
 mod receipt_store;
 mod relay_queue;
@@ -20,6 +25,11 @@ pub use escrow_store::{
     EscrowEviction, EscrowLimits, EscrowParkRefusal, EscrowParking, EscrowRelease, EscrowSlot,
     EscrowStore, EscrowTableCall, EvictExpired, InMemoryEscrowStore, InMemoryEscrowTable,
     ParkEvent, ParkedEvent, ParkedEvents, ReadParked, ReleaseParked,
+};
+pub use kel_commit_gate::{
+    CommitKelEvent, CommittedKelProof, HostedKelLogs, KelCommitGate, KelCommitRefusal,
+    KelCommitUncertainty, KelDecision, KelDecisionFault, KelProofRefusal, KelReadFault,
+    KelReadHandle, ProveCommittedEvent, ReadKelLog, WitnessCommitTerms,
 };
 pub use kel_entity::{
     CommittedKelRecord, DelegationAnchor, KelAggregateId, KelAggregateState, KelEntity,

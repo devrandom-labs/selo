@@ -7,7 +7,8 @@ use keri_codec::ParsedCesrFrame;
 use keri_events::{BasicPrefix, KeriEvent};
 use mnesis::AggregateState;
 use selo_core::{
-    ControllerAid, EventSaid, InfraNodeAid, PreVerifiedEvent, RoleIdentifierError, SequenceNo,
+    CesrFrame, ControllerAid, EventSaid, InfraNodeAid, PreVerifiedEvent, PreVerifiedEventError,
+    RoleIdentifierError, SequenceNo,
 };
 
 use super::delegation::DelegationAnchor;
@@ -282,6 +283,36 @@ impl KelAggregateState {
             .and_then(|place| u32::try_from(place).ok())
     }
 
+    /// The event `frame` carries, as this log decides it for `subject`: parsed, bound to its
+    /// coordinate, and bound to the delegator this log names.
+    ///
+    /// # Errors
+    /// Returns [`KelRejection::LogCorrupted`] if the log failed to replay,
+    /// [`KelRejection::Frame`] if `frame` is not one signed key event,
+    /// [`KelRejection::Inadmissible`] if the event cannot belong to a key event log, and
+    /// [`KelRejection::OtherSubject`] if it names another identifier.
+    pub(crate) fn submitted_event(
+        &self,
+        subject: &ControllerAid,
+        frame: &CesrFrame,
+    ) -> Result<PreVerifiedEvent, KelRejection> {
+        if self.log.health == KelLogHealth::Corrupted {
+            return Err(KelRejection::LogCorrupted);
+        }
+        let delegator = self.delegator().map_err(|refusal| {
+            KelRejection::Inadmissible(PreVerifiedEventError::NamedDelegator(refusal))
+        })?;
+        let parsed = parse_key_event(frame).map_err(KelRejection::Frame)?;
+        let event =
+            PreVerifiedEvent::admit(parsed, delegator).map_err(KelRejection::Inadmissible)?;
+        if event.subject() != subject {
+            return Err(KelRejection::OtherSubject {
+                named: event.subject().clone(),
+            });
+        }
+        Ok(event)
+    }
+
     /// What this log, as a delegator's, holds for `delegated`: its key state with a committed
     /// event of its own that seals `delegated`, or with its latest committed event when none
     /// seals it. `None` while the log holds no inception.
@@ -320,7 +351,7 @@ impl KelAggregateState {
     ///
     /// # Errors
     /// Returns the role refusal if the committed delegator cannot hold a key event log.
-    pub(super) fn delegator(&self) -> Result<Option<ControllerAid>, RoleIdentifierError> {
+    fn delegator(&self) -> Result<Option<ControllerAid>, RoleIdentifierError> {
         self.key_state()
             .and_then(|state| {
                 state

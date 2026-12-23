@@ -4,15 +4,15 @@ use keri::{Disposition, EvidenceKind, KeyState, KeyStateSnapshot, Rejection};
 use keri_events::KeriEvent;
 use mnesis::{Events, events};
 use selo_bombay::EscrowCause;
-use selo_core::{PreVerifiedEvent, PreVerifiedEventError};
+use selo_core::PreVerifiedEvent;
 
 use super::SubmitKelEvent;
 use super::admission::{ReceiptStanding, admit};
 use super::contest::decide_contest;
 use super::delegation::delegated_state;
-use super::event_frame::{parse_key_event, signed_view};
+use super::event_frame::signed_view;
 use super::ledger::{CommittedKelRecord, KelLedgerEvent, SupersededKelTransition};
-use super::log_state::{KelAggregateState, KelLogHealth, folded};
+use super::log_state::{KelAggregateState, folded};
 use super::rejection::KelRejection;
 
 /// Where a valid submitted event stands against the committed log.
@@ -29,19 +29,7 @@ pub(super) fn decide(
     state: &KelAggregateState,
     submission: &SubmitKelEvent,
 ) -> Result<Option<Events<KelLedgerEvent>>, KelRejection> {
-    if state.health() == KelLogHealth::Corrupted {
-        return Err(KelRejection::LogCorrupted);
-    }
-    let delegator = state.delegator().map_err(|refusal| {
-        KelRejection::Inadmissible(PreVerifiedEventError::NamedDelegator(refusal))
-    })?;
-    let parsed = parse_key_event(&submission.frame).map_err(KelRejection::Frame)?;
-    let event = PreVerifiedEvent::admit(parsed, delegator).map_err(KelRejection::Inadmissible)?;
-    if event.subject() != &submission.subject {
-        return Err(KelRejection::OtherSubject {
-            named: event.subject().clone(),
-        });
-    }
+    let event = state.submitted_event(&submission.subject, &submission.frame)?;
     let standing = match state.key_state() {
         None => admit_after(None, &event, submission).map(|()| LogStanding::Extends),
         Some(current) => decide_successor(state, current, &event, submission),
