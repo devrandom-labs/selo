@@ -3923,13 +3923,20 @@ name = "selo-node"
 version = "0.1.0"
 dependencies = [
  "bombay-rs",
+ "bytes",
+ "fjall",
  "mnesis",
  "mnesis-fjall",
  "mnesis-postgres",
  "mnesis-store",
+ "selo-actors",
  "selo-bombay",
  "selo-core",
+ "selo-store-conformance",
+ "serde",
+ "tempfile",
  "thiserror",
+ "tokio",
 ]
 
 [[package]]

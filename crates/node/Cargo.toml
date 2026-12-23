@@ -9,14 +9,24 @@ repository.workspace = true
 description = "Single multi-role pure-meshed Bombay binary for Selo Witness, Registrar, Relay, Router, and Watcher nodes"
 
 [dependencies]
+selo-actors = { workspace = true }
 selo-core = { workspace = true, features = ["std"] }
 selo-bombay = { workspace = true }
 bombay = { workspace = true, features = ["durable", "remote"] }
+bytes = { workspace = true }
+fjall = { workspace = true }
 mnesis = { workspace = true }
 mnesis-store = { workspace = true }
 mnesis-fjall = { workspace = true }
 mnesis-postgres = { workspace = true, optional = true }
+serde = { workspace = true, features = ["std", "derive"] }
 thiserror = { workspace = true, features = ["std"] }
+tokio = { workspace = true, features = ["rt"] }
+
+[dev-dependencies]
+selo-store-conformance = { workspace = true }
+tempfile = { workspace = true }
+tokio = { workspace = true, features = ["macros", "rt-multi-thread", "sync"] }
 
 [features]
 # The Postgres event store, for deployments that run one.

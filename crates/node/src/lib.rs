@@ -5,6 +5,16 @@
 //! `--role registrar`, `--role relay`, `--role watcher`), while personal
 //! Desktop hubs and single-box self-hosters combine roles cleanly.
 
+mod fjall_escrow;
+mod fjall_receipts;
+mod fjall_relay;
+mod side_tables;
+
+pub use fjall_escrow::FjallEscrowStore;
+pub use fjall_receipts::FjallReceiptStore;
+pub use fjall_relay::FjallRelayQueue;
+pub use side_tables::{SideTableFault, SideTables};
+
 /// Witness role (`KelEntity` + `WitnessRpc` + event-driven `EscrowActor`).
 pub mod witness {}
 
