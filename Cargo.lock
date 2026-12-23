@@ -3948,6 +3948,28 @@ dependencies = [
 ]
 
 [[package]]
+name = "selo-push"
+version = "0.1.0"
+dependencies = [
+ "bombay-rs",
+ "bytes",
+ "cesr-rs 0.13.0",
+ "keri-events 0.7.0",
+ "keri-rs",
+ "p256",
+ "selo-actors",
+ "selo-bombay",
+ "selo-core",
+ "selo-node",
+ "selo-store-conformance",
+ "selo-verify",
+ "serde",
+ "tempfile",
+ "thiserror",
+ "tokio",
+]
+
+[[package]]
 name = "selo-store-conformance"
 version = "0.1.0"
 dependencies = [

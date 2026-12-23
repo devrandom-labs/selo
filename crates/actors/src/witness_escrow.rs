@@ -396,25 +396,26 @@ pub struct SequencedTopicEvent<T> {
 pub enum TopicCatchUpPhase {
     /// Accepting live deliveries directly; `watermark` is the highest applied sequence.
     Live {
-        /// Highest applied topic sequence number (`0` before any delivery).
-        watermark: u64,
+        /// Highest applied topic sequence number (`None` before any delivery, so `0` is accepted).
+        watermark: Option<u64>,
     },
     /// Observed [`TopicReplayCompleteness::Page`]; stashing live deliveries until catch-up
     /// reaches live tail.
     CatchingUpGap {
-        /// Highest applied topic sequence number.
-        watermark: u64,
+        /// Highest applied topic sequence number (`None` before any delivery).
+        watermark: Option<u64>,
         /// Sequence cursor requested from the catch-up stream.
         resume_after_sequence: u64,
     },
 }
 
-/// Pure gap-free catch-up & stash state machine shared by `AidEscrowActor` and `AidWatcherActor`.
+/// Pure gap-free catch-up & stash state machine shared by `AidEscrowActor`, `AidWatcherActor`,
+/// and `selo-push`.
 ///
 /// On [`TopicReplayCompleteness::Page { resume_after_sequence }`], transitions to
 /// [`TopicCatchUpPhase::CatchingUpGap`], stashes concurrent live deliveries up to `stash_limit`,
-/// applies ordered catch-up items, and upon `reached_live_tail()` unstashes buffered live
-/// events while skipping any already-applied `sequence <= watermark`.
+/// applies ordered catch-up items, and upon `on_reached_live_tail()` unstashes buffered live
+/// events while skipping any already-applied `Some(w) if sequence <= w`.
 #[derive(Clone, Debug)]
 pub struct GapFreeTopicCatchUp<T> {
     phase: TopicCatchUpPhase,
@@ -423,11 +424,12 @@ pub struct GapFreeTopicCatchUp<T> {
 }
 
 impl<T> GapFreeTopicCatchUp<T> {
-    /// Start live at watermark `0` with bounded stash capacity `stash_limit`.
+    /// Start live with no prior watermark (`None`, accepting 0-indexed Bombay topic sequence
+    /// `0`) and bounded stash capacity `stash_limit`.
     #[must_use]
     pub const fn new(stash_limit: usize) -> Self {
         Self {
-            phase: TopicCatchUpPhase::Live { watermark: 0 },
+            phase: TopicCatchUpPhase::Live { watermark: None },
             stash_limit,
             stashed: VecDeque::new(),
         }
@@ -469,11 +471,11 @@ impl<T> GapFreeTopicCatchUp<T> {
     pub fn on_live_delivery(&mut self, event: SequencedTopicEvent<T>) -> Option<T> {
         match self.phase {
             TopicCatchUpPhase::Live { watermark } => {
-                if event.sequence <= watermark {
+                if watermark.is_some_and(|seen| event.sequence <= seen) {
                     None
                 } else {
                     self.phase = TopicCatchUpPhase::Live {
-                        watermark: event.sequence,
+                        watermark: Some(event.sequence),
                     };
                     Some(event.payload)
                 }
@@ -489,14 +491,13 @@ impl<T> GapFreeTopicCatchUp<T> {
 
     /// Apply one ordered catch-up item streamed during [`TopicCatchUpPhase::CatchingUpGap`].
     pub fn on_catch_up_item(&mut self, event: SequencedTopicEvent<T>) -> Option<T> {
-        let watermark = self.watermark();
-        if event.sequence <= watermark {
+        if self.watermark().is_some_and(|seen| event.sequence <= seen) {
             return None;
         }
         match &mut self.phase {
             TopicCatchUpPhase::Live { watermark: wm }
             | TopicCatchUpPhase::CatchingUpGap { watermark: wm, .. } => {
-                *wm = event.sequence;
+                *wm = Some(event.sequence);
             }
         }
         Some(event.payload)
@@ -508,8 +509,8 @@ impl<T> GapFreeTopicCatchUp<T> {
         let mut watermark = self.watermark();
         let mut ready = Vec::new();
         while let Some(event) = self.stashed.pop_front() {
-            if event.sequence > watermark {
-                watermark = event.sequence;
+            if watermark.is_none_or(|seen| event.sequence > seen) {
+                watermark = Some(event.sequence);
                 ready.push(event.payload);
             }
         }
@@ -517,7 +518,7 @@ impl<T> GapFreeTopicCatchUp<T> {
         ready
     }
 
-    const fn watermark(&self) -> u64 {
+    const fn watermark(&self) -> Option<u64> {
         match self.phase {
             TopicCatchUpPhase::Live { watermark }
             | TopicCatchUpPhase::CatchingUpGap { watermark, .. } => watermark,

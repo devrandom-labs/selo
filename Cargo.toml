@@ -8,6 +8,7 @@ members = [
     "crates/actors",
     "crates/store-conformance",
     "crates/node",
+    "crates/push",
     "tools/mutants-gate",
 ]
 exclude = [

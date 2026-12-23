@@ -645,6 +645,13 @@ fn gap_free_topic_catch_up_stashes_live_events_and_deduplicates_watermark() {
     let mut catch_up = GapFreeTopicCatchUp::<u64>::new(16);
     assert_eq!(
         catch_up.on_live_delivery(SequencedTopicEvent {
+            sequence: 0,
+            payload: 100,
+        }),
+        Some(100)
+    );
+    assert_eq!(
+        catch_up.on_live_delivery(SequencedTopicEvent {
             sequence: 1,
             payload: 101,
         }),
@@ -659,7 +666,7 @@ fn gap_free_topic_catch_up_stashes_live_events_and_deduplicates_watermark() {
     assert_eq!(
         catch_up.phase(),
         TopicCatchUpPhase::CatchingUpGap {
-            watermark: 1,
+            watermark: Some(1),
             resume_after_sequence: 1,
         }
     );
@@ -680,7 +687,7 @@ fn gap_free_topic_catch_up_stashes_live_events_and_deduplicates_watermark() {
     );
     assert_eq!(catch_up.stashed_len(), 2);
 
-    let mut applied = vec![101];
+    let mut applied = vec![100, 101];
     for (seq, val) in [(2, 102), (3, 103), (4, 104)] {
         if let Some(item) = catch_up.on_catch_up_item(SequencedTopicEvent {
             sequence: seq,
@@ -691,8 +698,11 @@ fn gap_free_topic_catch_up_stashes_live_events_and_deduplicates_watermark() {
     }
 
     applied.extend(catch_up.on_reached_live_tail());
-    assert_eq!(applied, vec![101, 102, 103, 104, 105]);
-    assert_eq!(catch_up.phase(), TopicCatchUpPhase::Live { watermark: 5 });
+    assert_eq!(applied, vec![100, 101, 102, 103, 104, 105]);
+    assert_eq!(
+        catch_up.phase(),
+        TopicCatchUpPhase::Live { watermark: Some(5) }
+    );
     assert_eq!(catch_up.stashed_len(), 0);
 }
 
