@@ -63,14 +63,20 @@ pub(crate) struct WitnessKey {
     pub(crate) aid: InfraNodeAid,
 }
 
-/// Derive an Ed25519 witness from a seed filled with `seed_byte`.
-pub(crate) fn witness_key(seed_byte: u8) -> Result<WitnessKey, FixtureError> {
+/// Derive the non-transferable Ed25519 key pair of a witness from a seed filled with
+/// `seed_byte`.
+pub(crate) fn witness_pair(seed_byte: u8) -> Result<SoftwareKeyPair, FixtureError> {
     let mut seed = [seed_byte; 32];
-    let pair = SoftwareKeyPair::from_seed_with_transferability(
+    Ok(SoftwareKeyPair::from_seed_with_transferability(
         KeyAlgorithm::Ed25519,
         KeyTransferability::NonTransferable,
         SecretSeed::from_bytes(&mut seed)?,
-    )?;
+    )?)
+}
+
+/// Derive an Ed25519 witness from a seed filled with `seed_byte`.
+pub(crate) fn witness_key(seed_byte: u8) -> Result<WitnessKey, FixtureError> {
+    let pair = witness_pair(seed_byte)?;
     let aid = InfraNodeAid::new(pair.basic_prefix())?;
     Ok(WitnessKey { pair, aid })
 }

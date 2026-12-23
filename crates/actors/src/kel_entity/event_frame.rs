@@ -6,7 +6,7 @@ use selo_core::CesrFrame;
 use selo_verify::{VerificationPolicy, Verifier, VerifyError};
 
 /// Parse `frame` as exactly one signed key event, sharing its buffer.
-pub(super) fn parse_key_event(frame: &CesrFrame) -> Result<ParsedCesrFrame, VerifyError> {
+pub(crate) fn parse_key_event(frame: &CesrFrame) -> Result<ParsedCesrFrame, VerifyError> {
     Verifier::new(VerificationPolicy::standard()).parse_event_frame(frame.shared().clone())
 }
 

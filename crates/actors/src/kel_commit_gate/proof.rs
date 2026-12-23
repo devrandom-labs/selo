@@ -1,5 +1,7 @@
 //! Proof that a hosted key event log holds one event at its position.
 
+use std::sync::Arc;
+
 use selo_core::{CesrFrame, InfraNodeAid};
 
 use super::read_handle::KelProofRefusal;
@@ -39,6 +41,7 @@ use crate::receipt_store::ReceiptCoordinate;
 ///     CommittedKelProof {
 ///         coordinate: proof.coordinate().clone(),
 ///         frame: proof.frame().clone(),
+///         witness: std::sync::Arc::new(proof.witness().clone()),
 ///         witness_index: proof.witness_index(),
 ///     }
 /// }
@@ -47,6 +50,7 @@ use crate::receipt_store::ReceiptCoordinate;
 pub struct CommittedKelProof {
     coordinate: ReceiptCoordinate,
     frame: CesrFrame,
+    witness: Arc<InfraNodeAid>,
     witness_index: Option<u32>,
 }
 
@@ -56,7 +60,7 @@ impl CommittedKelProof {
     pub(super) fn of(
         log: &KelAggregateState,
         asked: &ReceiptCoordinate,
-        witness: &InfraNodeAid,
+        witness: &Arc<InfraNodeAid>,
     ) -> Result<Self, KelProofRefusal> {
         if log.health() == KelLogHealth::Corrupted {
             return Err(KelProofRefusal::LogCorrupted);
@@ -71,6 +75,7 @@ impl CommittedKelProof {
             Some(record) if record.event_said == asked.event_said => Ok(Self {
                 coordinate: asked.clone(),
                 frame: record.frame.clone(),
+                witness: Arc::clone(witness),
                 witness_index: log.witness_index_at(asked.sn, witness),
             }),
             held => Err(KelProofRefusal::NotCommitted {
@@ -89,6 +94,12 @@ impl CommittedKelProof {
     #[must_use]
     pub const fn frame(&self) -> &CesrFrame {
         &self.frame
+    }
+
+    /// The witness whose hosted log holds the event, and whose receipt the proof is for.
+    #[must_use]
+    pub fn witness(&self) -> &InfraNodeAid {
+        &self.witness
     }
 
     /// Place of the witness in the witness set governing the event, when that set names it.

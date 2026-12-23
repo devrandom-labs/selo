@@ -18,6 +18,7 @@ use selo_core::{CesrFrame, ControllerAid, InfraNodeAid};
 pub use admission::{KelEventLimit, WitnessAdmissionPolicy};
 pub use aggregate_id::KelAggregateId;
 pub use delegation::DelegationAnchor;
+pub(crate) use event_frame::parse_key_event;
 pub use ledger::{CommittedKelRecord, KelLedgerEvent, SupersededKelTransition};
 pub use log_state::{KelAggregateState, KelLogHealth};
 pub use rejection::KelRejection;
