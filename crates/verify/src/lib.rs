@@ -35,7 +35,7 @@ use cesr::core::version::CesrVersion;
 use cesr_stream::FrameWorkLimits;
 use keri::{
     AuthenticatedLogsQuery, BlindableRegistryState, CredentialState, DiscoveryVerdict,
-    KeyStateSnapshot, KramAcceptance, RegistryState,
+    KeyStateSnapshot, KramAcceptance, RegistryState, ReplyVersion,
 };
 use keri_codec::{CesrFrameLimits, JsonLimits, MostCompactForm, ParsedCesrFrame};
 
@@ -48,7 +48,8 @@ pub use kel::{VerifiedEvent, VerifiedKel};
 pub use prior_state::{ControllerAuthenticatedFrame, SameSnFrameVerdict, ServedFrameSlot};
 pub use receipt::{VerifiedReceipt, WitnessReceiptSet};
 pub use routed::{
-    EndpointRoleAuthorization, EndpointRoleStanding, ReplyEvidence, TimelinessEvidence,
+    EndpointRoleAuthorization, EndpointRoleClaim, EndpointRoleStanding, ReplyEvidence,
+    TimelinessEvidence,
 };
 
 /// Maximum bounded signed KERI frame size (`1 MiB`) enforced at untrusted wire boundaries.
@@ -517,7 +518,7 @@ impl Verifier {
     /// reply is strictly newer than `evidence.previous`.
     ///
     /// An OOBI reply is [`DiscoveryVerdict::UntrustedHint`] whatever it carries.
-    /// The returned [`ReplyVersion`](keri::ReplyVersion) is the replay marker
+    /// The returned [`ReplyVersion`] is the replay marker
     /// the caller persists when it accepts the reply.
     ///
     /// # Errors
@@ -538,20 +539,26 @@ impl Verifier {
     /// BADA rules of [`Self::judge_discovery_reply`] and return what it states: which
     /// controller grants which endpoint which role, or takes it back.
     ///
-    /// `evidence.previous` is the version last accepted for the same controller, role and
-    /// endpoint; `evidence.accepted_subject` is not consulted.
+    /// `historical_signer` is the controller's key state as of the establishment event the
+    /// reply is signed under. `previous` is asked once, with what the reply claims before
+    /// it is authenticated, for the version last accepted for that controller, role and
+    /// endpoint; the reply must be strictly newer than it.
     ///
     /// # Errors
     /// Returns the framing errors of [`Self::judge_discovery_reply`],
     /// [`VerifyError::EndpointRoleWire`] if the route's payload does not decode,
     /// [`VerifyError::Discovery`] with `UnsupportedRoute` for a reply on any other route,
     /// and [`VerifyError::Discovery`] with the upstream rejection otherwise.
-    pub fn judge_endpoint_role_reply(
+    pub fn judge_endpoint_role_reply<P>(
         &self,
         signed_reply: &[u8],
-        evidence: ReplyEvidence<'_>,
-    ) -> Result<EndpointRoleAuthorization, VerifyError> {
-        routed::judge_endpoint_role(self.policy, signed_reply, evidence)
+        historical_signer: Option<&KeyStateSnapshot>,
+        previous: P,
+    ) -> Result<EndpointRoleAuthorization, VerifyError>
+    where
+        P: FnOnce(&EndpointRoleClaim<'_>) -> Option<ReplyVersion>,
+    {
+        routed::judge_endpoint_role(self.policy, signed_reply, historical_signer, previous)
     }
 
     /// Authenticate one signed `/logs` query (`qry`) against its signer's

@@ -124,6 +124,37 @@ pub enum EndpointRoleStanding {
     Withdrawn,
 }
 
+/// What an endpoint-role reply claims, read before anything about it is authenticated.
+///
+/// It only selects which replay marker the reply is judged against: the one last accepted
+/// for the same controller, role and endpoint.
+#[derive(Clone, Copy, Debug)]
+pub struct EndpointRoleClaim<'a> {
+    controller: &'a Identifier<'a>,
+    endpoint: &'a Identifier<'a>,
+    role: &'a str,
+}
+
+impl<'a> EndpointRoleClaim<'a> {
+    /// The controller the reply names as granting or withdrawing the role (`cid`).
+    #[must_use]
+    pub const fn controller(&self) -> &'a Identifier<'a> {
+        self.controller
+    }
+
+    /// The endpoint the reply is about (`eid`).
+    #[must_use]
+    pub const fn endpoint(&self) -> &'a Identifier<'a> {
+        self.endpoint
+    }
+
+    /// The role text, never empty.
+    #[must_use]
+    pub const fn role(&self) -> &'a str {
+        self.role
+    }
+}
+
 /// What one authenticated endpoint-role reply states: a controller grants an endpoint a
 /// role, or takes it back.
 ///
@@ -170,11 +201,15 @@ impl EndpointRoleAuthorization {
     }
 }
 
-pub(crate) fn judge_endpoint_role(
+pub(crate) fn judge_endpoint_role<P>(
     policy: VerificationPolicy,
     signed_reply: &[u8],
-    evidence: ReplyEvidence<'_>,
-) -> Result<EndpointRoleAuthorization, VerifyError> {
+    historical_signer: Option<&KeyStateSnapshot>,
+    previous: P,
+) -> Result<EndpointRoleAuthorization, VerifyError>
+where
+    P: FnOnce(&EndpointRoleClaim<'_>) -> Option<ReplyVersion>,
+{
     let message = parse_single_routed(policy, signed_reply)?;
     let claim = message
         .routed()
@@ -188,6 +223,15 @@ pub(crate) fn judge_endpoint_role(
     }) = claim
     else {
         return Err(VerifyError::Discovery(DiscoveryError::UnsupportedRoute));
+    };
+    let evidence = ReplyEvidence {
+        historical_signer,
+        accepted_subject: None,
+        previous: previous(&EndpointRoleClaim {
+            controller: &controller,
+            endpoint: &endpoint,
+            role,
+        }),
     };
     let DiscoveryVerdict::Authenticated(version) = judge_parsed_reply(&message, evidence)? else {
         return Err(VerifyError::Discovery(DiscoveryError::UnsupportedRoute));

@@ -28,8 +28,9 @@ use keri_codec::error::{CodecError, DeserializeError};
 use keri_codec::{Deserialize, InceptionBuilder, JsonLimits};
 use keri_events::{Identifier, KeriEvent, ProtocolGenusVersion, Said, SigningThreshold};
 use selo_verify::{
-    EndpointRoleStanding, ReplyEvidence, RequestFramingError, TimelinessEvidence,
-    VerificationPolicy, VerifiedKel, Verifier, VerifyError,
+    EndpointRoleAuthorization, EndpointRoleClaim, EndpointRoleStanding, ReplyEvidence,
+    RequestFramingError, TimelinessEvidence, VerificationPolicy, VerifiedKel, Verifier,
+    VerifyError,
 };
 use serde_json::Value;
 
@@ -1165,11 +1166,9 @@ impl Authorizer {
         signed_by_groups(body, &[group])
     }
 
-    fn evidence(&self) -> ReplyEvidence<'_> {
-        ReplyEvidence {
-            historical_signer: Some(self.kel.snapshot()),
-            ..no_evidence()
-        }
+    /// Judge `signed_reply` against this identifier's state, nothing accepted before it.
+    fn judges(&self, signed_reply: &[u8]) -> Result<EndpointRoleAuthorization, VerifyError> {
+        genus_1().judge_endpoint_role_reply(signed_reply, Some(self.kel.snapshot()), |_| None)
     }
 }
 
@@ -1211,8 +1210,7 @@ fn endpoint_role_reply_states_who_authorized_whom_in_which_role_and_when() -> Te
     }
     .body()?;
 
-    let authorization =
-        genus_1().judge_endpoint_role_reply(&controller.signed(&body)?, controller.evidence())?;
+    let authorization = controller.judges(&controller.signed(&body)?)?;
 
     assert_eq!(authorization.controller(), &controller.identifier());
     assert_eq!(authorization.endpoint(), &endpoint.identifier());
@@ -1240,8 +1238,7 @@ fn endpoint_role_cut_reply_states_the_authorization_withdrawn() -> TestOutcome {
     }
     .body()?;
 
-    let authorization =
-        genus_1().judge_endpoint_role_reply(&controller.signed(&body)?, controller.evidence())?;
+    let authorization = controller.judges(&controller.signed(&body)?)?;
 
     assert_eq!(authorization.controller(), &controller.identifier());
     assert_eq!(authorization.endpoint(), &endpoint.identifier());
@@ -1261,8 +1258,7 @@ fn endpoint_role_reply_signed_by_the_endpoint_it_names_is_refused() -> TestOutco
     }
     .body()?;
 
-    let outcome =
-        genus_1().judge_endpoint_role_reply(&endpoint.signed(&body)?, endpoint.evidence());
+    let outcome = endpoint.judges(&endpoint.signed(&body)?);
 
     assert!(
         matches!(
@@ -1291,16 +1287,11 @@ fn endpoint_role_reply_awaits_its_controllers_state_and_is_stale_once_accepted()
         utc_nanos: END_ADD_UTC_NANOS,
     };
     let after = |previous: ReplyVersion| {
-        genus_1().judge_endpoint_role_reply(
-            &signed,
-            ReplyEvidence {
-                previous: Some(previous),
-                ..controller.evidence()
-            },
-        )
+        genus_1()
+            .judge_endpoint_role_reply(&signed, Some(controller.kel.snapshot()), |_| Some(previous))
     };
 
-    let awaiting = genus_1().judge_endpoint_role_reply(&signed, no_evidence());
+    let awaiting = genus_1().judge_endpoint_role_reply(&signed, None, |_| None);
     let replayed = after(accepted);
     let newer = after(ReplyVersion {
         utc_nanos: END_ADD_UTC_NANOS - 1,
@@ -1323,17 +1314,62 @@ fn endpoint_role_reply_awaits_its_controllers_state_and_is_stale_once_accepted()
 }
 
 #[test]
+fn endpoint_role_replay_marker_is_looked_up_by_what_the_reply_claims() -> TestOutcome {
+    let controller = Authorizer::incept(0x71)?;
+    let endpoint = Authorizer::incept(0x73)?;
+    let body = EndpointRoleReply {
+        route: ADD_ROLE,
+        controller: &controller,
+        role: MAILBOX_ROLE,
+        endpoint: &endpoint,
+    }
+    .body()?;
+    let signed = controller.signed(&body)?;
+    let accepted = ReplyVersion {
+        establishment_sn: 0,
+        utc_nanos: END_ADD_UTC_NANOS,
+    };
+    // The marker a directory holds for one (controller, role, endpoint) and for no other.
+    let held_for = |held_controller: &Authorizer, held_role: &'static str, held: &Authorizer| {
+        let (held_controller, held) = (held_controller.identifier(), held.identifier());
+        move |claim: &EndpointRoleClaim<'_>| {
+            (claim.controller() == &held_controller
+                && claim.role() == held_role
+                && claim.endpoint() == &held)
+                .then_some(accepted)
+        }
+    };
+    let judged = |previous| {
+        genus_1().judge_endpoint_role_reply(&signed, Some(controller.kel.snapshot()), previous)
+    };
+
+    let same_entry = judged(held_for(&controller, MAILBOX_ROLE, &endpoint));
+    let other_controller = judged(held_for(&endpoint, MAILBOX_ROLE, &endpoint))?;
+    let other_role = judged(held_for(&controller, "watcher", &endpoint))?;
+    let other_endpoint = judged(held_for(&controller, MAILBOX_ROLE, &controller))?;
+
+    assert!(
+        matches!(
+            same_entry,
+            Err(VerifyError::Discovery(DiscoveryError::Stale))
+        ),
+        "{same_entry:?}"
+    );
+    assert_eq!(other_controller.version(), accepted);
+    assert_eq!(other_role.version(), accepted);
+    assert_eq!(other_endpoint.version(), accepted);
+    Ok(())
+}
+
+#[test]
 fn reply_on_another_discovery_route_is_no_endpoint_role_authorization() -> TestOutcome {
     let state = signer_state(&KERI10_ROWS, "rpy_end_add")?;
 
     for case in ["rpy_loc_scheme", "rpy_ksn", "rpy_oobi_untrusted"] {
         let outcome = genus_1().judge_endpoint_role_reply(
             field(&KERI10_ROWS, case, "signed")?.as_bytes(),
-            ReplyEvidence {
-                historical_signer: Some(&state),
-                accepted_subject: Some(&state),
-                previous: None,
-            },
+            Some(&state),
+            |_| None,
         );
         assert!(
             matches!(
@@ -1358,8 +1394,7 @@ fn endpoint_role_reply_naming_no_role_is_refused_as_malformed() -> TestOutcome {
     }
     .body()?;
 
-    let outcome =
-        genus_1().judge_endpoint_role_reply(&controller.signed(&body)?, controller.evidence());
+    let outcome = controller.judges(&controller.signed(&body)?);
 
     let Err(VerifyError::EndpointRoleWire(source)) = outcome else {
         return Err(format!("a reply naming no role answered {outcome:?}").into());
