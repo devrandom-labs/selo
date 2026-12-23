@@ -31,8 +31,9 @@ const DEFAULT_MAX_AUTH_CODES: usize = 4_096;
 /// Default maximum `DPoP` `jti` entries retained for replay protection.
 const DEFAULT_MAX_DPOP_JTIS: usize = 8_192;
 
-/// Default maximum `OpenID4VP` / auth challenge nonces retained.
-const DEFAULT_MAX_CHALLENGES: usize = 4_096;
+/// Default maximum consumed stateless challenge tokens retained until expiry for replay
+/// prevention (unauthenticated `/vp/challenge` issuance allocates ZERO state).
+const DEFAULT_MAX_CONSUMED_CHALLENGES: usize = 8_192;
 
 /// Default lifetime of an authorization code (`60s`).
 const DEFAULT_AUTH_CODE_TTL_SECS: u64 = 60;
@@ -268,12 +269,6 @@ struct PendingAuthCode {
     expires_at: u64,
 }
 
-#[derive(Clone)]
-struct PendingChallenge {
-    audience: String,
-    expires_at: u64,
-}
-
 pub(crate) fn current_unix_secs() -> Result<u64, OAuthError> {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -282,17 +277,17 @@ pub(crate) fn current_unix_secs() -> Result<u64, OAuthError> {
 }
 
 /// Pure Bombay actor holding strictly bounded, DoS-safe ephemeral OAuth 2.1 authorization
-/// codes, `DPoP` `jti` replay windows, registered clients, and challenge nonces (zero locks,
-/// zero local DB, zero heavy crypto inside actor turns).
+/// codes, `DPoP` `jti` replay windows, registered clients, and consumed stateless-challenge
+/// replay guards (zero locks, zero local DB, zero memory allocated on `/vp/challenge`).
 pub struct OAuthLedgerActor {
     signer: GatewayTokenSigner,
     clients: BTreeMap<String, Vec<String>>,
     codes: BTreeMap<String, PendingAuthCode>,
     seen_jtis: BTreeMap<String, u64>,
-    challenges: BTreeMap<String, PendingChallenge>,
+    consumed_challenges: BTreeMap<String, u64>,
     max_codes: NonZeroUsize,
     max_jtis: NonZeroUsize,
-    max_challenges: NonZeroUsize,
+    max_consumed_challenges: NonZeroUsize,
 }
 
 impl OAuthLedgerActor {
@@ -308,10 +303,11 @@ impl OAuthLedgerActor {
             clients,
             codes: BTreeMap::new(),
             seen_jtis: BTreeMap::new(),
-            challenges: BTreeMap::new(),
+            consumed_challenges: BTreeMap::new(),
             max_codes: NonZeroUsize::new(DEFAULT_MAX_AUTH_CODES).unwrap_or(NonZeroUsize::MIN),
             max_jtis: NonZeroUsize::new(DEFAULT_MAX_DPOP_JTIS).unwrap_or(NonZeroUsize::MIN),
-            max_challenges: NonZeroUsize::new(DEFAULT_MAX_CHALLENGES).unwrap_or(NonZeroUsize::MIN),
+            max_consumed_challenges: NonZeroUsize::new(DEFAULT_MAX_CONSUMED_CHALLENGES)
+                .unwrap_or(NonZeroUsize::MIN),
         }
     }
 
@@ -331,20 +327,46 @@ impl OAuthLedgerActor {
         Ok(())
     }
 
+    fn check_challenge_unused_inner(
+        &self,
+        nonce: &str,
+        expected_audience: &str,
+        now: u64,
+    ) -> Result<u64, OAuthError> {
+        let expires_at = self
+            .signer
+            .verify_stateless_challenge(nonce, expected_audience, now)?;
+        if self.consumed_challenges.contains_key(nonce) {
+            return Err(OAuthError::InvalidChallenge);
+        }
+        Ok(expires_at)
+    }
+
     fn consume_challenge_inner(
         &mut self,
         nonce: &str,
         expected_audience: &str,
         now: u64,
     ) -> Result<(), OAuthError> {
-        let pending = self
-            .challenges
-            .remove(nonce)
-            .ok_or(OAuthError::InvalidChallenge)?;
-        if now > pending.expires_at || pending.audience != expected_audience {
-            return Err(OAuthError::InvalidChallenge);
+        let expires_at = self.check_challenge_unused_inner(nonce, expected_audience, now)?;
+        self.consumed_challenges.retain(|_k, exp| now <= *exp);
+        if self.consumed_challenges.len() >= self.max_consumed_challenges.get() {
+            return Err(OAuthError::CapacityExceeded);
         }
+        let _ = self
+            .consumed_challenges
+            .insert(nonce.to_owned(), expires_at);
         Ok(())
+    }
+
+    fn is_dpop_jti_active(&self, jti: &str, now: u64) -> Result<bool, OAuthError> {
+        let replay_window = DPOP_MAX_SKEW_SECS
+            .checked_mul(2)
+            .ok_or(OAuthError::ClockUnavailable)?;
+        Ok(self.seen_jtis.get(jti).is_some_and(|&seen_at| {
+            now.checked_sub(seen_at)
+                .is_none_or(|age| age <= replay_window)
+        }))
     }
 
     fn record_dpop_jti(&mut self, jti: &str, now: u64) -> Result<(), OAuthError> {
@@ -381,35 +403,33 @@ impl OAuthLedgerActor {
         self.check_registered_client(&client_id, redirect_uri.as_deref())
     }
 
-    /// Issue a fresh single-use 256-bit OS-CSPRNG challenge nonce bound to `audience`.
+    /// Cheap pre-KEL-resolution check verifying a stateless challenge's MAC, expiry,
+    /// audience, and non-consumption (`M-C`: blocks witness-pool `DoS` on bogus challenges).
     ///
     /// # Errors
-    /// Returns [`OAuthError::CapacityExceeded`] when the active challenge table is full.
-    pub fn issue_challenge(&mut self, audience: String) -> Result<VpChallenge, OAuthError> {
+    /// Returns [`OAuthError::InvalidChallenge`] if invalid, expired, wrong audience, or reused.
+    pub fn check_challenge_unused(
+        &self,
+        nonce: String,
+        expected_audience: String,
+    ) -> Result<(), OAuthError> {
+        let now = current_unix_secs()?;
+        let _ = self.check_challenge_unused_inner(&nonce, &expected_audience, now)?;
+        Ok(())
+    }
+
+    /// Issue a fresh stateless HMAC-SHA256-authenticated challenge bound to `audience`
+    /// (`M-C`: allocates zero actor memory and cannot be exhausted by unauthenticated floods).
+    ///
+    /// # Errors
+    /// Returns [`OAuthError::InvalidChallenge`] if `audience` is empty or overlong.
+    pub fn issue_challenge(&self, audience: String) -> Result<VpChallenge, OAuthError> {
         if audience.is_empty() || audience.len() > MAX_FIELD_LEN {
             return Err(OAuthError::InvalidChallenge);
         }
         let now = current_unix_secs()?;
-        self.challenges.retain(|_k, entry| now <= entry.expires_at);
-        if self.challenges.len() >= self.max_challenges.get() {
-            return Err(OAuthError::CapacityExceeded);
-        }
-        let nonce = generate_random_token()?;
-        let expires_at = now
-            .checked_add(DEFAULT_CHALLENGE_TTL_SECS)
-            .ok_or(OAuthError::ClockUnavailable)?;
-        let _ = self.challenges.insert(
-            nonce.clone(),
-            PendingChallenge {
-                audience: audience.clone(),
-                expires_at,
-            },
-        );
-        Ok(VpChallenge {
-            nonce,
-            audience,
-            expires_at,
-        })
+        self.signer
+            .mint_stateless_challenge(&audience, now, DEFAULT_CHALLENGE_TTL_SECS)
     }
 
     /// Atomically consume a single-use challenge nonce after off-actor `OpenID4VP` verification.
@@ -468,6 +488,9 @@ impl OAuthLedgerActor {
     /// Consume an authorization code after verifying `PKCE` `S256` and single-use `DPoP` `jti`,
     /// minting a `DPoP`-bound `EdDSA` `at+jwt`.
     ///
+    /// Validates code existence, binding, and `PKCE` BEFORE recording `DPoP` `jti` (`M-C`)
+    /// so unauthenticated bogus token requests can never fill the `jti` replay table.
+    ///
     /// # Errors
     /// Returns [`OAuthError`] if `DPoP` replay, code lookup, `PKCE` `S256`, or signing fails.
     pub fn redeem_authorization_code(
@@ -475,13 +498,18 @@ impl OAuthLedgerActor {
         request: RedeemAuthorizationCode,
     ) -> Result<TokenResponse, OAuthError> {
         let now = current_unix_secs()?;
-        self.record_dpop_jti(&request.dpop.jti, now)?;
+        // Read-only replay check first (returns 401 on replay without mutating seen_jtis).
+        if self.is_dpop_jti_active(&request.dpop.jti, now)? {
+            return Err(OAuthError::Dpop(DpopVerificationError::ReplayedJti));
+        }
 
+        // Validate authorization code, binding, and PKCE S256 BEFORE recording jti (M-C)!
         let pending = self
             .codes
-            .remove(&request.code)
+            .get(&request.code)
             .ok_or(OAuthError::InvalidAuthorizationCode)?;
         if now > pending.expires_at {
+            let _ = self.codes.remove(&request.code);
             return Err(OAuthError::InvalidAuthorizationCode);
         }
         if pending.client_id != request.client_id || pending.redirect_uri != request.redirect_uri {
@@ -489,6 +517,12 @@ impl OAuthLedgerActor {
         }
         let verifier = PkceVerifier::parse(request.code_verifier)?;
         verifier.verify_against(&pending.pkce_challenge)?;
+
+        self.record_dpop_jti(&request.dpop.jti, now)?;
+        let pending = self
+            .codes
+            .remove(&request.code)
+            .ok_or(OAuthError::InvalidAuthorizationCode)?;
 
         self.signer.mint_dpop_token(&AccessTokenMintRequest {
             subject: &pending.subject,
@@ -513,9 +547,12 @@ impl OAuthLedgerActor {
     ) -> Result<TokenResponse, OAuthError> {
         self.check_registered_client(&request.client_id, None)?;
         let now = current_unix_secs()?;
+        if self.is_dpop_jti_active(&request.dpop.jti, now)? {
+            return Err(OAuthError::Dpop(DpopVerificationError::ReplayedJti));
+        }
         let issuer = self.signer.issuer().to_owned();
-        self.record_dpop_jti(&request.dpop.jti, now)?;
         self.consume_challenge_inner(&request.challenge_nonce, &issuer, now)?;
+        self.record_dpop_jti(&request.dpop.jti, now)?;
 
         self.signer.mint_dpop_token(&AccessTokenMintRequest {
             subject: &request.root_aid,

@@ -1,25 +1,39 @@
 //! Blindable State TEL (`rip`/`upd`/`bup` + `BLID`) status registry actor and
 //! witness-anchored KEL timeliness proof verification (`HLD §6` & `LLD §4.3.5`).
 //!
-//! Enforces:
-//! - Full cryptographic binding between `tel_event_json` and every metadata field (`d`, `rd`,
-//!   `ilk`, `n`, `i`, and `subject_said` -> `rip` SAID / `upd` ACDC / `bup` `BLID`);
-//! - Witness-KEL anchoring verified BEFORE storing any record in [`TelRegistryActor`];
-//! - Strictly monotonic TEL sequence numbers with matching `prior` SAID (preventing
-//!   revocation rollbacks from `sn = 2` back to `sn = 1`);
-//! - Fail-closed capacity enforcement (never evicting live TEL records).
+//! Delegates ALL registry state-machine transitions directly to
+//! [`selo_verify::Verifier::incept_blindable_registry`] and
+//! [`selo_verify::Verifier::advance_blindable_registry`] (zero hand-rolled TEL validation!):
+//! - `H-B`: Every `bup`/`upd` requires a prior `rip` inception establishing the authoritative
+//!   issuer and chains through `selo-verify` (`Seal::Event { i, s, d }`, contiguous `sn`, exact
+//!   `prior` SAID);
+//! - `H-C`: Querying a superseded historical subject/BLID (e.g., an issued `sn=1` BLID after
+//!   a `sn=2` revocation) fails closed with [`TelProofError::Superseded`] (`409 Conflict`)
+//!   rather than serving stale status;
+//! - `M-D`: Enforces per-issuer registry quotas (`MAX_REGISTRIES_PER_ISSUER`) alongside the
+//!   global cap and NEVER refuses updates/revocations to already-registered registries.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use base64::Engine as _;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
+use keri::BlindableRegistryState;
 use keri_codec::{Deserialize as KeriDeserialize, JsonLimits};
-use keri_events::{BlindableIlk, BlindableTelEvent, KeriEvent, Seal};
+use keri_events::{BlindableIlk, BlindableTelEvent, Identifier, KeriEvent, Seal};
 use selo_core::{ControllerAid, EventSaid, SequenceNo};
 use selo_verify::{VerificationPolicy, VerifiedKel, Verifier};
 use serde::{Deserialize, Serialize};
 
 const TEL_JSON_LIMITS: JsonLimits = JsonLimits::new(1024, 32);
+
+/// Maximum distinct Blindable TEL registries tracked globally in memory.
+const MAX_REGISTRIES: usize = 4_096;
+
+/// Maximum distinct Blindable TEL registries allowed per issuer AID (`M-D`).
+const MAX_REGISTRIES_PER_ISSUER: usize = 64;
+
+/// Maximum sequential events retained per registry chain (`rip` + updates).
+const MAX_EVENTS_PER_REGISTRY: usize = 256;
 
 /// Failure parsing, storing, or verifying a Blindable TEL status proof.
 #[derive(Clone, Debug, Eq, PartialEq, thiserror::Error)]
@@ -30,12 +44,24 @@ pub enum TelProofError {
         /// Diagnostic parser or binding failure.
         reason: String,
     },
-    /// Attempted to overwrite an existing TEL record with a non-advancing sequence number
-    /// or a mismatched `prior` SAID (revocation rollback rejected).
+    /// Attempted to advance an unknown registry without `rip`, roll back, skip a sequence
+    /// number, fork `prior`, or change issuer.
     #[error("TEL transition rejected: {reason}")]
     RollbackOrForkRejected {
         /// Diagnostic description.
         reason: String,
+    },
+    /// Queried `subject_said` / `BLID` was superseded by a newer registry head (e.g. revoked).
+    #[error(
+        "TEL subject {queried_subject} was superseded by head sequence {head_sn} (event {head_said})"
+    )]
+    Superseded {
+        /// Subject/BLID queried by the caller.
+        queried_subject: String,
+        /// Current authoritative registry head sequence number.
+        head_sn: u64,
+        /// Current authoritative registry head event SAID.
+        head_said: String,
     },
     /// No Blindable TEL record was found for `(registry_said, subject_said)`.
     #[error("no Blindable TEL status record found for registry {registry_said}")]
@@ -49,7 +75,8 @@ pub enum TelProofError {
         /// Diagnostic verification failure.
         reason: String,
     },
-    /// TEL registry index reached capacity; refusing fail-closed instead of evicting records.
+    /// TEL registry index reached global or per-issuer capacity (new registries refused;
+    /// updates/revocations to existing registries are never blocked).
     #[error("TEL registry capacity exceeded")]
     CapacityExceeded,
 }
@@ -65,7 +92,8 @@ pub struct TelSubmission {
     pub subject_said: String,
     /// Issuer controller AID whose KEL anchors this TEL transition.
     pub issuer_aid: ControllerAid,
-    /// Sequence number of the issuer's anchoring KEL event (`ixn`/`rot` carrying the seal).
+    /// Sequence number of the issuer's anchoring KEL event (`ixn`/`rot` carrying
+    /// `Seal::Event { i: registry, s: tel_sn, d: tel_said }`).
     pub anchoring_kel_sn: SequenceNo,
     /// Canonical JSON bytes of the `rip`, `upd`, or `bup` Blindable TEL event.
     pub tel_event_json: String,
@@ -94,13 +122,47 @@ pub struct TelEventRecord {
     pub anchoring_kel_sn: SequenceNo,
 }
 
+/// Result of looking up a current Blindable TEL head together with its complete `[rip, ..., head]`
+/// event chain for self-contained offline verification.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct TelLookupHit {
+    /// Current head TEL event record matching the queried `subject_said`.
+    pub head: TelEventRecord,
+    /// Complete canonical JSON chain `[rip, sn=1, ..., head]`.
+    pub registry_chain_json: Vec<String>,
+}
+
 /// Witness-anchored Blindable TEL status proof returned by `selo-gateway`.
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 pub struct AnchoredTelStatusProof {
-    /// Validated Blindable TEL event record (`rip`/`upd`/`bup`).
+    /// Validated current-head Blindable TEL event record (`rip`/`upd`/`bup`).
     pub tel: TelEventRecord,
-    /// Raw CESR frames of the issuer's complete verified KEL fetched from witnesses.
+    /// Complete canonical JSON chain `[rip, ..., head]` verified via `selo-verify`.
+    pub registry_chain_json: Vec<String>,
+    /// Raw CESR frames (KEL events + pooled witness receipts) of the issuer's verified KEL.
     pub anchoring_kel_frames_b64: Vec<String>,
+}
+
+/// Current snapshot of one registry needed to verify a candidate transition off-actor.
+#[derive(Clone, Debug)]
+pub struct RegistryHeadSnapshot {
+    /// Authoritative issuer AID established by `rip`.
+    pub issuer_aid: ControllerAid,
+    /// Current `selo-verify` / `keri` Blindable TEL state machine.
+    pub state: BlindableRegistryState,
+    /// Current head record.
+    pub head: TelEventRecord,
+}
+
+/// Pre-verified Blindable TEL transition ready for atomic commit inside [`TelRegistryActor`].
+#[derive(Clone, Debug)]
+pub struct VerifiedTelTransition {
+    /// Validated event record.
+    pub record: TelEventRecord,
+    /// Successor `BlindableRegistryState` produced by `selo-verify`.
+    pub next_state: BlindableRegistryState,
+    /// Expected prior head SAID (`None` for `rip` inception; `Some(head_said)` for `bup`/`upd`).
+    pub expected_prior_head: Option<EventSaid>,
 }
 
 const fn ilk_str(ilk: BlindableIlk) -> &'static str {
@@ -135,68 +197,24 @@ fn prior_said_of_event(parsed: &BlindableTelEvent<'_>) -> Option<EventSaid> {
     }
 }
 
-/// Parse `submission.tel_event_json`, bind its `subject_said` and issuer, and prove that
-/// `verified_kel` seals the parsed event's actual SAID at `submission.anchoring_kel_sn`.
+/// Lightly extract the target `registry_said` from `tel_event_json` before fetching the
+/// current registry snapshot from [`TelRegistryActor`].
 ///
 /// # Errors
-/// Returns [`TelProofError`] if the TEL JSON is malformed, `subject_said` or `issuer_aid`
-/// does not match the parsed event, or `verified_kel` does not seal `parsed.said()` at
-/// `anchoring_kel_sn`.
-pub fn validate_and_build_tel_record(
-    submission: &TelSubmission,
-    verified_kel: &VerifiedKel,
-) -> Result<TelEventRecord, TelProofError> {
-    let parsed =
-        BlindableTelEvent::deserialize(submission.tel_event_json.as_bytes(), TEL_JSON_LIMITS)
-            .map_err(|err| TelProofError::InvalidTelEvent {
-                reason: err.to_string(),
-            })?;
-    if let BlindableTelEvent::Inception(rip) = &parsed
-        && rip.issuer() != submission.issuer_aid.as_identifier()
-    {
-        return Err(TelProofError::InvalidTelEvent {
-            reason: String::from("rip issuer field does not match submission.issuer_aid"),
-        });
-    }
-    let expected_subject = expected_subject_for_event(&parsed);
-    if submission.subject_said != expected_subject {
-        return Err(TelProofError::InvalidTelEvent {
-            reason: String::from(
-                "subject_said does not match the TEL event's cryptographic subject",
-            ),
-        });
-    }
-
-    let tel_event_said = EventSaid::new(parsed.said().clone().into_static());
-    verify_kel_seals_tel_said(
-        verified_kel,
-        &submission.issuer_aid,
-        submission.anchoring_kel_sn,
-        &tel_event_said,
-    )?;
-
-    let tel_sn =
-        u64::try_from(parsed.sn().value()).map_err(|_overflow| TelProofError::InvalidTelEvent {
-            reason: String::from("TEL sequence number exceeds u64"),
+/// Returns [`TelProofError::InvalidTelEvent`] if the JSON is not a valid Blindable TEL event.
+pub fn parse_tel_registry_said(tel_event_json: &str) -> Result<String, TelProofError> {
+    let parsed = BlindableTelEvent::deserialize(tel_event_json.as_bytes(), TEL_JSON_LIMITS)
+        .map_err(|err| TelProofError::InvalidTelEvent {
+            reason: err.to_string(),
         })?;
-    Ok(TelEventRecord {
-        registry_said: parsed.registry().to_qb64(),
-        subject_said: submission.subject_said.clone(),
-        issuer_aid: submission.issuer_aid.clone(),
-        tel_ilk: ilk_str(parsed.ilk()).to_owned(),
-        tel_event_said,
-        prior_tel_said: prior_said_of_event(&parsed),
-        tel_sn,
-        tel_event_json: submission.tel_event_json.clone(),
-        anchoring_kel_sn: submission.anchoring_kel_sn,
-    })
+    Ok(parsed.registry().to_qb64())
 }
 
-fn verify_kel_seals_tel_said(
+fn verify_anchoring_sn_matches_event_seal(
     verified_kel: &VerifiedKel,
     expected_issuer: &ControllerAid,
     anchoring_kel_sn: SequenceNo,
-    expected_said: &EventSaid,
+    parsed: &BlindableTelEvent<'_>,
 ) -> Result<(), TelProofError> {
     let verified_issuer = ControllerAid::new(verified_kel.state().prefix().clone().into_static())
         .map_err(|err| TelProofError::UnanchoredTimelinessProof {
@@ -221,160 +239,375 @@ fn verify_kel_seals_tel_said(
                 reason: err.to_string(),
             }
         })?;
-    let expected = expected_said.as_said();
-    let sealed = anchoring_event.anchors().iter().any(|seal| match seal {
-        Seal::Digest { d } | Seal::Event { d, .. } | Seal::Source { d, .. } => d == expected,
-        Seal::Root { rd } => rd == expected,
-        _ => false,
+    let sealed = anchoring_event.anchors().iter().any(|seal| {
+        matches!(
+            seal,
+            Seal::Event {
+                i: Identifier::SelfAddressing(registry),
+                s,
+                d,
+            } if registry == parsed.registry()
+                && s.value() == parsed.sn().value()
+                && d == parsed.said()
+        )
     });
     if !sealed {
         return Err(TelProofError::UnanchoredTimelinessProof {
-            reason: String::from("anchoring KEL event does not seal the Blindable TEL event SAID"),
+            reason: String::from(
+                "declared anchoring_kel_sn does not carry Seal::Event for (registry, sn, said)",
+            ),
         });
     }
     Ok(())
 }
 
-#[derive(Clone, Debug, Eq, Ord, PartialEq, PartialOrd)]
-struct TelLookupKey {
-    registry_said: String,
-    subject_said: String,
+enum RegistryAdvanceOutcome {
+    Advanced {
+        next_state: Box<BlindableRegistryState>,
+        expected_prior_head: Option<EventSaid>,
+    },
+    Idempotent(Box<VerifiedTelTransition>),
 }
 
-const MAX_TEL_ENTRIES: usize = 8_192;
+fn advance_verified_registry_state(
+    parsed: &BlindableTelEvent<'_>,
+    tel_event_said: &EventSaid,
+    tel_sn: u64,
+    submission: &TelSubmission,
+    verified_kel: &VerifiedKel,
+    existing: Option<&RegistryHeadSnapshot>,
+    policy: VerificationPolicy,
+) -> Result<RegistryAdvanceOutcome, TelProofError> {
+    let verifier = Verifier::new(policy);
+    match (parsed, existing) {
+        (BlindableTelEvent::Inception(rip), None) => {
+            if rip.issuer() != submission.issuer_aid.as_identifier() {
+                return Err(TelProofError::InvalidTelEvent {
+                    reason: String::from("rip issuer field does not match submission.issuer_aid"),
+                });
+            }
+            let next_state = verifier
+                .incept_blindable_registry(submission.tel_event_json.as_bytes(), verified_kel)
+                .map_err(|err| TelProofError::UnanchoredTimelinessProof {
+                    reason: err.to_string(),
+                })?;
+            Ok(RegistryAdvanceOutcome::Advanced {
+                next_state: Box::new(next_state),
+                expected_prior_head: None,
+            })
+        }
+        (BlindableTelEvent::Inception(_), Some(head_snap)) => {
+            if head_snap.head.tel_sn == 0
+                && &head_snap.head.tel_event_said == tel_event_said
+                && head_snap.issuer_aid == submission.issuer_aid
+            {
+                return Ok(RegistryAdvanceOutcome::Idempotent(Box::new(
+                    VerifiedTelTransition {
+                        record: head_snap.head.clone(),
+                        next_state: head_snap.state.clone(),
+                        expected_prior_head: None,
+                    },
+                )));
+            }
+            Err(TelProofError::RollbackOrForkRejected {
+                reason: String::from("registry already incepted; cannot overwrite with rip"),
+            })
+        }
+        (BlindableTelEvent::BlindedUpdate(_) | BlindableTelEvent::Update(_), None) => {
+            Err(TelProofError::RollbackOrForkRejected {
+                reason: String::from(
+                    "registry must be incepted via rip before submitting bup/upd updates",
+                ),
+            })
+        }
+        (BlindableTelEvent::BlindedUpdate(_) | BlindableTelEvent::Update(_), Some(head_snap)) => {
+            if head_snap.issuer_aid != submission.issuer_aid {
+                return Err(TelProofError::RollbackOrForkRejected {
+                    reason: String::from("TEL issuer does not match registry rip issuer"),
+                });
+            }
+            if tel_sn == head_snap.head.tel_sn && &head_snap.head.tel_event_said == tel_event_said {
+                return Ok(RegistryAdvanceOutcome::Idempotent(Box::new(
+                    VerifiedTelTransition {
+                        record: head_snap.head.clone(),
+                        next_state: head_snap.state.clone(),
+                        expected_prior_head: head_snap.head.prior_tel_said.clone(),
+                    },
+                )));
+            }
+            if tel_sn <= head_snap.head.tel_sn {
+                return Err(TelProofError::RollbackOrForkRejected {
+                    reason: format!(
+                        "TEL sequence {tel_sn} cannot roll back or replace head sequence {}",
+                        head_snap.head.tel_sn
+                    ),
+                });
+            }
+            let next_state = verifier
+                .advance_blindable_registry(
+                    &head_snap.state,
+                    submission.tel_event_json.as_bytes(),
+                    verified_kel,
+                )
+                .map_err(|err| {
+                    let msg = err.to_string();
+                    if msg.contains("seal") || msg.contains("witness") {
+                        TelProofError::UnanchoredTimelinessProof { reason: msg }
+                    } else {
+                        TelProofError::RollbackOrForkRejected { reason: msg }
+                    }
+                })?;
+            Ok(RegistryAdvanceOutcome::Advanced {
+                next_state: Box::new(next_state),
+                expected_prior_head: Some(head_snap.head.tel_event_said.clone()),
+            })
+        }
+    }
+}
 
-/// Pure Bombay actor indexing witness-anchored Blindable TEL records in memory (zero DB),
-/// enforcing strictly monotonic `tel_sn`, matching `prior` SAID chains, and fail-closed
-/// capacity bounds.
+/// Verify `submission` against `verified_kel` and the optional current `existing` registry
+/// head strictly through [`selo_verify::Verifier::incept_blindable_registry`] /
+/// [`selo_verify::Verifier::advance_blindable_registry`] (`H-B`).
+///
+/// # Errors
+/// Returns [`TelProofError`] if parsing, subject binding, `rip`-first requirement, issuer
+/// continuity, `selo-verify` state transition, or `anchoring_kel_sn` seal binding fails.
+pub fn verify_tel_transition(
+    submission: &TelSubmission,
+    verified_kel: &VerifiedKel,
+    existing: Option<&RegistryHeadSnapshot>,
+    policy: VerificationPolicy,
+) -> Result<VerifiedTelTransition, TelProofError> {
+    let parsed =
+        BlindableTelEvent::deserialize(submission.tel_event_json.as_bytes(), TEL_JSON_LIMITS)
+            .map_err(|err| TelProofError::InvalidTelEvent {
+                reason: err.to_string(),
+            })?;
+    let expected_subject = expected_subject_for_event(&parsed);
+    if submission.subject_said != expected_subject {
+        return Err(TelProofError::InvalidTelEvent {
+            reason: String::from(
+                "subject_said does not match the TEL event's cryptographic subject",
+            ),
+        });
+    }
+    let tel_event_said = EventSaid::new(parsed.said().clone().into_static());
+    let tel_sn =
+        u64::try_from(parsed.sn().value()).map_err(|_overflow| TelProofError::InvalidTelEvent {
+            reason: String::from("TEL sequence number exceeds u64"),
+        })?;
+
+    let (next_state, expected_prior_head) = match advance_verified_registry_state(
+        &parsed,
+        &tel_event_said,
+        tel_sn,
+        submission,
+        verified_kel,
+        existing,
+        policy,
+    )? {
+        RegistryAdvanceOutcome::Idempotent(transition) => return Ok(*transition),
+        RegistryAdvanceOutcome::Advanced {
+            next_state,
+            expected_prior_head,
+        } => (*next_state, expected_prior_head),
+    };
+
+    verify_anchoring_sn_matches_event_seal(
+        verified_kel,
+        &submission.issuer_aid,
+        submission.anchoring_kel_sn,
+        &parsed,
+    )?;
+
+    let record = TelEventRecord {
+        registry_said: parsed.registry().to_qb64(),
+        subject_said: submission.subject_said.clone(),
+        issuer_aid: submission.issuer_aid.clone(),
+        tel_ilk: ilk_str(parsed.ilk()).to_owned(),
+        tel_event_said,
+        prior_tel_said: prior_said_of_event(&parsed),
+        tel_sn,
+        tel_event_json: submission.tel_event_json.clone(),
+        anchoring_kel_sn: submission.anchoring_kel_sn,
+    };
+    Ok(VerifiedTelTransition {
+        record,
+        next_state,
+        expected_prior_head,
+    })
+}
+
+struct RegistryLedger {
+    issuer_aid: ControllerAid,
+    state: BlindableRegistryState,
+    head: TelEventRecord,
+    chain_json: Vec<String>,
+    known_subjects: BTreeSet<String>,
+}
+
+/// Pure Bombay actor indexing witness-anchored Blindable TEL registries in memory (zero DB),
+/// enforcing `rip`-first `selo-verify` FSM progression, fail-closed superseded-BLID
+/// rejection (`H-C`), and per-issuer quotas that never block updates to existing registries
+/// (`M-D`).
 #[derive(Default)]
 pub struct TelRegistryActor {
-    entries: BTreeMap<TelLookupKey, TelEventRecord>,
-    registry_heads: BTreeMap<String, TelEventRecord>,
+    registries: BTreeMap<String, RegistryLedger>,
+    issuer_registry_counts: BTreeMap<ControllerAid, usize>,
 }
 
 #[bombay::actor]
 impl TelRegistryActor {
-    /// Store a pre-verified, witness-anchored [`TelEventRecord`], rejecting rollbacks,
-    /// broken `prior` chains, issuer changes, or capacity overflow.
+    /// Read the current [`RegistryHeadSnapshot`] for `registry_said` so the edge layer can
+    /// verify a candidate transition off-actor via `selo-verify`.
+    #[must_use]
+    pub fn registry_head_snapshot(&self, registry_said: String) -> Option<RegistryHeadSnapshot> {
+        self.registries
+            .get(&registry_said)
+            .map(|ledger| RegistryHeadSnapshot {
+                issuer_aid: ledger.issuer_aid.clone(),
+                state: ledger.state.clone(),
+                head: ledger.head.clone(),
+            })
+    }
+
+    /// Atomically commit a `selo-verify`-verified [`VerifiedTelTransition`], re-checking
+    /// optimistic concurrency on `expected_prior_head` and enforcing per-issuer/global
+    /// registry quotas strictly on NEW registries (never blocking revocations on existing
+    /// registries!).
     ///
     /// # Errors
     /// Returns [`TelProofError::RollbackOrForkRejected`] or [`TelProofError::CapacityExceeded`].
-    pub fn store_verified_tel_record(
+    pub fn commit_verified_transition(
         &mut self,
-        record: TelEventRecord,
+        transition: VerifiedTelTransition,
     ) -> Result<TelEventRecord, TelProofError> {
-        let key = TelLookupKey {
-            registry_said: record.registry_said.clone(),
-            subject_said: record.subject_said.clone(),
-        };
-        if let Some(existing) = self.registry_heads.get(&record.registry_said) {
-            if existing.issuer_aid != record.issuer_aid {
+        let VerifiedTelTransition {
+            record,
+            next_state,
+            expected_prior_head,
+        } = transition;
+
+        if let Some(ledger) = self.registries.get_mut(&record.registry_said) {
+            if ledger.issuer_aid != record.issuer_aid {
                 return Err(TelProofError::RollbackOrForkRejected {
-                    reason: String::from("TEL issuer does not match registry head"),
+                    reason: String::from("TEL issuer does not match registry rip issuer"),
                 });
             }
-            if record.tel_event_said == existing.tel_event_said && record.tel_sn == existing.tel_sn
+            if record.tel_sn == ledger.head.tel_sn
+                && record.tel_event_said == ledger.head.tel_event_said
             {
-                return Ok(existing.clone());
+                return Ok(ledger.head.clone());
             }
-            if record.tel_sn <= existing.tel_sn {
+            let expected_sn = ledger.head.tel_sn.checked_add(1);
+            if expected_sn != Some(record.tel_sn)
+                || expected_prior_head.as_ref() != Some(&ledger.head.tel_event_said)
+                || record.prior_tel_said.as_ref() != Some(&ledger.head.tel_event_said)
+            {
                 return Err(TelProofError::RollbackOrForkRejected {
-                    reason: format!(
-                        "TEL sequence {} cannot roll back or replace head sequence {}",
-                        record.tel_sn, existing.tel_sn
+                    reason: String::from(
+                        "concurrent or non-contiguous TEL update rejected against registry head",
                     ),
                 });
             }
-            let expected_next = existing.tel_sn.checked_add(1);
-            if expected_next == Some(record.tel_sn)
-                && record.prior_tel_said.as_ref() != Some(&existing.tel_event_said)
-            {
-                return Err(TelProofError::RollbackOrForkRejected {
-                    reason: String::from("TEL prior SAID does not match current registry head"),
-                });
+            if ledger.chain_json.len() >= MAX_EVENTS_PER_REGISTRY {
+                return Err(TelProofError::CapacityExceeded);
             }
+            ledger.state = next_state;
+            ledger.chain_json.push(record.tel_event_json.clone());
+            let _ = ledger.known_subjects.insert(record.subject_said.clone());
+            ledger.head = record.clone();
+            return Ok(record);
         }
-        if !self.entries.contains_key(&key) && self.entries.len() >= MAX_TEL_ENTRIES {
+
+        // New registry: MUST be a `rip` inception (`sn == 0`, `expected_prior_head == None`).
+        if record.tel_sn != 0 || expected_prior_head.is_some() {
+            return Err(TelProofError::RollbackOrForkRejected {
+                reason: String::from("new registry must start with sn=0 rip inception"),
+            });
+        }
+        let issuer_count = self
+            .issuer_registry_counts
+            .get(&record.issuer_aid)
+            .copied()
+            .unwrap_or(0);
+        if issuer_count >= MAX_REGISTRIES_PER_ISSUER || self.registries.len() >= MAX_REGISTRIES {
             return Err(TelProofError::CapacityExceeded);
         }
+        let next_issuer_count = issuer_count
+            .checked_add(1)
+            .ok_or(TelProofError::CapacityExceeded)?;
         let _ = self
-            .registry_heads
-            .insert(record.registry_said.clone(), record.clone());
-        let _ = self.entries.insert(key, record.clone());
+            .issuer_registry_counts
+            .insert(record.issuer_aid.clone(), next_issuer_count);
+        let mut known_subjects = BTreeSet::new();
+        let _ = known_subjects.insert(record.subject_said.clone());
+        let _ = self.registries.insert(
+            record.registry_said.clone(),
+            RegistryLedger {
+                issuer_aid: record.issuer_aid.clone(),
+                state: next_state,
+                head: record.clone(),
+                chain_json: vec![record.tel_event_json.clone()],
+                known_subjects,
+            },
+        );
         Ok(record)
     }
 
-    /// Look up the latest Blindable TEL record for `(registry_said, subject_said)`.
+    /// Look up the current authoritative Blindable TEL head for `(registry_said, subject_said)`.
+    ///
+    /// Returns [`TelProofError::Superseded`] (`409 Conflict`) if `subject_said` belonged to
+    /// an earlier sequence number of this registry that has since been superseded (e.g., an
+    /// issued `BLID` after revocation!).
     ///
     /// # Errors
-    /// Returns [`TelProofError::NotFound`] if no record is indexed for that key.
+    /// Returns [`TelProofError::Superseded`] or [`TelProofError::NotFound`].
     pub fn lookup_tel_event(
         &self,
         registry_said: String,
         subject_said: String,
-    ) -> Result<TelEventRecord, TelProofError> {
-        let key = TelLookupKey {
-            registry_said: registry_said.clone(),
-            subject_said,
-        };
-        self.entries
-            .get(&key)
-            .cloned()
-            .ok_or(TelProofError::NotFound { registry_said })
+    ) -> Result<TelLookupHit, TelProofError> {
+        let ledger = self
+            .registries
+            .get(&registry_said)
+            .ok_or(TelProofError::NotFound { registry_said })?;
+        if ledger.head.subject_said == subject_said {
+            return Ok(TelLookupHit {
+                head: ledger.head.clone(),
+                registry_chain_json: ledger.chain_json.clone(),
+            });
+        }
+        if ledger.known_subjects.contains(&subject_said) {
+            return Err(TelProofError::Superseded {
+                queried_subject: subject_said,
+                head_sn: ledger.head.tel_sn,
+                head_said: ledger.head.tel_event_said.to_qb64(),
+            });
+        }
+        Err(TelProofError::NotFound {
+            registry_said: ledger.head.registry_said.clone(),
+        })
     }
 }
 
-/// Offline verifier helper proving that `proof.tel.tel_event_json` parses cleanly, matches
-/// every declared metadata field (`said`, `registry`, `ilk`, `sn`, `issuer`, `subject_said`),
-/// and is cryptographically sealed inside `proof.anchoring_kel_frames_b64` at `anchoring_kel_sn`.
+/// Offline verifier proving that `proof.anchoring_kel_frames_b64` verifies under `policy`,
+/// `proof.registry_chain_json` replays cleanly from `rip` through `proof.tel` via
+/// [`selo_verify::Verifier::incept_blindable_registry`] and
+/// [`selo_verify::Verifier::advance_blindable_registry`], and every field of `proof.tel`
+/// cryptographically matches the chain head and its anchoring KEL event (`H-B` / `H-C`).
 ///
 /// # Errors
-/// Returns [`TelProofError`] on any JSON/metadata mismatch or unanchored KEL failure.
+/// Returns [`TelProofError`] on any chain, metadata, KEL, or witness-floor mismatch.
 pub fn verify_anchored_tel_timeliness(
     proof: &AnchoredTelStatusProof,
     policy: VerificationPolicy,
 ) -> Result<(), TelProofError> {
-    let parsed =
-        BlindableTelEvent::deserialize(proof.tel.tel_event_json.as_bytes(), TEL_JSON_LIMITS)
-            .map_err(|err| TelProofError::InvalidTelEvent {
-                reason: err.to_string(),
-            })?;
-
-    // H6: bind every declared metadata field strictly to the parsed BlindableTelEvent!
-    let parsed_said = EventSaid::new(parsed.said().clone().into_static());
-    if parsed_said != proof.tel.tel_event_said {
+    if proof.registry_chain_json.is_empty() {
         return Err(TelProofError::InvalidTelEvent {
-            reason: String::from("parsed TEL event SAID does not match proof.tel.tel_event_said"),
+            reason: String::from("registry_chain_json must contain at least the rip inception"),
         });
     }
-    if parsed.registry().to_qb64() != proof.tel.registry_said {
-        return Err(TelProofError::InvalidTelEvent {
-            reason: String::from("parsed TEL registry does not match proof.tel.registry_said"),
-        });
-    }
-    if ilk_str(parsed.ilk()) != proof.tel.tel_ilk {
-        return Err(TelProofError::InvalidTelEvent {
-            reason: String::from("parsed TEL ilk does not match proof.tel.tel_ilk"),
-        });
-    }
-    if parsed.sn().value() != u128::from(proof.tel.tel_sn) {
-        return Err(TelProofError::InvalidTelEvent {
-            reason: String::from("parsed TEL sequence number does not match proof.tel.tel_sn"),
-        });
-    }
-    if let BlindableTelEvent::Inception(rip) = &parsed
-        && rip.issuer() != proof.tel.issuer_aid.as_identifier()
-    {
-        return Err(TelProofError::InvalidTelEvent {
-            reason: String::from("parsed rip issuer does not match proof.tel.issuer_aid"),
-        });
-    }
-    if expected_subject_for_event(&parsed) != proof.tel.subject_said {
-        return Err(TelProofError::InvalidTelEvent {
-            reason: String::from("parsed TEL subject does not match proof.tel.subject_said"),
-        });
-    }
-
     let mut kel_stream = Vec::new();
     for encoded in &proof.anchoring_kel_frames_b64 {
         let frame = URL_SAFE_NO_PAD.decode(encoded.as_bytes()).map_err(|err| {
@@ -385,16 +618,67 @@ pub fn verify_anchored_tel_timeliness(
         kel_stream.extend_from_slice(&frame);
     }
 
-    let verified_kel = Verifier::new(policy)
-        .verify_kel_stream(&kel_stream)
+    let verifier = Verifier::new(policy);
+    let verified_kel = verifier.verify_kel_stream(&kel_stream).map_err(|err| {
+        TelProofError::UnanchoredTimelinessProof {
+            reason: err.to_string(),
+        }
+    })?;
+
+    let (first_json, rest_json) =
+        proof
+            .registry_chain_json
+            .split_first()
+            .ok_or_else(|| TelProofError::InvalidTelEvent {
+                reason: String::from("empty registry chain"),
+            })?;
+    let mut reg_state = verifier
+        .incept_blindable_registry(first_json.as_bytes(), &verified_kel)
         .map_err(|err| TelProofError::UnanchoredTimelinessProof {
             reason: err.to_string(),
         })?;
+    for next_json in rest_json {
+        reg_state = verifier
+            .advance_blindable_registry(&reg_state, next_json.as_bytes(), &verified_kel)
+            .map_err(|err| TelProofError::UnanchoredTimelinessProof {
+                reason: err.to_string(),
+            })?;
+    }
 
-    verify_kel_seals_tel_said(
+    let head_json =
+        proof
+            .registry_chain_json
+            .last()
+            .ok_or_else(|| TelProofError::InvalidTelEvent {
+                reason: String::from("empty registry chain"),
+            })?;
+    if head_json != &proof.tel.tel_event_json {
+        return Err(TelProofError::InvalidTelEvent {
+            reason: String::from("proof.tel.tel_event_json does not match registry chain head"),
+        });
+    }
+
+    let parsed_head = BlindableTelEvent::deserialize(head_json.as_bytes(), TEL_JSON_LIMITS)
+        .map_err(|err| TelProofError::InvalidTelEvent {
+            reason: err.to_string(),
+        })?;
+    let parsed_said = EventSaid::new(parsed_head.said().clone().into_static());
+    if parsed_said != proof.tel.tel_event_said
+        || parsed_head.registry().to_qb64() != proof.tel.registry_said
+        || ilk_str(parsed_head.ilk()) != proof.tel.tel_ilk
+        || parsed_head.sn().value() != u128::from(proof.tel.tel_sn)
+        || expected_subject_for_event(&parsed_head) != proof.tel.subject_said
+        || prior_said_of_event(&parsed_head) != proof.tel.prior_tel_said
+    {
+        return Err(TelProofError::InvalidTelEvent {
+            reason: String::from("proof.tel metadata does not match verified chain head"),
+        });
+    }
+
+    verify_anchoring_sn_matches_event_seal(
         &verified_kel,
         &proof.tel.issuer_aid,
         proof.tel.anchoring_kel_sn,
-        &parsed_said,
+        &parsed_head,
     )
 }

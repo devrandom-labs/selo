@@ -4,6 +4,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::convert::Infallible;
 use std::io;
+use std::marker::PhantomData;
 use std::num::NonZeroUsize;
 
 use bombay::MailboxCapacity;
@@ -27,7 +28,9 @@ use selo_verify::{DEFAULT_MAX_STREAM_FRAMES, VerificationPolicy, VerifiedKel, Ve
 use crate::backend_call::asked;
 use crate::kel_commit_gate::ReadKelLog;
 use crate::kel_entity::{CommittedKelRecord, KelAggregateState, KelLogHealth, parse_key_event};
-use crate::receipt_store::{ReadReceipt, ReceiptCoordinate, ReceiptLookup};
+use crate::receipt_store::{
+    ReadReceipt, ReadReceiptRange, ReceiptCoordinate, ReceiptLookup, ReceiptRange,
+};
 use crate::registrar::ResolveControllerKeyState;
 use crate::store_fault::StoreFault;
 
@@ -120,6 +123,121 @@ where
         };
         Outcome::Completed(KelRangeSettlement { ticket, answer })
     }
+}
+
+/// Marker distinguishing the committed-KEL range worker (`WitnessIngress::query_kel_range`).
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub struct KelEventsScope;
+
+/// Marker distinguishing the witness-receipt range worker (`WitnessIngress::query_receipt_range`).
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub struct WitnessReceiptsScope;
+
+/// Serves bounded read-only [`KelRange`] pages of witness-signed receipts from a
+/// [`ReadReceiptRange`] backend.
+#[derive(Clone, Debug)]
+pub struct WitnessReceiptQuery<Receipts> {
+    receipts: Receipts,
+}
+
+impl<Receipts> WitnessReceiptQuery<Receipts> {
+    /// Serve witness receipt range queries from `receipts`.
+    #[must_use]
+    pub const fn new(receipts: Receipts) -> Self {
+        Self { receipts }
+    }
+}
+
+impl<Receipts> Service<QueryKelRange, Infallible> for WitnessReceiptQuery<Receipts>
+where
+    Receipts: Service<ReadReceiptRange, StoreFault> + Clone + 'static,
+{
+    type Runner = Self;
+
+    fn prepare(&mut self) -> Self {
+        self.clone()
+    }
+
+    async fn run(
+        mut service: Self,
+        operation: QueryKelRange,
+    ) -> Outcome<QueryKelRange, Infallible> {
+        let ticket = operation.ticket;
+        let query = operation.query;
+        let answer = match asked(
+            &mut service.receipts,
+            ReadReceiptRange {
+                subject: query.subject.clone(),
+                from_sn: query.from_sn,
+                limit: query.limit,
+            },
+        )
+        .await
+        {
+            Outcome::Completed(range) => paginate_receipt_range(&range, &query),
+            Outcome::Rejected { .. } | Outcome::Uncertain { .. } => {
+                Err(WitnessRefusal::Unavailable)
+            }
+        };
+        Outcome::Completed(KelRangeSettlement { ticket, answer })
+    }
+}
+
+/// Build one wire-bounded [`KelRange`] page of signed witness receipts from `range`.
+///
+/// # Errors
+/// Returns [`WitnessRefusal::Unavailable`] if a single receipt exceeds wire bounds or
+/// sequence progression overflows.
+pub fn paginate_receipt_range(range: &ReceiptRange, query: &KelRangeQuery) -> KelRangeAnswer {
+    if range.receipts.is_empty() {
+        let empty = FrameBatch::new(Vec::new()).map_err(|_bound| WitnessRefusal::Unavailable)?;
+        return KelRange::new(empty, RangeCompleteness::Complete)
+            .map_err(|_range| WitnessRefusal::Unavailable);
+    }
+    let max_items = usize::from(query.limit.get()).min(MAX_FRAME_BATCH_ITEMS);
+    let mut frames = Vec::new();
+    let mut bytes_used = 0_usize;
+    let mut overflow_resume: Option<SequenceNo> = None;
+    let mut last_packed_sn: Option<SequenceNo> = None;
+
+    for recorded in &range.receipts {
+        if frames.len() >= max_items {
+            overflow_resume = Some(recorded.sn);
+            break;
+        }
+        let frame_len = recorded.receipt.as_bytes().len();
+        let Some(updated) = bytes_used.checked_add(frame_len) else {
+            overflow_resume = Some(recorded.sn);
+            break;
+        };
+        if updated > MAX_FRAME_BATCH_BYTES {
+            overflow_resume = Some(recorded.sn);
+            break;
+        }
+        bytes_used = updated;
+        frames.push(recorded.receipt.clone());
+        last_packed_sn = Some(recorded.sn);
+    }
+    if frames.is_empty() {
+        return Err(WitnessRefusal::Unavailable);
+    }
+
+    let completeness = if let Some(resume_from) = overflow_resume {
+        RangeCompleteness::More { resume_from }
+    } else if range.receipts.len() >= usize::from(query.limit.get()) {
+        let last_sn = last_packed_sn.ok_or(WitnessRefusal::Unavailable)?;
+        let next_sn = last_sn
+            .value()
+            .checked_add(1)
+            .ok_or(WitnessRefusal::Unavailable)?;
+        RangeCompleteness::More {
+            resume_from: SequenceNo::new(next_sn),
+        }
+    } else {
+        RangeCompleteness::Complete
+    };
+    let batch = FrameBatch::new(frames).map_err(|_bound| WitnessRefusal::Unavailable)?;
+    KelRange::new(batch, completeness).map_err(|_range| WitnessRefusal::Unavailable)
 }
 
 /// Build one wire-bounded [`KelRange`] page from `log` starting at `query.from_sn`.
@@ -599,22 +717,25 @@ where
     }
 }
 
-/// Runs bounded concurrent read-only KEL range queries for [`crate::WitnessIngress`].
+/// Runs bounded concurrent read-only range queries for [`crate::WitnessIngress`],
+/// scoped by `Scope` (`KelEventsScope` for KEL frames or `WitnessReceiptsScope` for receipts).
 #[derive(Debug)]
-pub struct WitnessQueryWorker {
+pub struct WitnessQueryWorker<Scope = KelEventsScope> {
     in_flight: MailboxCapacity,
     tickets: QueryTicketCounter,
     awaiting: BTreeMap<QueryTicket, CallReply<KelRangeAnswer>>,
+    _scope: PhantomData<fn() -> Scope>,
 }
 
-impl WitnessQueryWorker {
-    /// A query worker running at most `in_flight` concurrent read-only KEL range queries.
+impl<Scope> WitnessQueryWorker<Scope> {
+    /// A query worker running at most `in_flight` concurrent read-only range queries.
     #[must_use]
     pub const fn new(in_flight: MailboxCapacity) -> Self {
         Self {
             in_flight,
             tickets: QueryTicketCounter::starting_at(0),
             awaiting: BTreeMap::new(),
+            _scope: PhantomData,
         }
     }
 
@@ -641,7 +762,7 @@ impl WitnessQueryWorker {
     }
 }
 
-impl BehaviorBase for WitnessQueryWorker {
+impl<Scope> BehaviorBase for WitnessQueryWorker<Scope> {
     type Base = Self;
 
     fn base(&self) -> &Self {
@@ -649,7 +770,7 @@ impl BehaviorBase for WitnessQueryWorker {
     }
 }
 
-impl Behavior for WitnessQueryWorker {
+impl<Scope> Behavior for WitnessQueryWorker<Scope> {
     type Protocol = MessageProtocol<MailAddr, WitnessRangeRequest>;
     type Event = WitnessQueryEvent;
     type Sends = SendLayer<

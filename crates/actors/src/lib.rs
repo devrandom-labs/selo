@@ -106,9 +106,10 @@ pub use witness_escrow::{
 };
 pub use witness_ingress::{WitnessClock, WitnessIngress};
 pub use witness_query::{
-    KelRangeAnswer, KelRangeSettlement, KelReadKeyStates, QueryKelRange, QueryTicket,
-    WitnessKelQuery, WitnessQueryWorker, WitnessQuorumKeyStates, WitnessQuorumMember,
-    WitnessRangeRequest, paginate_committed_log,
+    KelEventsScope, KelRangeAnswer, KelRangeSettlement, KelReadKeyStates, QueryKelRange,
+    QueryTicket, WitnessKelQuery, WitnessQueryWorker, WitnessQuorumKeyStates, WitnessQuorumMember,
+    WitnessRangeRequest, WitnessReceiptQuery, WitnessReceiptsScope, paginate_committed_log,
+    paginate_receipt_range,
 };
 pub use witness_receipting::{
     WitnessKelEvent, WitnessReceipting, WitnessTicket, WitnessedKelEvent, WitnessingRefusal,

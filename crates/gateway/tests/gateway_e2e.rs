@@ -21,6 +21,7 @@ mod mesh_support;
 use std::borrow::Cow;
 use std::collections::BTreeMap;
 use std::future::{Future, ready};
+use std::num::NonZeroUsize;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use base64::Engine as _;
@@ -39,11 +40,12 @@ use keri_codec::{
 };
 use keri_events::{
     BlidAttributeBlock, BlindableRegistryInception, BlindableTelEvent, BlindedStateUpdate,
-    RegistryUpdateHeader, Said, Seal, SigningThreshold, TransactionDisclosure, TransactionState,
+    Identifier, RegistryUpdateHeader, Said, Seal, SigningThreshold, TransactionDisclosure,
+    TransactionState,
 };
 use mesh_support::{
     CALL_TIMEOUT, Fallible, GATEWAY_SEED, HUB_SEED, LoopbackDeployment, MeshPlacement, PHONE_SEED,
-    TestOutcome, custody, infra_aid, infra_key, infra_node,
+    TestOutcome, WITNESS_2_SEED, WITNESS_3_SEED, custody, infra_aid, infra_key, infra_node,
 };
 use p256::ecdsa::signature::Signer as _;
 use p256::ecdsa::{Signature as P256Signature, SigningKey as P256SigningKey};
@@ -59,7 +61,7 @@ use selo_gateway::{
     AnchoredTelStatusProof, AuthorizationCodeIssue, CESR_ATTACHMENT_HEADER, CESR_CONTENT_TYPE,
     GatewayRouterState, GatewayTokenSigner, JwkDocument, OAuthLedgerActor, OpenIdConfiguration,
     PkceVerifier, RegisteredClient, TOKEN_EXCHANGE_GRANT_TYPE, TelRegistryActor, TelSubmission,
-    TokenResponse, VpChallenge, VpSubmission, VpVerificationReceipt,
+    TokenResponse, VpChallenge, VpSubmission, VpVerificationReceipt, WitnessPoolClient,
     authorize_challenge_transcript, build_gateway_router, token_exchange_transcript,
     verify_anchored_tel_timeliness, verify_dpop_proof, verify_keri_threshold_signatures,
     vp_challenge_transcript,
@@ -275,6 +277,71 @@ fn build_bup(
 }
 
 #[test]
+fn dpop_rejects_off_curve_es256_y_and_crit_header_and_transcripts_are_domain_separated()
+-> TestOutcome {
+    let p256_key = P256SigningKey::from_slice(&[0x42_u8; 32])?;
+    let token_uri = "https://gw.selo.test/oauth/token";
+    let now = SystemTime::now().duration_since(UNIX_EPOCH)?.as_secs();
+
+    // Fake `y` with same parity MUST be rejected by full P-256 curve point validation!
+    let encoded_pt = p256_key.verifying_key().to_encoded_point(false);
+    let x_b64 = URL_SAFE_NO_PAD.encode(encoded_pt.x().ok_or("missing x")?);
+    let mut fake_y = encoded_pt.y().ok_or("missing y")?.to_vec();
+    fake_y[0] ^= 0xFF;
+    let fake_y_b64 = URL_SAFE_NO_PAD.encode(&fake_y);
+    let fake_header = json!({
+        "typ": "dpop+jwt",
+        "alg": "ES256",
+        "jwk": { "kty": "EC", "crv": "P-256", "x": x_b64, "y": fake_y_b64 }
+    });
+    let fake_payload = json!({ "jti": "fake-y", "htm": "POST", "htu": token_uri, "iat": now });
+    let fake_input = format!(
+        "{}.{}",
+        URL_SAFE_NO_PAD.encode(serde_json::to_vec(&fake_header)?),
+        URL_SAFE_NO_PAD.encode(serde_json::to_vec(&fake_payload)?),
+    );
+    let fake_sig: P256Signature = p256_key.sign(fake_input.as_bytes());
+    let fake_jwt = format!(
+        "{fake_input}.{}",
+        URL_SAFE_NO_PAD.encode(fake_sig.to_bytes())
+    );
+    assert!(verify_dpop_proof(&fake_jwt, "POST", token_uri, now).is_err());
+
+    // Unknown `crit` header in DPoP JWS MUST be rejected!
+    let crit_header = json!({
+        "typ": "dpop+jwt",
+        "alg": "ES256",
+        "crit": ["exp"],
+        "jwk": {
+            "kty": "EC",
+            "crv": "P-256",
+            "x": x_b64,
+            "y": URL_SAFE_NO_PAD.encode(encoded_pt.y().ok_or("missing y")?)
+        }
+    });
+    let crit_input = format!(
+        "{}.{}",
+        URL_SAFE_NO_PAD.encode(serde_json::to_vec(&crit_header)?),
+        URL_SAFE_NO_PAD.encode(serde_json::to_vec(&fake_payload)?),
+    );
+    let crit_sig: P256Signature = p256_key.sign(crit_input.as_bytes());
+    let crit_jwt = format!(
+        "{crit_input}.{}",
+        URL_SAFE_NO_PAD.encode(crit_sig.to_bytes())
+    );
+    assert!(verify_dpop_proof(&crit_jwt, "POST", token_uri, now).is_err());
+
+    // M-A: Domain-separated length-prefixed transcripts NEVER collide across flows even with colons!
+    let vp_tr = vp_challenge_transcript("n1", "a:b:c:d", "E_SUB");
+    let auth_tr = authorize_challenge_transcript("n1", "a", "b", "c", "d", "E_SUB");
+    let exch_tr = token_exchange_transcript("n1", "a", "b", "c", "d", "E_SUB");
+    assert_ne!(vp_tr, auth_tr);
+    assert_ne!(vp_tr, exch_tr);
+    assert_ne!(auth_tr, exch_tr);
+    Ok(())
+}
+
+#[test]
 fn hardware_p256_es256_dpop_and_multisig_threshold_and_csprng_nonces_hold() -> TestOutcome {
     // M8: Verify ES256 (EC P-256) DPoP proof & RFC 7638 EC thumbprint!
     let p256_key = P256SigningKey::from_slice(&[0x42_u8; 32])?;
@@ -331,13 +398,17 @@ fn hardware_p256_es256_dpop_and_multisig_threshold_and_csprng_nonces_hold() -> T
     // 2-of-2 succeeds!
     verify_keri_threshold_signatures(&multi_kel, msg, &[s0, s1])?;
 
-    // H3: OS-CSPRNG nonces never repeat across fresh OAuthLedgerActor restarts!
+    // H3 + M-C: Stateless HMAC-SHA256 challenges never repeat across restarts AND allocate ZERO state!
     let signer = gateway_signer(0x62)?;
-    let mut ledger_a = OAuthLedgerActor::new(signer.clone(), Vec::new());
-    let mut ledger_b = OAuthLedgerActor::new(signer, Vec::new());
+    let ledger_a = OAuthLedgerActor::new(signer.clone(), Vec::new());
+    let ledger_b = OAuthLedgerActor::new(signer, Vec::new());
     let n1 = ledger_a.issue_challenge(String::from("https://rp.selo.test"))?;
     let n2 = ledger_b.issue_challenge(String::from("https://rp.selo.test"))?;
     assert_ne!(n1.nonce, n2.nonce);
+    // 5,000 stateless challenge issuances NEVER hit capacity!
+    for _ in 0..5_000 {
+        let _ = ledger_a.issue_challenge(String::from("https://rp.selo.test"))?;
+    }
     Ok(())
 }
 
@@ -386,7 +457,10 @@ async fn live_mtls_gateway_hardened_auth_tel_and_http_cesr() -> TestOutcome {
 
     let router = build_gateway_router(GatewayRouterState::new(
         gw_app.remote::<WitnessIngress>(hub_node.clone()),
-        gw_app.remote_fan_out::<WitnessIngress>(vec![hub_node.clone()])?,
+        WitnessPoolClient::new(
+            vec![gw_app.remote::<WitnessIngress>(hub_node.clone())],
+            None,
+        ),
         gw_app.remote::<RegistrarIngress>(hub_node),
         gw_app.actor::<OAuthLedgerActor, _>(),
         gw_app.actor::<TelRegistryActor, _>(),
@@ -469,7 +543,8 @@ async fn live_mtls_gateway_hardened_auth_tel_and_http_cesr() -> TestOutcome {
     .await?;
     assert_eq!(status, StatusCode::OK);
 
-    // 3. Blindable TEL (rip + bup sn=1 "issued" + bup sn=2 "revoked") + H6 & H7 defect inversions!
+    // 3. Blindable TEL (`rip` -> `bup` sn=1 "issued" -> `bup` sn=2 "revoked") via selo-verify
+    //    `Seal::Event{i,s,d}` + H-B (rip required), H-C (superseded BLID -> 409), H6/H7 inversions!
     let placeholder = Said::from_matter(
         MatterBuilder::new()
             .with_code(DigestCode::Blake3_256)
@@ -488,6 +563,7 @@ async fn live_mtls_gateway_hardened_auth_tel_and_http_cesr() -> TestOutcome {
     ))
     .serialize()?;
     let rip = BlindableTelEvent::deserialize(rip_bytes.as_bytes(), JsonLimits::new(1024, 32))?;
+    let rip_json = String::from_utf8(rip_bytes.as_bytes().to_vec())?;
     let (bup1, bup1_json, bup1_blid) = build_bup(
         rip.said().clone(),
         rip.said().clone(),
@@ -505,28 +581,45 @@ async fn live_mtls_gateway_hardened_auth_tel_and_http_cesr() -> TestOutcome {
         0x23,
     )?;
 
-    // H7: Unanchored bup1 MUST be rejected before storing (400)!
-    let unanchored_sub = TelSubmission {
-        subject_said: bup1_blid.to_qb64(),
-        issuer_aid: issuer.aid.clone(),
-        anchoring_kel_sn: selo_core::SequenceNo::new(0),
-        tel_event_json: bup1_json.clone(),
-    };
-    let (status, _, _) = send_router(
-        &router,
-        json_post("/tel/events", &serde_json::to_value(&unanchored_sub)?, None)?,
-    )
-    .await?;
-    assert_eq!(status, StatusCode::BAD_REQUEST);
-
-    // Anchor bup1 at KEL sn=1 and bup2 at KEL sn=2 on live witness!
+    // Anchor rip (sn=0), bup1 (sn=1), and bup2 (sn=2) via Seal::Event{i,s,d} at KEL sn=1, 2, 3!
     let issuer_kel_0 = Verifier::new(VerificationPolicy::standard())
         .verify_kel_stream(issuer.inception_frame.as_bytes())?;
-    let anchor_1 = interact(
+    let anchor_rip = interact(
         &issuer.controller,
         &issuer_custody,
         &issuer_kel_0,
-        vec![Seal::Digest {
+        vec![Seal::Event {
+            i: Identifier::SelfAddressing(rip.said().clone()),
+            s: Number::new(0),
+            d: rip.said().clone(),
+        }],
+    )?;
+    let (status, _, _) = send_router(
+        &router,
+        Request::builder()
+            .method(Method::POST)
+            .uri("/cesr")
+            .header(header::CONTENT_TYPE, CESR_CONTENT_TYPE)
+            .body(Body::from(anchor_rip.interaction_frame.as_bytes().to_vec()))?,
+    )
+    .await?;
+    assert_eq!(status, StatusCode::OK);
+
+    let stream_01 = [
+        issuer.inception_frame.as_bytes(),
+        anchor_rip.interaction_frame.as_bytes(),
+    ]
+    .concat();
+    let issuer_kel_1 =
+        Verifier::new(VerificationPolicy::standard()).verify_kel_stream(&stream_01)?;
+    issuer.controller.observe_kel(&issuer_kel_1)?;
+    let anchor_1 = interact(
+        &issuer.controller,
+        &issuer_custody,
+        &issuer_kel_1,
+        vec![Seal::Event {
+            i: Identifier::SelfAddressing(rip.said().clone()),
+            s: Number::new(1),
             d: bup1.said().clone(),
         }],
     )?;
@@ -541,19 +634,17 @@ async fn live_mtls_gateway_hardened_auth_tel_and_http_cesr() -> TestOutcome {
     .await?;
     assert_eq!(status, StatusCode::OK);
 
-    let stream_01 = [
-        issuer.inception_frame.as_bytes(),
-        anchor_1.interaction_frame.as_bytes(),
-    ]
-    .concat();
-    let issuer_kel_1 =
-        Verifier::new(VerificationPolicy::standard()).verify_kel_stream(&stream_01)?;
-    issuer.controller.observe_kel(&issuer_kel_1)?;
+    let stream_012 = [stream_01.as_slice(), anchor_1.interaction_frame.as_bytes()].concat();
+    let issuer_kel_2 =
+        Verifier::new(VerificationPolicy::standard()).verify_kel_stream(&stream_012)?;
+    issuer.controller.observe_kel(&issuer_kel_2)?;
     let anchor_2 = interact(
         &issuer.controller,
         &issuer_custody,
-        &issuer_kel_1,
-        vec![Seal::Digest {
+        &issuer_kel_2,
+        vec![Seal::Event {
+            i: Identifier::SelfAddressing(rip.said().clone()),
+            s: Number::new(2),
             d: bup2.said().clone(),
         }],
     )?;
@@ -568,13 +659,48 @@ async fn live_mtls_gateway_hardened_auth_tel_and_http_cesr() -> TestOutcome {
     .await?;
     assert_eq!(status, StatusCode::OK);
 
-    // Record anchored bup1 (sn=1) -> 201, then anchored bup2 (sn=2) -> 201!
+    // H-B defect inversion: submitting `bup1` BEFORE `rip` inception MUST fail with 409 Conflict!
     let sub1 = TelSubmission {
         subject_said: bup1_blid.to_qb64(),
         issuer_aid: issuer.aid.clone(),
-        anchoring_kel_sn: selo_core::SequenceNo::new(1),
+        anchoring_kel_sn: selo_core::SequenceNo::new(2),
         tel_event_json: bup1_json.clone(),
     };
+    let (status, _, _) = send_router(
+        &router,
+        json_post("/tel/events", &serde_json::to_value(&sub1)?, None)?,
+    )
+    .await?;
+    assert_eq!(status, StatusCode::CONFLICT);
+
+    // H7 defect inversion: wrong anchoring_kel_sn on `rip` MUST fail with 400!
+    let unanchored_rip = TelSubmission {
+        subject_said: rip.said().to_qb64(),
+        issuer_aid: issuer.aid.clone(),
+        anchoring_kel_sn: selo_core::SequenceNo::new(0),
+        tel_event_json: rip_json.clone(),
+    };
+    let (status, _, _) = send_router(
+        &router,
+        json_post("/tel/events", &serde_json::to_value(&unanchored_rip)?, None)?,
+    )
+    .await?;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+
+    // Register rip (sn=0) -> 201, bup1 (sn=1) -> 201, bup2 (sn=2) -> 201!
+    let sub_rip = TelSubmission {
+        subject_said: rip.said().to_qb64(),
+        issuer_aid: issuer.aid.clone(),
+        anchoring_kel_sn: selo_core::SequenceNo::new(1),
+        tel_event_json: rip_json,
+    };
+    let (status, _, _) = send_router(
+        &router,
+        json_post("/tel/events", &serde_json::to_value(&sub_rip)?, None)?,
+    )
+    .await?;
+    assert_eq!(status, StatusCode::CREATED);
+
     let (status, _, _) = send_router(
         &router,
         json_post("/tel/events", &serde_json::to_value(&sub1)?, None)?,
@@ -585,7 +711,7 @@ async fn live_mtls_gateway_hardened_auth_tel_and_http_cesr() -> TestOutcome {
     let sub2 = TelSubmission {
         subject_said: bup2_blid.to_qb64(),
         issuer_aid: issuer.aid.clone(),
-        anchoring_kel_sn: selo_core::SequenceNo::new(2),
+        anchoring_kel_sn: selo_core::SequenceNo::new(3),
         tel_event_json: bup2_json,
     };
     let (status, _, _) = send_router(
@@ -595,7 +721,7 @@ async fn live_mtls_gateway_hardened_auth_tel_and_http_cesr() -> TestOutcome {
     .await?;
     assert_eq!(status, StatusCode::CREATED);
 
-    // H7 defect inversion: attempting to roll back from sn=2 ("revoked") to sn=1 ("issued") -> 409 Conflict!
+    // H7 defect inversion: rolling back from sn=2 ("revoked") to sn=1 ("issued") -> 409 Conflict!
     let (status, _, _) = send_router(
         &router,
         json_post("/tel/events", &serde_json::to_value(&sub1)?, None)?,
@@ -603,8 +729,23 @@ async fn live_mtls_gateway_hardened_auth_tel_and_http_cesr() -> TestOutcome {
     .await?;
     assert_eq!(status, StatusCode::CONFLICT);
 
-    // Fetch & verify sn=2 proof offline, then H6 defect inversion: swap ONLY tel_event_json while
-    // keeping sealed tel_event_said intact -> MUST FAIL!
+    // H-C defect inversion: querying superseded sn=1 BLID (`bup1_blid`) after sn=2 revocation
+    // MUST return 409 Conflict (NEVER serve revoked sn=1 record as valid 200 OK)!
+    let (status, _, _) = send_router(
+        &router,
+        Request::builder()
+            .uri(format!(
+                "/tel/{}/status/{}",
+                rip.said().to_qb64(),
+                bup1_blid.to_qb64()
+            ))
+            .body(Body::empty())?,
+    )
+    .await?;
+    assert_eq!(status, StatusCode::CONFLICT);
+
+    // Fetch & verify sn=2 proof offline (full [rip, bup1, bup2] chain through selo-verify!),
+    // then H6 defect inversion: swap tel_event_json -> MUST FAIL!
     let (status, _, tel_body) = send_router(
         &router,
         Request::builder()
@@ -618,6 +759,7 @@ async fn live_mtls_gateway_hardened_auth_tel_and_http_cesr() -> TestOutcome {
     .await?;
     assert_eq!(status, StatusCode::OK);
     let proof: AnchoredTelStatusProof = serde_json::from_slice(&tel_body)?;
+    assert_eq!(proof.registry_chain_json.len(), 3);
     verify_anchored_tel_timeliness(&proof, VerificationPolicy::standard())?;
     let mut swapped_json_proof = proof;
     swapped_json_proof.tel.tel_event_json = bup1_json;
@@ -643,7 +785,7 @@ async fn live_mtls_gateway_hardened_auth_tel_and_http_cesr() -> TestOutcome {
     );
     let verified_oobi =
         Verifier::new(VerificationPolicy::standard()).verify_kel_stream(&oobi_bytes)?;
-    assert_eq!(verified_oobi.state().sn().value(), 2);
+    assert_eq!(verified_oobi.state().sn().value(), 3);
     let sn0_said = verified_oobi.events()[0].coordinate().said().to_qb64();
     let tip_said = verified_oobi
         .events()
@@ -792,7 +934,31 @@ async fn live_mtls_gateway_hardened_auth_tel_and_http_cesr() -> TestOutcome {
     assert_eq!(claims["sub"], issuer.aid.to_qb64());
     assert_eq!(claims["cnf"]["jkt"], es256_jkt);
 
-    // DPoP jti replay MUST fail with 401!
+    // M-C: Bogus token request with fake code does NOT record DPoP jti (same jti still usable!)
+    let (dpop_reusable, _) =
+        mint_es256_dpop_proof(&p256_device, "POST", token_uri, "dpop-never-burned")?;
+    let bogus_token_req = json!({
+        "grant_type": "authorization_code",
+        "code": "nonexistent-bogus-code",
+        "client_id": "selo-app",
+        "redirect_uri": "https://app.selo.test/cb",
+        "code_verifier": "selo_valid_pkce_verifier_0123456789_ABCDEFGHIJKLMNOPQRSTUVWXYZ"
+    });
+    let (status, _, _) = send_router(
+        &router,
+        json_post("/oauth/token", &bogus_token_req, Some(&dpop_reusable))?,
+    )
+    .await?;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    // Repeat with the exact same jti -> still 400 (NOT 401 ReplayedJti), proving 0 jti writes!
+    let (status, _, _) = send_router(
+        &router,
+        json_post("/oauth/token", &bogus_token_req, Some(&dpop_reusable))?,
+    )
+    .await?;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+
+    // DPoP jti replay on a previously succeeded redemption MUST fail with 401!
     let (status, _, _) = send_router(
         &router,
         json_post("/oauth/token", &token_req, Some(&dpop_es256))?,
@@ -905,7 +1071,39 @@ async fn live_mtls_gateway_hardened_auth_tel_and_http_cesr() -> TestOutcome {
     assert_eq!(exch_claims["act"]["sub"], phone.to_qb64());
     assert_eq!(exch_claims["cnf"]["jkt"], ok_jkt);
 
-    // 6. OpenID4VP 1.0 verified against witness-resolved KEL + nonce replay rejected!
+    // 6. H-E: Delegated (`dip`) AID works directly on OOBI & OpenID4VP 1.0!
+    let (status, _, phone_oobi) = send_router(
+        &router,
+        Request::builder()
+            .uri(format!("/oobi/{}/witness", phone.to_qb64()))
+            .body(Body::empty())?,
+    )
+    .await?;
+    assert_eq!(status, StatusCode::OK);
+    let _verified_phone_oobi = Verifier::new(VerificationPolicy::standard())
+        .verify_delegated_kel_stream(&phone_oobi, &household.controller_kel)?;
+
+    let dip_vp_ch = request_challenge(&router, "https://rp.selo.test").await?;
+    let dip_vp_transcript =
+        vp_challenge_transcript(&dip_vp_ch.nonce, &dip_vp_ch.audience, &phone.to_qb64());
+    let dip_vp_sig = phone_custody
+        .sign_indexed(dip_vp_transcript.as_bytes(), 0, None)?
+        .to_qb64();
+    let dip_vp_sub = VpSubmission {
+        nonce: dip_vp_ch.nonce,
+        audience: dip_vp_ch.audience,
+        presenter_aid: phone.to_qb64(),
+        presented_tip_said: None,
+        signatures_qb64: vec![dip_vp_sig],
+    };
+    let (status, _, _) = send_router(
+        &router,
+        json_post("/vp/verify", &serde_json::to_value(&dip_vp_sub)?, None)?,
+    )
+    .await?;
+    assert_eq!(status, StatusCode::OK);
+
+    // 7. OpenID4VP 1.0 verified against witness-resolved KEL + nonce replay rejected!
     let vp_ch = request_challenge(&router, "https://rp.selo.test").await?;
     let vp_transcript =
         vp_challenge_transcript(&vp_ch.nonce, &vp_ch.audience, &issuer.aid.to_qb64());
@@ -938,5 +1136,155 @@ async fn live_mtls_gateway_hardened_auth_tel_and_http_cesr() -> TestOutcome {
 
     within(gw_app.shutdown()).await??;
     Box::pin(within(hub.shutdown())).await??;
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[allow(
+    clippy::too_many_lines,
+    reason = "live 3-witness toad=2 mTLS quorum test proving H-A, H-E receipt pooling, and M-B offline witness tolerance"
+)]
+async fn three_witness_toad_2_receipt_pooling_tolerates_offline_witness_and_fails_closed_below_quorum()
+-> TestOutcome {
+    let dir_w1 = TempDir::new()?;
+    let dir_w2 = TempDir::new()?;
+    let deployment = LoopbackDeployment::establish()?;
+    let household = deployment.household();
+    let controller = household.controller.clone();
+    let phone = household.phone.clone();
+
+    let w1_aid = infra_aid(HUB_SEED)?;
+    let w2_aid = infra_aid(WITNESS_2_SEED)?;
+    let w3_aid = infra_aid(WITNESS_3_SEED)?;
+    let w1_node = infra_node(HUB_SEED)?;
+    let w2_node = infra_node(WITNESS_2_SEED)?;
+    let w3_node = infra_node(WITNESS_3_SEED)?;
+
+    let mut w1_cfg = HubNodeConfig::standard(w1_aid.clone());
+    w1_cfg.witness.admission = WitnessAdmissionPolicy::AcceptAnyValidEvent;
+    w1_cfg.routing = RoutingMode::ForwardingEnabled;
+    let w1_hub = Box::pin(within(start_meshed_hub(
+        dir_w1.path(),
+        w1_cfg,
+        deployment.infra_mesh(HUB_SEED, MeshPlacement::Listening)?,
+        SoftwareWitnessSigner::new(infra_key(HUB_SEED)?)?,
+        StaticDeviceControllers {
+            owners: BTreeMap::from([(phone.clone(), controller.clone())]),
+        },
+    )))
+    .await??;
+
+    let mut w2_cfg = HubNodeConfig::standard(w2_aid.clone());
+    w2_cfg.witness.admission = WitnessAdmissionPolicy::AcceptAnyValidEvent;
+    w2_cfg.routing = RoutingMode::DirectOnly;
+    let w2_hub = Box::pin(within(start_meshed_hub(
+        dir_w2.path(),
+        w2_cfg,
+        deployment.infra_mesh(WITNESS_2_SEED, MeshPlacement::Connecting)?,
+        SoftwareWitnessSigner::new(infra_key(WITNESS_2_SEED)?)?,
+        StaticDeviceControllers {
+            owners: BTreeMap::from([(phone.clone(), controller.clone())]),
+        },
+    )))
+    .await??;
+
+    // Witness 3 (`w3_node`) is intentionally NOT started (simulates an offline/faulty witness
+    // inside a 3-witness pool with majority quorum = 2!).
+    let signer = gateway_signer(0x63)?;
+    let gw_app = Box::pin(within(
+        App::new()
+            .identity(deployment.infra_mesh(GATEWAY_SEED, MeshPlacement::Connecting)?)
+            .actor(OAuthLedgerActor::new(signer.clone(), Vec::new()))
+            .actor(TelRegistryActor::default())
+            .start(),
+    ))
+    .await??;
+
+    let w1_remote = gw_app.remote::<WitnessIngress>(w1_node.clone());
+    let w2_remote = gw_app.remote::<WitnessIngress>(w2_node.clone());
+    let w3_remote = gw_app.remote::<WitnessIngress>(w3_node);
+    let pool = WitnessPoolClient::new(
+        vec![w1_remote.clone(), w2_remote.clone(), w3_remote],
+        NonZeroUsize::new(2),
+    );
+    let router = build_gateway_router(GatewayRouterState::new(
+        w1_remote.clone(),
+        pool,
+        gw_app.remote::<RegistrarIngress>(w1_node),
+        gw_app.actor::<OAuthLedgerActor, _>(),
+        gw_app.actor::<TelRegistryActor, _>(),
+        signer,
+    ));
+
+    // Create a real `toad = 2` controller AID naming all 3 witnesses `[w1, w2, w3]`!
+    let toad2_custody = custody(0x69)?;
+    let cfg = InceptionConfig::from_custody(&toad2_custody)?.with_witnesses(
+        vec![
+            w1_aid.as_basic_prefix().clone(),
+            w2_aid.as_basic_prefix().clone(),
+            w3_aid.as_basic_prefix().clone(),
+        ],
+        Some(2),
+    );
+    let toad2_incepted = incept(&toad2_custody, &cfg)?;
+
+    // Submit the `toad = 2` inception frame to w1 and w2 so each commits the KEL event AND
+    // stores its own signed witness `rct` receipt in its ReceiptStore!
+    let ack1 = within(w1_remote.submit(toad2_incepted.inception_frame.clone())).await???;
+    let ack2 = within(w2_remote.submit(toad2_incepted.inception_frame.clone())).await???;
+    assert!(matches!(ack1, selo_bombay::WitnessAck::Receipted { .. }));
+    assert!(matches!(ack2, selo_bombay::WitnessAck::Receipted { .. }));
+
+    // H-E + M-B: Gateway pools receipts across w1 & w2, discards offline w3, satisfies
+    // `toad = 2` AND `min_quorum = 2`, and returns a complete receipted OOBI CESR stream!
+    let (status, _, oobi_bytes) = send_router(
+        &router,
+        Request::builder()
+            .uri(format!("/oobi/{}/witness", toad2_incepted.aid.to_qb64()))
+            .body(Body::empty())?,
+    )
+    .await?;
+    assert_eq!(status, StatusCode::OK);
+    // Offline client verification of the returned OOBI stream MUST verify `toad = 2`!
+    let verified_toad2 =
+        Verifier::new(VerificationPolicy::standard()).verify_kel_stream(&oobi_bytes)?;
+    assert_eq!(verified_toad2.state().witnesses().len(), 3);
+    assert_eq!(verified_toad2.state().witness_threshold().value(), 2);
+
+    // OpenID4VP 1.0 ALSO succeeds end-to-end for the `toad = 2` AID!
+    let ch = request_challenge(&router, "https://rp.toad2.test").await?;
+    let transcript =
+        vp_challenge_transcript(&ch.nonce, &ch.audience, &toad2_incepted.aid.to_qb64());
+    let sig = toad2_custody
+        .sign_indexed(transcript.as_bytes(), 0, None)?
+        .to_qb64();
+    let vp_sub = VpSubmission {
+        nonce: ch.nonce,
+        audience: ch.audience,
+        presenter_aid: toad2_incepted.aid.to_qb64(),
+        presented_tip_said: None,
+        signatures_qb64: vec![sig],
+    };
+    let (status, _, _) = send_router(
+        &router,
+        json_post("/vp/verify", &serde_json::to_value(&vp_sub)?, None)?,
+    )
+    .await?;
+    assert_eq!(status, StatusCode::OK);
+
+    // H-A defect inversion: shut down w2 so only 1 of 3 witnesses remains online (< quorum 2
+    // AND < toad 2) -> gateway MUST fail closed with 502 Bad Gateway!
+    Box::pin(within(w2_hub.shutdown())).await??;
+    let (status, _, _) = send_router(
+        &router,
+        Request::builder()
+            .uri(format!("/oobi/{}/witness", toad2_incepted.aid.to_qb64()))
+            .body(Body::empty())?,
+    )
+    .await?;
+    assert_eq!(status, StatusCode::BAD_GATEWAY);
+
+    within(gw_app.shutdown()).await??;
+    Box::pin(within(w1_hub.shutdown())).await??;
     Ok(())
 }

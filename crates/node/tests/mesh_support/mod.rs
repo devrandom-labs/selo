@@ -44,6 +44,8 @@ pub(crate) const CALL_TIMEOUT: Duration = Duration::from_secs(15);
 pub(crate) const HUB_SEED: u8 = 0xE1;
 pub(crate) const GATEWAY_SEED: u8 = 0xE2;
 pub(crate) const PUSH_SEED: u8 = 0xE3;
+pub(crate) const WITNESS_2_SEED: u8 = 0xE4;
+pub(crate) const WITNESS_3_SEED: u8 = 0xE5;
 const CONTROLLER_SEED: u8 = 0x71;
 pub(crate) const PHONE_SEED: u8 = 0x72;
 pub(crate) const LAPTOP_SEED: u8 = 0x73;
@@ -67,7 +69,10 @@ const DISCOVERY_TTL_MILLIS: NonZeroU64 = match NonZeroU64::new(30_000) {
 };
 
 const DELEGATED_OPERATIONS: [(&str, &[&str]); 4] = [
-    (WITNESS_PROTOCOL, &["submit", "query_kel_range"]),
+    (
+        WITNESS_PROTOCOL,
+        &["submit", "query_kel_range", "query_receipt_range"],
+    ),
     (
         REGISTRAR_PROTOCOL,
         &[
@@ -346,10 +351,16 @@ pub(crate) struct LoopbackDeployment {
 
 impl LoopbackDeployment {
     pub(crate) fn establish() -> Fallible<Self> {
-        let trusted = [HUB_SEED, GATEWAY_SEED, PUSH_SEED]
-            .into_iter()
-            .map(infra_aid)
-            .collect::<Fallible<BTreeSet<InfraNodeAid>>>()?;
+        let trusted = [
+            HUB_SEED,
+            GATEWAY_SEED,
+            PUSH_SEED,
+            WITNESS_2_SEED,
+            WITNESS_3_SEED,
+        ]
+        .into_iter()
+        .map(infra_aid)
+        .collect::<Fallible<BTreeSet<InfraNodeAid>>>()?;
         let mut directory = VerifiedKelDirectory::new(
             Verifier::new(VerificationPolicy::standard()),
             trusted.clone(),
@@ -362,20 +373,22 @@ impl LoopbackDeployment {
             let _device = directory.register_delegated_kel(stream, &household.controller_kel)?;
         }
         directory.grant_topic_subscriber(SeloTopic::RelayWakeSignal, infra_aid(PUSH_SEED)?);
-        let hub_node = infra_node(HUB_SEED)?;
-        let hub_principal = PrincipalAid::from(hub_node.clone());
-        for topic in [SeloTopic::RelayWakeSignal, SeloTopic::WitnessReceipted] {
-            directory.grant_topic_authority(TopicPublicationGrant {
-                deployment: name(DEPLOYMENT)?,
-                tenant: name(TENANT)?,
-                topic: TopicName::try_from(topic)?,
-                publisher_node: hub_node.clone(),
-                principal: hub_principal.clone(),
-                controller: hub_principal.clone(),
-                grant_issuer: hub_principal.clone(),
-                authority_revision: HOST_REVISION,
-                expires_at: GRANT_EXPIRY,
-            });
+        for hub_seed in [HUB_SEED, WITNESS_2_SEED, WITNESS_3_SEED] {
+            let hub_node = infra_node(hub_seed)?;
+            let hub_principal = PrincipalAid::from(hub_node.clone());
+            for topic in [SeloTopic::RelayWakeSignal, SeloTopic::WitnessReceipted] {
+                directory.grant_topic_authority(TopicPublicationGrant {
+                    deployment: name(DEPLOYMENT)?,
+                    tenant: name(TENANT)?,
+                    topic: TopicName::try_from(topic)?,
+                    publisher_node: hub_node.clone(),
+                    principal: hub_principal.clone(),
+                    controller: hub_principal.clone(),
+                    grant_issuer: hub_principal.clone(),
+                    authority_revision: HOST_REVISION,
+                    expires_at: GRANT_EXPIRY,
+                });
+            }
         }
         Ok(Self {
             tls: LoopbackTls::issue(TLS_SEED)?,
@@ -416,7 +429,7 @@ impl LoopbackDeployment {
     fn authority() -> Fallible<HubAuthority> {
         Ok(HubAuthority {
             deployment: name(DEPLOYMENT)?,
-            hosts: [HUB_SEED, GATEWAY_SEED]
+            hosts: [HUB_SEED, GATEWAY_SEED, WITNESS_2_SEED, WITNESS_3_SEED]
                 .into_iter()
                 .map(|seed| infra_node(seed).map(PrincipalAid::from))
                 .collect::<Fallible<BTreeSet<PrincipalAid>>>()?,
@@ -425,7 +438,7 @@ impl LoopbackDeployment {
 
     fn grants() -> Fallible<HubGrants> {
         Ok(HubGrants {
-            host_keys: [HUB_SEED, GATEWAY_SEED]
+            host_keys: [HUB_SEED, GATEWAY_SEED, WITNESS_2_SEED, WITNESS_3_SEED]
                 .into_iter()
                 .map(|seed| Ok((PrincipalAid::from(infra_node(seed)?), infra_key(seed)?)))
                 .collect::<Fallible<BTreeMap<PrincipalAid, SoftwareKeyPair>>>()?,

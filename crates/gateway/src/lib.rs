@@ -5,18 +5,25 @@
 //! zero `.expose()`d mesh actors, zero local database dependencies):
 //! - Raw HTTP+CESR ingress (`POST /cesr`) preserving split `CESR-ATTACHMENT` headers verbatim
 //!   and enforcing `Content-Type: application/cesr`;
-//! - OOBI witness resolution (`GET /oobi/{aid}/witness`) paging full KELs to completion across
-//!   the witness pool, verifying via `selo-verify`, and rejecting conflicts fail-closed;
-//! - Blindable State TEL (`rip`/`upd`/`bup` + `BLID`) verified against live witness anchors
-//!   before indexing, enforcing monotonic chains and offline [`verify_anchored_tel_timeliness`];
-//! - Authenticated OAuth 2.1 with OS-CSPRNG challenges, registered clients, mandatory `S256`
-//!   `PKCE`, `EdDSA` + hardware `ES256` (P-256) `DPoP` (`cnf.jkt` + `jti` replay cache),
-//!   `DPoP`-bound RFC 8693 delegated Token Exchange, and multi-sig threshold `OpenID4VP` 1.0.
+//! - OOBI witness resolution (`GET /oobi/{aid}/witness`) paging each witness independently to
+//!   completion for both KEL frames and witness-signed receipts, pooling receipts for
+//!   `toad >= 1` AIDs, resolving delegated `dip` AIDs, discarding faulty witnesses, and
+//!   rejecting divergent verified histories fail-closed;
+//! - Blindable State TEL (`rip`/`upd`/`bup` + `BLID`) verified strictly via `selo-verify`
+//!   (`incept_blindable_registry` / `advance_blindable_registry`), enforcing `rip`-first
+//!   issuer continuity, fail-closed `409 Conflict` on superseded historical BLIDs, per-issuer
+//!   quotas that never block revocations on existing registries, and full-chain offline
+//!   [`verify_anchored_tel_timeliness`];
+//! - Authenticated OAuth 2.1 with stateless HMAC-SHA256 challenges, domain-separated
+//!   length-prefixed transcripts, registered clients, mandatory `S256` `PKCE`, `EdDSA` +
+//!   hardware `ES256` (P-256) `DPoP` (`cnf.jkt` + DoS-safe `jti` replay cache), `DPoP`-bound
+//!   RFC 8693 delegated Token Exchange, and multi-sig threshold `OpenID4VP` 1.0.
 
 mod cesr_http;
 mod oauth;
 mod router;
 mod tel;
+mod witness_pool;
 
 pub use cesr_http::{
     CESR_ATTACHMENT_HEADER, CESR_CONTENT_TYPE, CesrHttpError, combine_cesr_body_and_attachment,
@@ -35,6 +42,10 @@ pub use router::{
     GatewayConfig, GatewayRouterState, GatewayServeError, build_gateway_router, serve_gateway,
 };
 pub use tel::{
-    AnchoredTelStatusProof, TelEventRecord, TelProofError, TelRegistryActor, TelSubmission,
-    validate_and_build_tel_record, verify_anchored_tel_timeliness,
+    AnchoredTelStatusProof, RegistryHeadSnapshot, TelEventRecord, TelLookupHit, TelProofError,
+    TelRegistryActor, TelSubmission, VerifiedTelTransition, parse_tel_registry_said,
+    verify_anchored_tel_timeliness, verify_tel_transition,
+};
+pub use witness_pool::{
+    DEFAULT_MAX_CONCURRENT_VERIFICATIONS, WitnessPoolClient, default_witness_quorum,
 };

@@ -32,7 +32,7 @@ use selo_actors::{
     KelReadKeyStates, MailboxBackend, MailboxWorker, RegistrarBackend, RegistrarIngress,
     RegistrarWorker, ResolveDeviceController, StoreFault, WatcherBackend, WatcherIngress,
     WatcherWorker, WitnessActor, WitnessIngress, WitnessKelQuery, WitnessQueryWorker,
-    WitnessSigner,
+    WitnessReceiptQuery, WitnessReceiptsScope, WitnessSigner,
 };
 use selo_bombay::{RelayWakeSignal, SeloTopic, WitnessReceipted};
 use selo_core::{DeviceNodeAid, InfraNodeAid};
@@ -502,6 +502,7 @@ where
     let store_config = durability.store_config();
 
     let receipts = durability.side_tables().receipts();
+    let receipts_for_query = receipts.clone();
     let escrow = durability
         .side_tables()
         .escrow(config.witness.escrow_limits);
@@ -541,11 +542,20 @@ where
                 .stop_on_shutdown()
                 .with_interpreter(move || query_service.clone())
         })
+        .actor_with(move |_ctx| {
+            let receipt_service = WitnessReceiptQuery::new(receipts_for_query);
+            WitnessQueryWorker::<WitnessReceiptsScope>::new(config.witness.in_flight)
+                .stop_on_shutdown()
+                .with_interpreter(move || receipt_service.clone())
+        })
         .actor_with(move |ctx| {
             WitnessIngress::with_queries(
                 ctx.actor::<StopOnShutdown<WitnessActor>, _>(),
                 ctx.actor::<StopOnShutdown<WitnessQueryWorker>, _>(),
                 config.witness.clock,
+            )
+            .with_receipt_queries(
+                ctx.actor::<StopOnShutdown<WitnessQueryWorker<WitnessReceiptsScope>>, _>(),
             )
         })
         .actor(
@@ -676,6 +686,7 @@ where
     let store_config = durability.store_config();
 
     let receipts = durability.side_tables().receipts();
+    let receipts_for_query = receipts.clone();
     let escrow = durability
         .side_tables()
         .escrow(config.witness.escrow_limits);
@@ -718,11 +729,20 @@ where
                 .stop_on_shutdown()
                 .with_interpreter(move || query_service.clone())
         })
+        .actor_with(move |_ctx| {
+            let receipt_service = WitnessReceiptQuery::new(receipts_for_query);
+            WitnessQueryWorker::<WitnessReceiptsScope>::new(config.witness.in_flight)
+                .stop_on_shutdown()
+                .with_interpreter(move || receipt_service.clone())
+        })
         .actor_with(move |ctx| {
             WitnessIngress::with_queries(
                 ctx.actor::<StopOnShutdown<WitnessActor>, _>(),
                 ctx.actor::<StopOnShutdown<WitnessQueryWorker>, _>(),
                 config.witness.clock,
+            )
+            .with_receipt_queries(
+                ctx.actor::<StopOnShutdown<WitnessQueryWorker<WitnessReceiptsScope>>, _>(),
             )
             .expose()
         })

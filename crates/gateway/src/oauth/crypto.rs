@@ -16,7 +16,7 @@ use cesr::core::matter::code::{DigestCode, SignatureCode, VerKeyCode};
 use cesr::core::primitives::Siger;
 use cesr::crypto::{digest, verify as verify_cesr_signature};
 use keri::Authority;
-use p256::ecdsa::Signature as P256Signature;
+use p256::ecdsa::{Signature as P256Signature, VerifyingKey as P256VerifyingKey};
 use selo_core::{ControllerAid, DeviceNodeAid, EventSaid, Signer, SoftwareKeyPair};
 use selo_verify::VerifiedKel;
 use serde::{Deserialize, Serialize};
@@ -157,6 +157,7 @@ pub struct DpopProofClaims {
 }
 
 #[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
 struct DpopHeader {
     typ: String,
     alg: String,
@@ -164,6 +165,7 @@ struct DpopHeader {
 }
 
 #[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
 struct DpopJwk {
     kty: String,
     crv: String,
@@ -242,11 +244,15 @@ fn verify_dpop_es256(
     if x_bytes.len() != 32 || y_bytes.len() != 32 || sig_bytes.len() != 64 {
         return Err(DpopVerificationError::InvalidJwk);
     }
-    // Compress P-256 affine point (x, y) into 33-byte SEC1 compressed format for CESR.
-    let parity = if (y_bytes[31] & 1) == 1 { 0x03 } else { 0x02 };
-    let mut compressed = Vec::with_capacity(33);
-    compressed.push(parity);
-    compressed.extend_from_slice(&x_bytes);
+    // Validate the FULL uncompressed SEC1 point (0x04 || x || y) lies on P-256 so an
+    // attacker cannot pair a fake `y` with the same parity to mint distinct `cnf.jkt` values.
+    let mut uncompressed = [0_u8; 65];
+    uncompressed[0] = 0x04;
+    uncompressed[1..33].copy_from_slice(&x_bytes);
+    uncompressed[33..65].copy_from_slice(&y_bytes);
+    let verifying_key = P256VerifyingKey::from_sec1_bytes(&uncompressed)
+        .map_err(|_err| DpopVerificationError::InvalidJwk)?;
+    let compressed = verifying_key.to_encoded_point(true).as_bytes().to_vec();
 
     // RFC 7515 ES256 hardware enclaves (Secure Enclave / StrongBox) emit standard IEEE P1363
     // (r || s) signatures that may be high-S; normalize to low-S before CESR verification.
@@ -400,7 +406,21 @@ pub fn verify_keri_threshold_signatures(
     Ok(())
 }
 
-/// Canonical transcript signed by a controller to authorize an OAuth 2.1 code request.
+/// Encode a domain-separated, length-prefixed canonical transcript so fields containing
+/// colons, slashes, or pipes can NEVER collide across flows or boundaries (`M-A`).
+fn encode_transcript(domain: &str, fields: &[&str]) -> String {
+    let mut out = String::from(domain);
+    for field in fields {
+        out.push('|');
+        out.push_str(&field.len().to_string());
+        out.push(':');
+        out.push_str(field);
+    }
+    out
+}
+
+/// Canonical domain-separated transcript signed by a controller to authorize an OAuth 2.1
+/// code request.
 #[must_use]
 pub fn authorize_challenge_transcript(
     nonce: &str,
@@ -410,13 +430,21 @@ pub fn authorize_challenge_transcript(
     code_challenge: &str,
     subject_aid: &str,
 ) -> String {
-    format!(
-        "selo-oauth-authorize-v1:{nonce}:{issuer}:{client_id}:{redirect_uri}:{code_challenge}:{subject_aid}"
+    encode_transcript(
+        "selo-oauth-authorize-v1",
+        &[
+            nonce,
+            issuer,
+            client_id,
+            redirect_uri,
+            code_challenge,
+            subject_aid,
+        ],
     )
 }
 
-/// Canonical transcript signed by a delegate's keys to bind an RFC 8693 token exchange
-/// to the request's `DPoP` key thumbprint (`cnf.jkt`).
+/// Canonical domain-separated transcript signed by a delegate's keys to bind an RFC 8693
+/// token exchange to the request's `DPoP` key thumbprint (`cnf.jkt`).
 #[must_use]
 pub fn token_exchange_transcript(
     nonce: &str,
@@ -426,15 +454,17 @@ pub fn token_exchange_transcript(
     root_aid: &str,
     delegate_aid: &str,
 ) -> String {
-    format!(
-        "selo-token-exchange-v1:{nonce}:{issuer}:{client_id}:{dpop_jkt}:{root_aid}:{delegate_aid}"
+    encode_transcript(
+        "selo-token-exchange-v1",
+        &[nonce, issuer, client_id, dpop_jkt, root_aid, delegate_aid],
     )
 }
 
-/// Canonical transcript signed by a presenter for `OpenID4VP` 1.0 verification.
+/// Canonical domain-separated transcript signed by a presenter for `OpenID4VP` 1.0
+/// verification.
 #[must_use]
 pub fn vp_challenge_transcript(nonce: &str, audience: &str, presenter_aid: &str) -> String {
-    format!("{nonce}:{audience}:{presenter_aid}")
+    encode_transcript("selo-oid4vp-v1", &[nonce, audience, presenter_aid])
 }
 
 /// `OpenID` Connect discovery metadata document (`/.well-known/openid-configuration`).
@@ -546,11 +576,53 @@ struct ActorClaim<'a> {
     sub: &'a str,
 }
 
-/// Gateway `EdDSA` token issuer backed by a non-transferable [`SoftwareKeyPair`].
+/// Standard RFC 2104 HMAC-SHA256 over `DigestCode::SHA2_256` with a 32-byte key.
+fn hmac_sha256(key: &[u8; 32], message: &[u8]) -> Result<[u8; 32], OAuthError> {
+    let mut ipad = [0x36_u8; 64];
+    let mut opad = [0x5C_u8; 64];
+    for (idx, &k) in key.iter().enumerate() {
+        ipad[idx] ^= k;
+        opad[idx] ^= k;
+    }
+    let mut inner_input = Vec::with_capacity(64 + message.len());
+    inner_input.extend_from_slice(&ipad);
+    inner_input.extend_from_slice(message);
+    let inner_hash =
+        digest(DigestCode::SHA2_256, &inner_input).map_err(|err| OAuthError::SigningFailed {
+            reason: err.to_string(),
+        })?;
+    let mut outer_input = [0_u8; 96];
+    outer_input[..64].copy_from_slice(&opad);
+    outer_input[64..].copy_from_slice(inner_hash.raw());
+    let outer_hash =
+        digest(DigestCode::SHA2_256, &outer_input).map_err(|err| OAuthError::SigningFailed {
+            reason: err.to_string(),
+        })?;
+    let mut mac = [0_u8; 32];
+    mac.copy_from_slice(outer_hash.raw());
+    Ok(mac)
+}
+
+const CHALLENGE_MAC_DOMAIN: &[u8] = b"selo-gw-challenge-v1|";
+
+fn challenge_mac_payload(nonce_raw: &[u8; 24], expires_at: u64, audience: &str) -> Vec<u8> {
+    let mut buf = Vec::with_capacity(CHALLENGE_MAC_DOMAIN.len() + 24 + 8 + 8 + audience.len());
+    buf.extend_from_slice(CHALLENGE_MAC_DOMAIN);
+    buf.extend_from_slice(nonce_raw);
+    buf.extend_from_slice(&expires_at.to_be_bytes());
+    let aud_len = u64::try_from(audience.len()).unwrap_or(u64::MAX);
+    buf.extend_from_slice(&aud_len.to_be_bytes());
+    buf.extend_from_slice(audience.as_bytes());
+    buf
+}
+
+/// Gateway `EdDSA` token issuer and stateless challenge MAC authenticator backed by a
+/// non-transferable [`SoftwareKeyPair`] and an OS-CSPRNG per-instance challenge MAC key.
 #[derive(Clone)]
 pub struct GatewayTokenSigner {
     issuer: String,
     key: Arc<SoftwareKeyPair>,
+    challenge_mac_key: Arc<[u8; 32]>,
     jwk: JwkEntry,
 }
 
@@ -558,7 +630,8 @@ impl GatewayTokenSigner {
     /// Construct a gateway token signer for `issuer` (normalized without trailing slash).
     ///
     /// # Errors
-    /// Returns [`OAuthError::SigningFailed`] if the key does not expose a 32-byte Ed25519 key.
+    /// Returns [`OAuthError::SigningFailed`] or [`OAuthError::EntropyUnavailable`] if the
+    /// key does not expose a 32-byte Ed25519 key or OS entropy fails.
     pub fn new(issuer: impl Into<String>, key: SoftwareKeyPair) -> Result<Self, OAuthError> {
         let normalized_issuer = issuer.into().trim_end_matches('/').to_owned();
         if normalized_issuer.is_empty() {
@@ -566,6 +639,10 @@ impl GatewayTokenSigner {
                 reason: String::from("gateway issuer URL must not be empty"),
             });
         }
+        let mut mac_key = [0_u8; 32];
+        getrandom::fill(&mut mac_key).map_err(|err| OAuthError::EntropyUnavailable {
+            reason: err.to_string(),
+        })?;
         let vk = key
             .current_verifying_key()
             .map_err(|err| OAuthError::SigningFailed {
@@ -596,8 +673,78 @@ impl GatewayTokenSigner {
         Ok(Self {
             issuer: normalized_issuer,
             key: Arc::new(key),
+            challenge_mac_key: Arc::new(mac_key),
             jwk,
         })
+    }
+
+    /// Mint a stateless HMAC-SHA256-authenticated challenge token bound to `audience` and
+    /// `expires_at` (`M-C`: allocates zero actor memory on challenge issuance).
+    ///
+    /// # Errors
+    /// Returns [`OAuthError`] if OS entropy, clock arithmetic, or MAC computation fails.
+    pub fn mint_stateless_challenge(
+        &self,
+        audience: &str,
+        now_unix: u64,
+        ttl_secs: u64,
+    ) -> Result<super::VpChallenge, OAuthError> {
+        let mut nonce_raw = [0_u8; 24];
+        getrandom::fill(&mut nonce_raw).map_err(|err| OAuthError::EntropyUnavailable {
+            reason: err.to_string(),
+        })?;
+        let expires_at = now_unix
+            .checked_add(ttl_secs)
+            .ok_or(OAuthError::ClockUnavailable)?;
+        let mac = hmac_sha256(
+            &self.challenge_mac_key,
+            &challenge_mac_payload(&nonce_raw, expires_at, audience),
+        )?;
+        let mut token_bytes = [0_u8; 64];
+        token_bytes[..24].copy_from_slice(&nonce_raw);
+        token_bytes[24..32].copy_from_slice(&expires_at.to_be_bytes());
+        token_bytes[32..64].copy_from_slice(&mac);
+        Ok(super::VpChallenge {
+            nonce: URL_SAFE_NO_PAD.encode(token_bytes),
+            audience: audience.to_owned(),
+            expires_at,
+        })
+    }
+
+    /// Verify a stateless challenge token's HMAC-SHA256 tag, audience binding, and expiry
+    /// in constant time, returning its `expires_at` Unix timestamp (`M-C`).
+    ///
+    /// # Errors
+    /// Returns [`OAuthError::InvalidChallenge`] if malformed, expired, wrong audience, or
+    /// MAC verification fails.
+    pub fn verify_stateless_challenge(
+        &self,
+        token: &str,
+        expected_audience: &str,
+        now_unix: u64,
+    ) -> Result<u64, OAuthError> {
+        let decoded = URL_SAFE_NO_PAD
+            .decode(token.as_bytes())
+            .map_err(|_err| OAuthError::InvalidChallenge)?;
+        if decoded.len() != 64 {
+            return Err(OAuthError::InvalidChallenge);
+        }
+        let mut nonce_raw = [0_u8; 24];
+        nonce_raw.copy_from_slice(&decoded[..24]);
+        let mut exp_bytes = [0_u8; 8];
+        exp_bytes.copy_from_slice(&decoded[24..32]);
+        let expires_at = u64::from_be_bytes(exp_bytes);
+        if now_unix > expires_at {
+            return Err(OAuthError::InvalidChallenge);
+        }
+        let expected_mac = hmac_sha256(
+            &self.challenge_mac_key,
+            &challenge_mac_payload(&nonce_raw, expires_at, expected_audience),
+        )?;
+        if !bool::from(decoded[32..64].ct_eq(&expected_mac)) {
+            return Err(OAuthError::InvalidChallenge);
+        }
+        Ok(expires_at)
     }
 
     /// Normalized gateway issuer URL (guaranteed free of trailing slashes).
