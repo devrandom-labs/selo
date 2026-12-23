@@ -1054,6 +1054,119 @@ async fn h3_quorum_key_states_verifies_bare_witnessed_kels_and_refuses_conflicts
 }
 
 #[tokio::test]
+async fn m2_quorum_pools_bare_toad_two_receipts_and_ignores_byzantine_forged_receipt() -> TestOutcome
+{
+    let (w1, w2, w3) = (witness_key(181)?, witness_key(182)?, witness_key(183)?);
+    let (k0, k1) = (controller_key(184)?, controller_key(185)?);
+    // toad = 2 across [w1, w2, w3]: ZERO pre-attached receipts on the bare inception frame!
+    let icp = inception(&k0, &k1, WitnessSet::of(&[&w1, &w2, &w3], 2))?;
+    let subject = subject_of(&icp);
+    let icp_bare = signed_frame(&icp, &k0, &[])?;
+
+    let t1 = WitnessTables::start(default_limits()?).await?;
+    let t2 = WitnessTables::start(default_limits()?).await?;
+    let t3 = WitnessTables::start(default_limits()?).await?;
+    let mut r1 = witness_receipting_for(&t1, 181, WitnessAdmissionPolicy::DesignatedWitnessOnly)?;
+    let mut r2 = witness_receipting_for(&t2, 182, WitnessAdmissionPolicy::DesignatedWitnessOnly)?;
+    let mut r3_gate = KelCommitGate::new(
+        t3.logs.clone(),
+        WitnessCommitTerms {
+            witness: w3.aid.clone(),
+            admission: WitnessAdmissionPolicy::DesignatedWitnessOnly,
+            event_limit: KelEventLimit::new(NonZeroU32::new(16).ok_or("nz")?),
+        },
+    );
+
+    // Honest w1 and w2 each commit and store ONLY their own receipt (1 < toad = 2 alone).
+    assert!(matches!(
+        submit_ack(&mut r1, 1, icp_bare.clone()).await?,
+        WitnessAck::Receipted { .. }
+    ));
+    assert!(matches!(
+        submit_ack(&mut r2, 2, icp_bare.clone()).await?,
+        WitnessAck::Receipted { .. }
+    ));
+
+    // Byzantine w3 commits icp, then stores a syntactically valid Receipt for (subject, 0, icp)
+    // carrying a forged witness signature at index 2 (signed by an unrelated key)!
+    let forged_signer = witness_key(186)?;
+    let forged_wig = forged_signer.receipt(&icp, 2)?;
+    let forged_rct_body = keri_codec::Serialize::serialize(&keri_events::Receipt::new(
+        subject.as_identifier().clone(),
+        cesr::core::primitives::Number::new(0),
+        icp.said().clone(),
+    ))?;
+    let forged_wigs = cesr_stream::group::WitnessIdxSigs::from_indexed_signatures(
+        std::slice::from_ref(&forged_wig),
+    )?;
+    let forged_rct = CesrFrame::new(bytes::Bytes::from(forged_rct_body.frame_v1(
+        None,
+        Some(&forged_wigs),
+        None,
+    )?))?;
+    let _ = run_service(
+        &mut r3_gate,
+        selo_actors::CommitKelEvent {
+            subject: subject.clone(),
+            frame: icp_bare,
+        },
+    )
+    .await;
+    let mut bad_receipts = t3.receipts.clone();
+    let _ = run_service(
+        &mut bad_receipts,
+        PlaceReceipt {
+            coordinate: ReceiptCoordinate {
+                subject: subject.clone(),
+                sn: SequenceNo::new(0),
+                event_said: EventSaid::new(icp.said().clone()),
+            },
+            branch_generation: 0,
+            observed_log_generation: 0,
+            receipt: forged_rct,
+        },
+    )
+    .await;
+
+    let two = NonZeroUsize::new(2).ok_or("nz")?;
+    let mut quorum = WitnessQuorumKeyStates::new(
+        vec![
+            WitnessQuorumMember {
+                log: KelReadHandle::new(t1.logs.clone(), w1.aid),
+                receipts: t1.receipts.clone(),
+            },
+            WitnessQuorumMember {
+                log: KelReadHandle::new(t2.logs.clone(), w2.aid),
+                receipts: t2.receipts.clone(),
+            },
+            WitnessQuorumMember {
+                log: KelReadHandle::new(t3.logs.clone(), w3.aid),
+                receipts: t3.receipts.clone(),
+            },
+        ],
+        two,
+    );
+    // Byzantine w3's bogus receipt is dropped before verification; honest w1 + w2 pool their
+    // individual receipts to satisfy toad = 2 and return k0 cleanly!
+    let Outcome::Completed(snapshot) = run_service(
+        &mut quorum,
+        ResolveControllerKeyState {
+            controller: subject,
+        },
+    )
+    .await
+    else {
+        return Err("expected pooled toad=2 quorum despite Byzantine w3".into());
+    };
+    assert_eq!(snapshot.view().sn().value(), 0);
+    assert_eq!(snapshot.view().keys(), &[k0.verifying]);
+
+    t1.shutdown().await?;
+    t2.shutdown().await?;
+    t3.shutdown().await
+}
+
+#[tokio::test]
 async fn m1_attacker_mixed_keys_and_stripped_ondex_refused_before_escrow() -> TestOutcome {
     let witness = witness_key(171)?;
     let (k0, k1, k2, attacker) = (

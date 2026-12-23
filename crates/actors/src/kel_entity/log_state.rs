@@ -324,18 +324,25 @@ impl KelAggregateState {
             .and_then(|index| self.log.records.get(index))
     }
 
+    /// Governing witness set at `sn`, resolved from the latest establishment event at or
+    /// before `sn`.
+    #[must_use]
+    pub(crate) fn governing_witnesses_at(&self, sn: SequenceNo) -> Option<&[BasicPrefix<'static>]> {
+        self.record_at(sn)?;
+        self.log
+            .governing
+            .iter()
+            .rfind(|set| set.since <= sn)
+            .map(|set| set.witnesses.as_slice())
+    }
+
     /// Place of `witness` in the witness set governing the event committed at `sn`.
     ///
     /// The set is the one the latest establishment event at or before `sn` resolved, so a
     /// witness cut by a later rotation keeps its place for the events it governed.
     #[must_use]
     pub fn witness_index_at(&self, sn: SequenceNo, witness: &InfraNodeAid) -> Option<u32> {
-        self.record_at(sn)?;
-        self.log
-            .governing
-            .iter()
-            .rfind(|set| set.since <= sn)?
-            .witnesses
+        self.governing_witnesses_at(sn)?
             .iter()
             .position(|member| member == witness.as_basic_prefix())
             .and_then(|place| u32::try_from(place).ok())

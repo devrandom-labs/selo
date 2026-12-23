@@ -315,5 +315,25 @@ fn snapshot_preserves_supersession_record_generations_and_rejects_mismatched_gen
         record_generations: vec![0],
     })?;
     assert!(Cbor.deserialize::<KelAggregateState>(&mismatched).is_err());
+
+    let non_monotonic = Cbor.serialize(&CorruptedGenerationsSnapshot {
+        records: log.state.records().to_vec(),
+        branch_generation: 1,
+        record_generations: vec![1, 0],
+    })?;
+    assert!(
+        Cbor.deserialize::<KelAggregateState>(&non_monotonic)
+            .is_err()
+    );
+
+    let exceeds_branch = Cbor.serialize(&CorruptedGenerationsSnapshot {
+        records: log.state.records().to_vec(),
+        branch_generation: 1,
+        record_generations: vec![0, 2],
+    })?;
+    assert!(
+        Cbor.deserialize::<KelAggregateState>(&exceeds_branch)
+            .is_err()
+    );
     Ok(())
 }
