@@ -8,9 +8,10 @@ use std::error::Error;
 use bombay::ShutdownError;
 use bombay::prelude::*;
 use selo_actors::{
-    EnqueueEnvelope, InMemoryRelayQueue, InMemoryRelayTable, MailboxSlice, RelayEnqueueRefusal,
+    EnqueueEnvelope, InMemoryRelayQueue, InMemoryRelayTable, MailboxSenderClass,
+    RelayEnqueueRefusal,
 };
-use selo_store_conformance::{StoreFixture, mailbox_envelope, rejected, relay_law_budgets};
+use selo_store_conformance::{StoreFixture, mailbox_envelope, rejected, relay_law_policy};
 use table_app::{RunningTable, TableNotRegistered, undelivered_call};
 
 type TestOutcome = Result<(), Box<dyn Error>>;
@@ -18,7 +19,7 @@ type TestOutcome = Result<(), Box<dyn Error>>;
 async fn running_table()
 -> Result<impl StoreFixture<Store = InMemoryRelayQueue, Failure = ShutdownError>, Box<dyn Error>> {
     let app = App::new()
-        .actor(InMemoryRelayTable::new(relay_law_budgets()).stop_on_shutdown())
+        .actor(InMemoryRelayTable::new(relay_law_policy()).stop_on_shutdown())
         .start()
         .await?;
     let table = app
@@ -43,7 +44,7 @@ async fn retired_table_refuses_an_enqueue_as_unavailable_and_hands_it_back() -> 
     fixture.retire().await?;
     let enqueue = EnqueueEnvelope {
         envelope: mailbox_envelope(1, 10)?,
-        slice: MailboxSlice::External,
+        sender_class: MailboxSenderClass::OpenExternal,
     };
 
     let refused = rejected(&mut store, enqueue.clone()).await?;

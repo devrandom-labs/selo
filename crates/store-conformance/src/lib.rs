@@ -16,8 +16,8 @@ use std::error::Error;
 use std::future::Future;
 
 pub use escrow_store_laws::escrow_law_limits;
-pub use relay_queue_laws::relay_law_budgets;
-pub use samples::{controller, device, event_said, frame, mailbox_envelope};
+pub use relay_queue_laws::relay_law_policy;
+pub use samples::{controller, device, event_said, frame, mailbox_envelope, mailbox_envelope_from};
 pub use settlement::{ConformanceError, Refused, completed, rejected};
 
 /// A fresh, empty store and whatever keeps it running.
@@ -98,7 +98,7 @@ macro_rules! escrow_store_laws {
 /// Stamp one `#[tokio::test]` for each law of a relay queue, each on the fresh
 /// [`StoreFixture`] the future `$fresh` resolves to.
 ///
-/// The queue must be built with [`relay_law_budgets`].
+/// The queue must be built with [`relay_law_policy`].
 #[macro_export]
 macro_rules! relay_queue_laws {
     ($fresh:expr) => {
@@ -108,7 +108,13 @@ macro_rules! relay_queue_laws {
             positions_rise_and_are_never_given_twice,
             replayed_envelope_keeps_its_position_and_spends_no_budget,
             owner_slice_holds_its_budget_and_no_more,
-            external_slice_holds_its_budget_and_leaves_the_owner_slice_open,
+            full_open_slice_refuses_no_trusted_sender_and_not_the_owner,
+            trusted_sender_at_its_cap_is_refused_while_another_still_queues,
+            open_sender_at_its_cap_is_refused_while_another_still_queues,
+            owner_slice_stays_open_when_the_trusted_and_open_slices_are_full,
+            acknowledgement_returns_bytes_to_the_slice_and_to_the_sender,
+            one_acknowledgement_gives_back_all_that_a_sender_queued,
+            sender_is_counted_apart_in_each_class_it_sends_as,
             acknowledged_envelopes_are_gone_and_return_their_budget,
             replayed_acknowledgement_deletes_nothing_more,
             acknowledged_envelope_queues_anew_when_sent_again,

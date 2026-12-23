@@ -1,15 +1,18 @@
 //! The relay's device mailboxes, kept in a Fjall side table.
 
+use std::collections::BTreeMap;
+
 use bombay::actors::external::{Outcome, Service};
 use fjall::{Readable, SingleWriterTxDatabase, SingleWriterTxKeyspace};
 use selo_actors::{
-    AckEnvelopes, EnqueueEnvelope, FetchEnvelopes, MailboxBudgets, MailboxSlice,
-    RelayEnqueueRefusal, StoreFault,
+    AckEnvelopes, EnqueueEnvelope, FetchEnvelopes, MailboxQuotaPolicy, MailboxSenderClass,
+    RelayEnqueueRefusal, SliceUsage, StoreFault,
 };
 use selo_bombay::{
     EnqueueDisposition, MAX_FRAME_BATCH_BYTES, MailboxBatch, MailboxCursor, MailboxSeq,
     RelayAckReceipt, RelayEnqueueReceipt, RelayQueuedItem,
 };
+use selo_core::SenderAid;
 use serde::{Deserialize, Serialize};
 
 use crate::side_tables::{
@@ -17,8 +20,12 @@ use crate::side_tables::{
     refused_before_writing, settle_read, settle_write, written_record,
 };
 
-/// Marks the key of what a mailbox counts: its next position and its held bytes.
+/// Marks the key of what a mailbox counts: its next position and the bytes each slice holds.
+/// It is the least of the marks, so a mailbox's counts are its first key.
 const COUNTS: u8 = b'c';
+
+/// Marks the key of the bytes one sender holds of one slice, by the slice and the sender.
+const HELD: u8 = b'h';
 
 /// Marks the key that gives the position an envelope is queued at, by the envelope's SAID.
 const POSITION: u8 = b'p';
@@ -41,26 +48,39 @@ fn queued_key(prefix: &[u8], seq: MailboxSeq) -> Vec<u8> {
     mailbox_key(prefix, QUEUED, &seq.value().to_be_bytes())
 }
 
-/// The refusal of an envelope that does not fit `slice`.
-const fn slice_full(slice: MailboxSlice, budget_bytes: u64) -> RelayEnqueueRefusal {
-    match slice {
-        MailboxSlice::Owner => RelayEnqueueRefusal::OwnerSliceFull { budget_bytes },
-        MailboxSlice::External => RelayEnqueueRefusal::ExternalSliceFull { budget_bytes },
-    }
+/// The key of the bytes `sender` holds of the slice of `class`.
+fn held_key(prefix: &[u8], class: StoredSenderClass, sender: &SenderAid) -> Vec<u8> {
+    prefix
+        .iter()
+        .copied()
+        .chain([HELD, class.key_mark()])
+        .chain(sender.to_qb64().bytes())
+        .collect()
 }
 
-/// The slice a stored envelope's bytes are charged to.
+/// The class a stored envelope's bytes are charged as.
 #[derive(Clone, Copy, Serialize, Deserialize)]
-enum StoredSlice {
+enum StoredSenderClass {
     Owner,
-    External,
+    Trusted,
+    Open,
 }
 
-impl StoredSlice {
-    const fn of(slice: MailboxSlice) -> Self {
-        match slice {
-            MailboxSlice::Owner => Self::Owner,
-            MailboxSlice::External => Self::External,
+impl StoredSenderClass {
+    const fn of(class: MailboxSenderClass) -> Self {
+        match class {
+            MailboxSenderClass::OwnerController => Self::Owner,
+            MailboxSenderClass::TrustedAllowlisted => Self::Trusted,
+            MailboxSenderClass::OpenExternal => Self::Open,
+        }
+    }
+
+    /// The byte that names this class in a key.
+    const fn key_mark(self) -> u8 {
+        match self {
+            Self::Owner => b'o',
+            Self::Trusted => b't',
+            Self::Open => b'x',
         }
     }
 }
@@ -70,7 +90,7 @@ impl StoredSlice {
 #[serde(deny_unknown_fields)]
 struct StoredEnvelope {
     item: RelayQueuedItem,
-    slice: StoredSlice,
+    sender_class: StoredSenderClass,
 }
 
 /// What a mailbox counts, kept beside its envelopes so that no enqueue reads them.
@@ -80,9 +100,11 @@ struct StoredMailbox {
     /// The position the next envelope takes, or `None` once the last one is given.
     next: Option<MailboxSeq>,
     /// The sealed bytes queued on the owner slice.
-    owner_bytes: u64,
-    /// The sealed bytes queued on the external slice.
-    external_bytes: u64,
+    owner_bytes: u32,
+    /// The sealed bytes queued on the trusted slice.
+    trusted_bytes: u32,
+    /// The sealed bytes queued on the open slice.
+    open_bytes: u32,
 }
 
 impl StoredMailbox {
@@ -90,55 +112,42 @@ impl StoredMailbox {
     const EMPTY: Self = Self {
         next: Some(MailboxSeq::FIRST),
         owner_bytes: 0,
-        external_bytes: 0,
+        trusted_bytes: 0,
+        open_bytes: 0,
     };
 
-    /// This mailbox holding `held` bytes on `slice`.
-    const fn holding(self, slice: StoredSlice, held: u64) -> Self {
-        match slice {
-            StoredSlice::Owner => Self {
+    /// This mailbox holding `held` bytes on the slice of `class`.
+    const fn holding(self, class: StoredSenderClass, held: u32) -> Self {
+        match class {
+            StoredSenderClass::Owner => Self {
                 owner_bytes: held,
                 ..self
             },
-            StoredSlice::External => Self {
-                external_bytes: held,
+            StoredSenderClass::Trusted => Self {
+                trusted_bytes: held,
+                ..self
+            },
+            StoredSenderClass::Open => Self {
+                open_bytes: held,
                 ..self
             },
         }
     }
 
-    const fn held(self, slice: StoredSlice) -> u64 {
-        match slice {
-            StoredSlice::Owner => self.owner_bytes,
-            StoredSlice::External => self.external_bytes,
+    const fn held(self, class: StoredSenderClass) -> u32 {
+        match class {
+            StoredSenderClass::Owner => self.owner_bytes,
+            StoredSenderClass::Trusted => self.trusted_bytes,
+            StoredSenderClass::Open => self.open_bytes,
         }
     }
+}
 
-    /// This mailbox with `sealed_bytes` more on `slice`, when that stays within
-    /// `budget_bytes`. A total too large to count is over every budget.
-    fn holding_more(
-        self,
-        slice: MailboxSlice,
-        sealed_bytes: usize,
-        budget_bytes: u64,
-    ) -> Option<Self> {
-        let slice = StoredSlice::of(slice);
-        u64::try_from(sealed_bytes)
-            .ok()
-            .and_then(|more| self.held(slice).checked_add(more))
-            .filter(|held| *held <= budget_bytes)
-            .map(|held| self.holding(slice, held))
-    }
-
-    /// This mailbox without the bytes of the envelope `gone`.
-    fn holding_less(self, gone: &StoredEnvelope) -> Result<Self, SideTableFault> {
-        let held_bytes = self.held(gone.slice);
-        u64::try_from(gone.item.sealed_envelope.as_bytes().len())
-            .ok()
-            .and_then(|fewer| held_bytes.checked_sub(fewer))
-            .map(|held| self.holding(gone.slice, held))
-            .ok_or(SideTableFault::MailboxUndercounted { held_bytes })
-    }
+/// What a mailbox counts once the envelopes of an acknowledgement are gone.
+struct LighterMailbox {
+    counts: StoredMailbox,
+    /// The bytes each sender of an acknowledged envelope still holds, by its key.
+    senders: BTreeMap<Vec<u8>, u32>,
 }
 
 /// The mailboxes of one relay, in the node's side tables.
@@ -146,19 +155,19 @@ impl StoredMailbox {
 pub struct FjallRelayQueue {
     database: SingleWriterTxDatabase,
     relay: SingleWriterTxKeyspace,
-    budgets: MailboxBudgets,
+    policy: MailboxQuotaPolicy,
 }
 
 impl FjallRelayQueue {
     pub(crate) const fn new(
         database: SingleWriterTxDatabase,
         relay: SingleWriterTxKeyspace,
-        budgets: MailboxBudgets,
+        policy: MailboxQuotaPolicy,
     ) -> Self {
         Self {
             database,
             relay,
-            budgets,
+            policy,
         }
     }
 
@@ -182,31 +191,44 @@ impl FjallRelayQueue {
                 disposition: EnqueueDisposition::Deduplicated,
             });
         }
+        let class = StoredSenderClass::of(enqueue.sender_class);
+        let sender_key = held_key(&prefix, class, &envelope.sender_aid);
         let mailbox = self
             .mailbox(&writing, &prefix)
             .map_err(refused_before_writing)?;
-        let budget_bytes = self.budgets.of(enqueue.slice);
-        let sealed_bytes = envelope.sealed_envelope.as_bytes().len();
-        let Some(fuller) = mailbox.holding_more(enqueue.slice, sealed_bytes, budget_bytes) else {
-            return Err(WriteHalt::Refused(slice_full(enqueue.slice, budget_bytes)));
+        let held = SliceUsage {
+            slice_bytes: mailbox.held(class),
+            sender_bytes: self
+                .sender_bytes(&writing, &sender_key)
+                .map_err(refused_before_writing)?,
         };
-        let Some(seq) = fuller.next else {
+        let charged = self
+            .policy
+            .charged(
+                enqueue.sender_class,
+                held,
+                envelope.sealed_envelope.as_bytes().len(),
+            )
+            .map_err(|quota| WriteHalt::Refused(RelayEnqueueRefusal::OverQuota(quota)))?;
+        let Some(seq) = mailbox.next else {
             return Err(WriteHalt::Refused(RelayEnqueueRefusal::PositionsExhausted));
         };
         let queued = written_record(&StoredEnvelope {
             item: envelope.queued_at(seq),
-            slice: StoredSlice::of(enqueue.slice),
+            sender_class: class,
         })
         .map_err(refused_before_writing)?;
         let position = written_record(&seq).map_err(refused_before_writing)?;
         let counted = written_record(&StoredMailbox {
             next: seq.next(),
-            ..fuller
+            ..mailbox.holding(class, charged.slice_bytes)
         })
         .map_err(refused_before_writing)?;
+        let sender_held = written_record(&charged.sender_bytes).map_err(refused_before_writing)?;
         writing.insert(&self.relay, queued_key(&prefix, seq), queued);
         writing.insert(&self.relay, position_key, position);
         writing.insert(&self.relay, mailbox_key(&prefix, COUNTS, &[]), counted);
+        writing.insert(&self.relay, sender_key, sender_held);
         commit(writing)?;
         Ok(RelayEnqueueReceipt {
             seq,
@@ -264,15 +286,20 @@ impl FjallRelayQueue {
         if acknowledged.is_empty() {
             return Ok(receipt);
         }
-        let lighter = acknowledged
-            .iter()
-            .try_fold(
-                self.mailbox(&writing, &prefix)
-                    .map_err(refused_before_writing)?,
-                StoredMailbox::holding_less,
-            )
+        let lighter = self
+            .without(&writing, &prefix, &acknowledged)
             .map_err(refused_before_writing)?;
-        let counted = written_record(&lighter).map_err(refused_before_writing)?;
+        let counted = written_record(&lighter.counts).map_err(refused_before_writing)?;
+        // A sender that holds nothing is forgotten, so a mailbox keeps no key for a sender
+        // whose envelopes are all acknowledged.
+        for (sender_key, held) in &lighter.senders {
+            if *held == 0 {
+                writing.remove(&self.relay, sender_key.as_slice());
+            } else {
+                let sender_held = written_record(held).map_err(refused_before_writing)?;
+                writing.insert(&self.relay, sender_key.as_slice(), sender_held);
+            }
+        }
         for gone in &acknowledged {
             writing.remove(&self.relay, queued_key(&prefix, gone.item.seq));
             writing.remove(
@@ -289,6 +316,36 @@ impl FjallRelayQueue {
         Ok(receipt)
     }
 
+    /// What the mailbox whose keys begin with `prefix` counts without the envelopes
+    /// `acknowledged`, as `source` holds it.
+    fn without(
+        &self,
+        source: &impl Readable,
+        prefix: &[u8],
+        acknowledged: &[StoredEnvelope],
+    ) -> Result<LighterMailbox, SideTableFault> {
+        let whole = LighterMailbox {
+            counts: self.mailbox(source, prefix)?,
+            senders: BTreeMap::new(),
+        };
+        acknowledged.iter().try_fold(whole, |mut lighter, gone| {
+            let sender_key = held_key(prefix, gone.sender_class, &gone.item.sender_aid);
+            let sender_bytes = match lighter.senders.get(&sender_key) {
+                Some(held) => *held,
+                None => self.sender_bytes(source, &sender_key)?,
+            };
+            let left = SliceUsage {
+                slice_bytes: lighter.counts.held(gone.sender_class),
+                sender_bytes,
+            }
+            .released(gone.item.sealed_envelope.as_bytes().len())
+            .map_err(SideTableFault::MailboxUndercounted)?;
+            lighter.counts = lighter.counts.holding(gone.sender_class, left.slice_bytes);
+            lighter.senders.insert(sender_key, left.sender_bytes);
+            Ok(lighter)
+        })
+    }
+
     /// What `source` counts for the mailbox whose keys begin with `prefix`.
     fn mailbox(
         &self,
@@ -299,6 +356,16 @@ impl FjallRelayQueue {
             read_record(source, &self.relay, &mailbox_key(prefix, COUNTS, &[]))?
                 .unwrap_or(StoredMailbox::EMPTY),
         )
+    }
+
+    /// The bytes `source` counts under the sender key `sender_key`: none when it holds no
+    /// such key.
+    fn sender_bytes(
+        &self,
+        source: &impl Readable,
+        sender_key: &[u8],
+    ) -> Result<u32, SideTableFault> {
+        Ok(read_record(source, &self.relay, sender_key)?.unwrap_or(0))
     }
 }
 

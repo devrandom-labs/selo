@@ -15,7 +15,7 @@ mod settlement;
 use std::path::Path;
 
 use fjall::{KeyspaceCreateOptions, SingleWriterTxDatabase, SingleWriterTxKeyspace};
-use selo_actors::{CborFault, EscrowLimits, MailboxBudgets};
+use selo_actors::{CborFault, EscrowLimits, MailboxQuotaPolicy, MailboxUsageUndercounted};
 use selo_bombay::MailboxBatchError;
 use tokio::task::{JoinError, spawn_blocking};
 
@@ -53,12 +53,9 @@ pub enum SideTableFault {
     /// The envelopes a mailbox queues are not a batch a relay may send.
     #[error("the queued envelopes are not a batch a relay may send")]
     Batch(#[source] MailboxBatchError),
-    /// A mailbox holds an envelope whose bytes its count of held bytes does not include.
-    #[error("a mailbox holds an envelope its count of {held_bytes} held bytes does not include")]
-    MailboxUndercounted {
-        /// The bytes the mailbox counts as held for the envelope's slice.
-        held_bytes: u64,
-    },
+    /// A mailbox holds an envelope whose bytes its counts of held bytes do not include.
+    #[error("a mailbox holds an envelope its counts of held bytes do not include")]
+    MailboxUndercounted(#[source] MailboxUsageUndercounted),
     /// The escrow holds an event its count of parked events does not include.
     #[error("the escrow holds an event its count of {counted} does not include")]
     EscrowUndercounted {
@@ -111,10 +108,10 @@ impl SideTables {
         FjallReceiptStore::new(self.database.clone(), self.receipts.clone())
     }
 
-    /// The relay's device mailboxes, each holding `budgets`.
+    /// The relay's device mailboxes, each holding what `policy` allows.
     #[must_use]
-    pub fn relay(&self, budgets: MailboxBudgets) -> FjallRelayQueue {
-        FjallRelayQueue::new(self.database.clone(), self.relay.clone(), budgets)
+    pub fn relay(&self, policy: MailboxQuotaPolicy) -> FjallRelayQueue {
+        FjallRelayQueue::new(self.database.clone(), self.relay.clone(), policy)
     }
 
     /// The witness's escrow, bounded by `limits`.

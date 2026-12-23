@@ -41,6 +41,13 @@ impl Folder {
         Ok(())
     }
 
+    /// How many records the closed table `table` holds.
+    pub(crate) fn record_count(&self, table: &str) -> Result<usize, Box<dyn Error>> {
+        let database = Database::builder(self.0.path()).open()?;
+        let records = database.keyspace(table, KeyspaceCreateOptions::default)?;
+        Ok(records.len()?)
+    }
+
     /// Write one more byte after the last record of the closed table `table`.
     pub(crate) fn lengthen_the_last_record(&self, table: &str) -> Result<(), Box<dyn Error>> {
         let database = Database::builder(self.0.path()).open()?;

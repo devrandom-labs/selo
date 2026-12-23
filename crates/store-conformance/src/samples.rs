@@ -21,7 +21,7 @@ pub(crate) const ENVELOPE_BYTES: usize = 60_000;
 /// The outer header of a sealed relay envelope: its wire version and its purpose.
 const SEALED_ENVELOPE_HEADER: [u8; 2] = [0x01, 0x01];
 
-/// The controller every sample envelope is sent by.
+/// The controller a sample envelope is sent by unless its law names another.
 const SENDER: u8 = 90;
 
 fn digest_qb64(family: char, tag: u8) -> String {
@@ -77,10 +77,24 @@ fn sealed_envelope(fill: u8) -> Result<SealedRelayEnvelope, ConformanceError> {
 /// Returns [`ConformanceError::Sample`] or [`ConformanceError::SampleEnvelope`] if a part
 /// of the envelope is not well formed.
 pub fn mailbox_envelope(recipient: u8, said: u8) -> Result<MailboxEnqueue, ConformanceError> {
+    mailbox_envelope_from(SENDER, recipient, said)
+}
+
+/// The envelope numbered `said`, sealed to the device numbered `recipient` and sent by the
+/// controller numbered `sender`.
+///
+/// # Errors
+/// Returns [`ConformanceError::Sample`] or [`ConformanceError::SampleEnvelope`] if a part
+/// of the envelope is not well formed.
+pub fn mailbox_envelope_from(
+    sender: u8,
+    recipient: u8,
+    said: u8,
+) -> Result<MailboxEnqueue, ConformanceError> {
     Ok(MailboxEnqueue {
         envelope_said: EnvelopeSaid::parse(&digest_qb64('D', said))?,
         recipient_node: device(recipient)?,
-        sender_aid: SenderAid::from(controller(SENDER)?),
+        sender_aid: SenderAid::from(controller(sender)?),
         command_said: CommandSaid::parse(&digest_qb64('F', said))?,
         wake_class: WakeClass::UserActionRequired,
         sealed_envelope: sealed_envelope(said)?,

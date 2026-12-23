@@ -10,20 +10,105 @@ use selo_bombay::{
     EnqueueDisposition, MAX_FRAME_BATCH_BYTES, MailboxBatch, MailboxCursor, MailboxSeq,
     RelayAckReceipt, RelayEnqueueReceipt, RelayQueuedItem,
 };
-use selo_core::{DeviceNodeAid, EnvelopeSaid};
+use selo_core::{DeviceNodeAid, EnvelopeSaid, SenderAid};
 
 use super::{
-    AckEnvelopes, EnqueueEnvelope, FetchEnvelopes, MailboxBudgets, MailboxSlice,
-    RelayEnqueueRefusal,
+    AckEnvelopes, EnqueueEnvelope, FetchEnvelopes, MailboxQuotaPolicy, MailboxSenderClass,
+    MailboxUsageUndercounted, RelayEnqueueRefusal, SliceUsage,
 };
 use crate::in_memory_table::{TableVerdict, settle_on_table};
 use crate::store_fault::StoreFault;
 
-/// One queued envelope, and the slice its sealed bytes are charged to.
+/// One queued envelope, and the class its sealed bytes are charged as.
 #[derive(Clone, Debug)]
 struct QueuedEnvelope {
     item: RelayQueuedItem,
-    slice: MailboxSlice,
+    sender_class: MailboxSenderClass,
+}
+
+/// Sealed bytes counted apart for each class of sender.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+struct ClassBytes {
+    owner: u32,
+    trusted: u32,
+    open: u32,
+}
+
+impl ClassBytes {
+    const NONE: Self = Self {
+        owner: 0,
+        trusted: 0,
+        open: 0,
+    };
+
+    const fn of(self, class: MailboxSenderClass) -> u32 {
+        match class {
+            MailboxSenderClass::OwnerController => self.owner,
+            MailboxSenderClass::TrustedAllowlisted => self.trusted,
+            MailboxSenderClass::OpenExternal => self.open,
+        }
+    }
+
+    const fn with(self, class: MailboxSenderClass, bytes: u32) -> Self {
+        match class {
+            MailboxSenderClass::OwnerController => Self {
+                owner: bytes,
+                ..self
+            },
+            MailboxSenderClass::TrustedAllowlisted => Self {
+                trusted: bytes,
+                ..self
+            },
+            MailboxSenderClass::OpenExternal => Self {
+                open: bytes,
+                ..self
+            },
+        }
+    }
+}
+
+/// The sealed bytes one mailbox holds: in each slice, and from each sender within it.
+#[derive(Clone, Debug, Default)]
+struct MailboxUsage {
+    slices: ClassBytes,
+    senders: BTreeMap<SenderAid, ClassBytes>,
+}
+
+impl MailboxUsage {
+    /// What the slice of `class` holds, and what `sender` holds of it.
+    fn of(&self, class: MailboxSenderClass, sender: &SenderAid) -> SliceUsage {
+        SliceUsage {
+            slice_bytes: self.slices.of(class),
+            sender_bytes: self.senders.get(sender).map_or(0, |held| held.of(class)),
+        }
+    }
+
+    /// Count `usage` for the slice of `class` and for `sender` within it. A sender that
+    /// holds nothing is forgotten.
+    fn count(&mut self, class: MailboxSenderClass, sender: &SenderAid, usage: SliceUsage) {
+        self.slices = self.slices.with(class, usage.slice_bytes);
+        let held = self
+            .senders
+            .get(sender)
+            .copied()
+            .unwrap_or(ClassBytes::NONE)
+            .with(class, usage.sender_bytes);
+        if held == ClassBytes::NONE {
+            self.senders.remove(sender);
+        } else {
+            self.senders.insert(sender.clone(), held);
+        }
+    }
+
+    /// Give back the bytes of the queued envelope `gone`.
+    fn release(&mut self, gone: &QueuedEnvelope) -> Result<(), MailboxUsageUndercounted> {
+        let sender = &gone.item.sender_aid;
+        let lighter = self
+            .of(gone.sender_class, sender)
+            .released(gone.item.sealed_envelope.as_bytes().len())?;
+        self.count(gone.sender_class, sender, lighter);
+        Ok(())
+    }
 }
 
 /// One device's mailbox.
@@ -35,34 +120,28 @@ struct Mailbox {
     positions: BTreeMap<EnvelopeSaid, MailboxSeq>,
     /// The position the next envelope takes, or `None` once the last one is given.
     next: Option<MailboxSeq>,
+    /// The sealed bytes the queued envelopes are charged as.
+    usage: MailboxUsage,
 }
 
 impl Mailbox {
-    const fn empty() -> Self {
+    fn empty() -> Self {
         Self {
             queued: BTreeMap::new(),
             positions: BTreeMap::new(),
             next: Some(MailboxSeq::FIRST),
+            usage: MailboxUsage::default(),
         }
     }
 
-    /// Whether `sealed_bytes` more bytes on `slice` stay within `budget_bytes`.
+    /// Delete the envelopes queued at or before `through`, and give their bytes back.
     ///
-    /// A total too large to count is over every budget.
-    fn has_room(&self, slice: MailboxSlice, sealed_bytes: usize, budget_bytes: u64) -> bool {
+    /// A mailbox that cannot give the bytes of one of them back deletes none.
+    fn delete_through(&mut self, through: MailboxSeq) -> Result<(), MailboxUsageUndercounted> {
+        let mut lighter = self.usage.clone();
         self.queued
-            .values()
-            .filter(|queued| queued.slice == slice)
-            .map(|queued| queued.item.sealed_envelope.as_bytes().len())
-            .chain([sealed_bytes])
-            .try_fold(0_u64, |held, bytes| {
-                held.checked_add(u64::try_from(bytes).ok()?)
-            })
-            .is_some_and(|held| held <= budget_bytes)
-    }
-
-    /// Delete the envelopes queued at or before `through`.
-    fn delete_through(&mut self, through: MailboxSeq) {
+            .range(..=through)
+            .try_for_each(|(_, gone)| lighter.release(gone))?;
         let kept = through
             .next()
             .map_or_else(BTreeMap::new, |after| self.queued.split_off(&after));
@@ -70,30 +149,30 @@ impl Mailbox {
             self.positions.remove(&acknowledged.item.envelope_said);
         }
         self.queued = kept;
+        self.usage = lighter;
+        Ok(())
     }
 }
 
 /// The mailboxes of one relay, held in the memory of the actor that runs this table.
 #[derive(Debug)]
 pub struct InMemoryRelayTable {
-    budgets: MailboxBudgets,
+    policy: MailboxQuotaPolicy,
     mailboxes: BTreeMap<DeviceNodeAid, Mailbox>,
 }
 
 impl InMemoryRelayTable {
-    /// A relay with no mailboxes, each of which will hold `budgets`.
+    /// A relay with no mailboxes, each of which will hold what `policy` allows.
     #[must_use]
-    pub const fn new(budgets: MailboxBudgets) -> Self {
+    pub const fn new(policy: MailboxQuotaPolicy) -> Self {
         Self {
-            budgets,
+            policy,
             mailboxes: BTreeMap::new(),
         }
     }
 
     fn enqueue(&mut self, enqueue: &EnqueueEnvelope) -> TableVerdict<EnqueueEnvelope> {
         let envelope = &enqueue.envelope;
-        let budget_bytes = self.budgets.of(enqueue.slice);
-        let sealed_bytes = envelope.sealed_envelope.as_bytes().len();
         let existing = self.mailboxes.get(&envelope.recipient_node);
         if let Some(seq) =
             existing.and_then(|mailbox| mailbox.positions.get(&envelope.envelope_said))
@@ -103,13 +182,14 @@ impl InMemoryRelayTable {
                 disposition: EnqueueDisposition::Deduplicated,
             });
         }
-        let has_room = existing.map_or_else(
-            || Mailbox::empty().has_room(enqueue.slice, sealed_bytes, budget_bytes),
-            |mailbox| mailbox.has_room(enqueue.slice, sealed_bytes, budget_bytes),
-        );
-        if !has_room {
-            return Err(slice_full(enqueue.slice, budget_bytes));
-        }
+        let held = existing.map_or_else(SliceUsage::default, |mailbox| {
+            mailbox.usage.of(enqueue.sender_class, &envelope.sender_aid)
+        });
+        let charged = self.policy.charged(
+            enqueue.sender_class,
+            held,
+            envelope.sealed_envelope.as_bytes().len(),
+        )?;
         let next = existing.map_or(Some(MailboxSeq::FIRST), |mailbox| mailbox.next);
         let Some(seq) = next else {
             return Err(RelayEnqueueRefusal::PositionsExhausted);
@@ -124,11 +204,14 @@ impl InMemoryRelayTable {
         mailbox
             .positions
             .insert(envelope.envelope_said.clone(), seq);
+        mailbox
+            .usage
+            .count(enqueue.sender_class, &envelope.sender_aid, charged);
         mailbox.queued.insert(
             seq,
             QueuedEnvelope {
                 item: envelope.queued_at(seq),
-                slice: enqueue.slice,
+                sender_class: enqueue.sender_class,
             },
         );
         Ok(RelayEnqueueReceipt {
@@ -156,21 +239,15 @@ impl InMemoryRelayTable {
         MailboxBatch::new(items).map_err(StoreFault::new)
     }
 
-    fn acknowledge(&mut self, ack: &AckEnvelopes) -> RelayAckReceipt {
+    fn acknowledge(&mut self, ack: &AckEnvelopes) -> TableVerdict<AckEnvelopes> {
         if let Some(mailbox) = self.mailboxes.get_mut(&ack.recipient) {
-            mailbox.delete_through(ack.through);
+            mailbox
+                .delete_through(ack.through)
+                .map_err(StoreFault::new)?;
         }
-        RelayAckReceipt {
+        Ok(RelayAckReceipt {
             acked_through: ack.through,
-        }
-    }
-}
-
-/// The refusal of an envelope that does not fit `slice`.
-const fn slice_full(slice: MailboxSlice, budget_bytes: u64) -> RelayEnqueueRefusal {
-    match slice {
-        MailboxSlice::Owner => RelayEnqueueRefusal::OwnerSliceFull { budget_bytes },
-        MailboxSlice::External => RelayEnqueueRefusal::ExternalSliceFull { budget_bytes },
+        })
     }
 }
 
@@ -205,7 +282,7 @@ impl InMemoryRelayTable {
         let answer = match call {
             RelayTableCall::Enqueue { enqueue, reply } => reply.respond(self.enqueue(&enqueue)),
             RelayTableCall::Fetch { fetch, reply } => reply.respond(self.fetch(&fetch)),
-            RelayTableCall::Ack { ack, reply } => reply.respond(Ok(self.acknowledge(&ack))),
+            RelayTableCall::Ack { ack, reply } => reply.respond(self.acknowledge(&ack)),
         };
         Ok(Actions::send(InterpreterRequests::one(answer)))
     }
@@ -296,30 +373,43 @@ mod tests {
     };
     use selo_store_conformance::{device, mailbox_envelope};
 
-    use super::{InMemoryRelayTable, Mailbox};
+    use super::{InMemoryRelayTable, Mailbox, MailboxUsage};
     use crate::relay_queue::{
-        AckEnvelopes, EnqueueEnvelope, FetchEnvelopes, MailboxBudgets, MailboxSlice,
-        RelayEnqueueRefusal,
+        AckEnvelopes, EnqueueEnvelope, FetchEnvelopes, MailboxQuotaPolicy, MailboxQuotaRefusal,
+        MailboxSenderClass, MailboxUsageUndercounted, RelayEnqueueRefusal,
     };
 
     const PHONE: u8 = 1;
     const LAST: MailboxSeq = MailboxSeq::new(NonZeroU64::MAX);
-    /// Room for two sample envelopes on each slice.
-    const BUDGETS: MailboxBudgets = MailboxBudgets {
-        owner_bytes: 120_000,
-        external_bytes: 120_000,
+    /// Room for two sample envelopes on each slice, from one sender.
+    const POLICY: MailboxQuotaPolicy = MailboxQuotaPolicy {
+        owner_reserved_bytes: 120_000,
+        trusted_reserved_bytes: 120_000,
+        trusted_per_sender_cap_bytes: 120_000,
+        open_external_bytes: 120_000,
+        open_per_sender_cap_bytes: 120_000,
     };
 
     fn external(said: u8) -> Result<EnqueueEnvelope, Box<dyn Error>> {
         Ok(EnqueueEnvelope {
             envelope: mailbox_envelope(PHONE, said)?,
-            slice: MailboxSlice::External,
+            sender_class: MailboxSenderClass::OpenExternal,
+        })
+    }
+
+    fn whole_mailbox() -> Result<FetchEnvelopes, Box<dyn Error>> {
+        Ok(FetchEnvelopes {
+            recipient: device(PHONE)?,
+            fetch: MailboxFetch {
+                after: MailboxCursor::Start,
+                limit: MailboxFetchLimit::new(MAX_MAILBOX_FETCH_ITEMS)?,
+            },
         })
     }
 
     /// A relay whose phone mailbox has only its last position left to give.
     fn at_the_last_position() -> Result<InMemoryRelayTable, Box<dyn Error>> {
-        let mut table = InMemoryRelayTable::new(BUDGETS);
+        let mut table = InMemoryRelayTable::new(POLICY);
         table.mailboxes.insert(
             device(PHONE)?,
             Mailbox {
@@ -364,9 +454,9 @@ mod tests {
     #[test]
     fn refused_envelope_for_an_unknown_device_leaves_no_mailbox_behind()
     -> Result<(), Box<dyn Error>> {
-        let mut table = InMemoryRelayTable::new(MailboxBudgets {
-            owner_bytes: 120_000,
-            external_bytes: 59_999,
+        let mut table = InMemoryRelayTable::new(MailboxQuotaPolicy {
+            open_external_bytes: 59_999,
+            ..POLICY
         });
 
         let refused = table.enqueue(&external(10)?);
@@ -374,9 +464,11 @@ mod tests {
         assert!(
             matches!(
                 refused,
-                Err(RelayEnqueueRefusal::ExternalSliceFull {
-                    budget_bytes: 59_999
-                })
+                Err(RelayEnqueueRefusal::OverQuota(
+                    MailboxQuotaRefusal::OpenSliceFull {
+                        budget_bytes: 59_999
+                    }
+                ))
             ),
             "an envelope one byte over the slice must be refused, and was answered {refused:?}"
         );
@@ -388,24 +480,87 @@ mod tests {
     fn acknowledging_through_the_last_position_empties_the_mailbox() -> Result<(), Box<dyn Error>> {
         let mut table = at_the_last_position()?;
         table.enqueue(&external(10)?)?;
-        let whole_mailbox = FetchEnvelopes {
-            recipient: device(PHONE)?,
-            fetch: MailboxFetch {
-                after: MailboxCursor::Start,
-                limit: MailboxFetchLimit::new(MAX_MAILBOX_FETCH_ITEMS)?,
-            },
-        };
 
         table.acknowledge(&AckEnvelopes {
             recipient: device(PHONE)?,
             through: LAST,
-        });
+        })?;
 
-        assert_eq!(table.fetch(&whole_mailbox)?, MailboxBatch::new(Vec::new())?);
+        assert_eq!(
+            table.fetch(&whole_mailbox()?)?,
+            MailboxBatch::new(Vec::new())?
+        );
         let requeued = table.enqueue(&external(10)?);
         assert!(
             matches!(requeued, Err(RelayEnqueueRefusal::PositionsExhausted)),
             "an acknowledged envelope must leave no position behind, and answered {requeued:?}"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn sender_whose_envelopes_are_all_acknowledged_is_forgotten() -> Result<(), Box<dyn Error>> {
+        let mut table = InMemoryRelayTable::new(POLICY);
+        table.enqueue(&external(10)?)?;
+        table.enqueue(&external(11)?)?;
+        let senders_counted = |table: &InMemoryRelayTable| {
+            table
+                .mailboxes
+                .values()
+                .map(|mailbox| mailbox.usage.senders.len())
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(senders_counted(&table), [1]);
+
+        table.acknowledge(&AckEnvelopes {
+            recipient: device(PHONE)?,
+            through: MailboxSeq::FIRST,
+        })?;
+        assert_eq!(senders_counted(&table), [1]);
+
+        table.acknowledge(&AckEnvelopes {
+            recipient: device(PHONE)?,
+            through: LAST,
+        })?;
+        assert_eq!(senders_counted(&table), [0]);
+        Ok(())
+    }
+
+    #[test]
+    fn mailbox_that_undercounts_what_it_queues_refuses_the_acknowledgement_and_deletes_nothing()
+    -> Result<(), Box<dyn Error>> {
+        let mut table = InMemoryRelayTable::new(POLICY);
+        let queued = external(10)?;
+        table.enqueue(&queued)?;
+        for mailbox in table.mailboxes.values_mut() {
+            mailbox.usage = MailboxUsage::default();
+        }
+
+        let refused = table.acknowledge(&AckEnvelopes {
+            recipient: device(PHONE)?,
+            through: MailboxSeq::FIRST,
+        });
+
+        let fault = refused.err().ok_or("the acknowledgement completed")?;
+        assert_eq!(
+            fault
+                .source()
+                .and_then(|cause| cause.downcast_ref::<MailboxUsageUndercounted>()),
+            Some(&MailboxUsageUndercounted {
+                slice_bytes: 0,
+                sender_bytes: 0
+            })
+        );
+        assert_eq!(
+            table.fetch(&whole_mailbox()?)?,
+            MailboxBatch::new(vec![queued.envelope.queued_at(MailboxSeq::FIRST)])?
+        );
+        assert_eq!(
+            table.enqueue(&queued)?,
+            RelayEnqueueReceipt {
+                seq: MailboxSeq::FIRST,
+                disposition: EnqueueDisposition::Deduplicated
+            }
         );
         Ok(())
     }

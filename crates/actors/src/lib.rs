@@ -48,7 +48,8 @@ pub use receipt_store::{
 };
 pub use relay_queue::{
     AckEnvelopes, EnqueueEnvelope, FetchEnvelopes, InMemoryRelayQueue, InMemoryRelayTable,
-    MailboxBudgets, MailboxSlice, RelayEnqueueRefusal, RelayQueue, RelayTableCall,
+    MailboxQuotaPolicy, MailboxQuotaRefusal, MailboxSenderClass, MailboxUsageUndercounted,
+    RelayEnqueueRefusal, RelayQueue, RelayTableCall, SliceUsage,
 };
 pub use store_fault::StoreFault;
 pub use store_instant::{ClockFault, StoreInstant, system_clock};

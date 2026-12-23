@@ -424,6 +424,7 @@ fn mailbox_contracts_round_trip_on_the_binary_wire() -> TestOutcome {
     })?;
     for refusal in [
         RelayRefusal::OwnerQuotaExceeded,
+        RelayRefusal::TrustedQuotaExceeded,
         RelayRefusal::ExternalQuotaExceeded,
         RelayRefusal::UnauthorizedCaller,
         RelayRefusal::MisroutedEnvelope,
@@ -736,6 +737,14 @@ fn refusals_read_as_their_cause() -> TestOutcome {
     assert_eq!(
         RelayRefusal::OwnerQuotaExceeded.to_string(),
         "the owner-reserved mailbox slice is full"
+    );
+    assert_eq!(
+        RelayRefusal::TrustedQuotaExceeded.to_string(),
+        "the trusted-sender mailbox slice has no room for this sender"
+    );
+    assert_eq!(
+        RelayRefusal::ExternalQuotaExceeded.to_string(),
+        "the external-sender mailbox slice has no room for this sender"
     );
     assert_eq!(
         WatcherRefusal::Unavailable.to_string(),

@@ -530,8 +530,15 @@ pub enum RelayRefusal {
     /// The slice reserved for the device's own controller is full.
     #[error("the owner-reserved mailbox slice is full")]
     OwnerQuotaExceeded,
-    /// The slice shared by external senders is full or the sender exceeded its rate.
-    #[error("the external-sender mailbox slice is full")]
+    /// The slice reserved for the senders the device's controller allowlisted is full, or
+    /// the sender already holds its share of it.
+    #[error("the trusted-sender mailbox slice has no room for this sender")]
+    TrustedQuotaExceeded,
+    /// The slice every other sender shares is full, or the sender already holds its share
+    /// of it.
+    ///
+    /// The two are told alike, so a sender learns nothing of what others queued.
+    #[error("the external-sender mailbox slice has no room for this sender")]
     ExternalQuotaExceeded,
     /// Only the mailbox's own device may fetch or acknowledge.
     #[error("the caller is not the mailbox's device")]

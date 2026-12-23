@@ -1,10 +1,12 @@
 //! The sealed envelopes a relay holds for each device until the device acknowledges them.
 //!
-//! A device's mailbox has two byte budgets. The owner slice is reserved for the mailbox
-//! owner's own devices, so envelopes from other senders can fill the external slice and
-//! never keep the owner from reaching its own device.
+//! A device's mailbox has three byte budgets, one for each class of sender: the owner's own
+//! controller, the senders on the owner's allowlist, and everyone else. A slice that fills
+//! takes no room from another, so envelopes from strangers never keep the owner, or an
+//! organization the owner joined, from reaching the device.
 
 mod in_memory;
+mod quota;
 
 use bombay::actors::external::Service;
 use bombay::behavior::{Never, OwnedItem};
@@ -14,61 +16,31 @@ use selo_bombay::{
 use selo_core::DeviceNodeAid;
 
 pub use self::in_memory::{InMemoryRelayQueue, InMemoryRelayTable, RelayTableCall};
+pub use self::quota::{
+    MailboxQuotaPolicy, MailboxQuotaRefusal, MailboxSenderClass, MailboxUsageUndercounted,
+    SliceUsage,
+};
 use crate::store_fault::StoreFault;
-
-/// Whose budget an envelope's bytes are charged to.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub enum MailboxSlice {
-    /// The slice reserved for the mailbox owner's own devices.
-    Owner,
-    /// The slice every other sender shares.
-    External,
-}
-
-/// The sealed-envelope bytes one device's mailbox holds for each slice.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub struct MailboxBudgets {
-    /// The bytes held for the owner slice.
-    pub owner_bytes: u64,
-    /// The bytes held for the external slice.
-    pub external_bytes: u64,
-}
-
-impl MailboxBudgets {
-    /// The bytes held for `slice`.
-    #[must_use]
-    pub const fn of(self, slice: MailboxSlice) -> u64 {
-        match slice {
-            MailboxSlice::Owner => self.owner_bytes,
-            MailboxSlice::External => self.external_bytes,
-        }
-    }
-}
 
 /// Queue an envelope in its recipient's mailbox, unless the mailbox already queues it.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct EnqueueEnvelope {
     /// The envelope and its routing context.
     pub envelope: MailboxEnqueue,
-    /// Whose budget its sealed bytes are charged to.
-    pub slice: MailboxSlice,
+    /// What the sender is to the mailbox's owner, which names the slice its sealed bytes
+    /// are charged to.
+    ///
+    /// The bytes are also charged to `envelope.sender_aid` within that slice, so whoever
+    /// asks for the enqueue must already hold that the envelope's sender is who sent it.
+    pub sender_class: MailboxSenderClass,
 }
 
 /// Why an envelope was not queued.
 #[derive(Debug, thiserror::Error)]
 pub enum RelayEnqueueRefusal {
-    /// The envelope does not fit what is left of the owner slice.
-    #[error("the envelope does not fit the {budget_bytes}-byte owner slice")]
-    OwnerSliceFull {
-        /// The owner slice's budget.
-        budget_bytes: u64,
-    },
-    /// The envelope does not fit what is left of the external slice.
-    #[error("the envelope does not fit the {budget_bytes}-byte external slice")]
-    ExternalSliceFull {
-        /// The external slice's budget.
-        budget_bytes: u64,
-    },
+    /// The envelope does not fit its slice, or takes its sender past its cap.
+    #[error("the mailbox has no room for the envelope")]
+    OverQuota(#[from] MailboxQuotaRefusal),
     /// The mailbox has given out its last position.
     #[error("the mailbox has no position left to give")]
     PositionsExhausted,
