@@ -605,15 +605,20 @@ fn hmac_sha256(key: &[u8; 32], message: &[u8]) -> Result<[u8; 32], OAuthError> {
 
 const CHALLENGE_MAC_DOMAIN: &[u8] = b"selo-gw-challenge-v1|";
 
-fn challenge_mac_payload(nonce_raw: &[u8; 24], expires_at: u64, audience: &str) -> Vec<u8> {
+fn challenge_mac_payload(
+    nonce_raw: &[u8; 24],
+    expires_at: u64,
+    audience: &str,
+) -> Result<Vec<u8>, OAuthError> {
+    let aud_len =
+        u64::try_from(audience.len()).map_err(|_overflow| OAuthError::InvalidChallenge)?;
     let mut buf = Vec::with_capacity(CHALLENGE_MAC_DOMAIN.len() + 24 + 8 + 8 + audience.len());
     buf.extend_from_slice(CHALLENGE_MAC_DOMAIN);
     buf.extend_from_slice(nonce_raw);
     buf.extend_from_slice(&expires_at.to_be_bytes());
-    let aud_len = u64::try_from(audience.len()).unwrap_or(u64::MAX);
     buf.extend_from_slice(&aud_len.to_be_bytes());
     buf.extend_from_slice(audience.as_bytes());
-    buf
+    Ok(buf)
 }
 
 /// Gateway `EdDSA` token issuer and stateless challenge MAC authenticator backed by a
@@ -696,10 +701,8 @@ impl GatewayTokenSigner {
         let expires_at = now_unix
             .checked_add(ttl_secs)
             .ok_or(OAuthError::ClockUnavailable)?;
-        let mac = hmac_sha256(
-            &self.challenge_mac_key,
-            &challenge_mac_payload(&nonce_raw, expires_at, audience),
-        )?;
+        let payload = challenge_mac_payload(&nonce_raw, expires_at, audience)?;
+        let mac = hmac_sha256(&self.challenge_mac_key, &payload)?;
         let mut token_bytes = [0_u8; 64];
         token_bytes[..24].copy_from_slice(&nonce_raw);
         token_bytes[24..32].copy_from_slice(&expires_at.to_be_bytes());
@@ -737,10 +740,8 @@ impl GatewayTokenSigner {
         if now_unix > expires_at {
             return Err(OAuthError::InvalidChallenge);
         }
-        let expected_mac = hmac_sha256(
-            &self.challenge_mac_key,
-            &challenge_mac_payload(&nonce_raw, expires_at, expected_audience),
-        )?;
+        let payload = challenge_mac_payload(&nonce_raw, expires_at, expected_audience)?;
+        let expected_mac = hmac_sha256(&self.challenge_mac_key, &payload)?;
         if !bool::from(decoded[32..64].ct_eq(&expected_mac)) {
             return Err(OAuthError::InvalidChallenge);
         }

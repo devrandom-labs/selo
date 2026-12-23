@@ -409,58 +409,17 @@ impl<Id: MeshIdentity + 'static> WitnessPoolClient<Id> {
         &self,
         subject: &ControllerAid,
     ) -> Result<ResolvedWitnessKel, KelResolutionError> {
-        let mut stack = Vec::new();
-        let mut visited: BTreeSet<ControllerAid> = BTreeSet::new();
-        let mut current = subject.clone();
-
-        for _depth in 0..=MAX_DELEGATION_DEPTH {
-            if !visited.insert(current.clone()) {
-                return Err(KelResolutionError::Conflict);
-            }
-            let mut gatherer = self.start_gatherer(&current)?;
-            // Peek genesis frames without dropping pending witnesses so `toad > min_quorum`
-            // and fast-corrupt witnesses can still resume waiting during verification!
-            let next_delegator = loop {
-                let progress = gatherer.next_progress().await;
-                let is_done = matches!(progress, GatherProgress::Done(_));
-                let outcomes = match progress {
-                    GatherProgress::Partial(v) | GatherProgress::Done(v) => v,
-                };
-                let batch = GatheredSubjectCandidates::from_outcomes(&current, outcomes);
-                if batch.kel_candidates.is_empty() {
-                    if batch.unknown_count >= self.min_quorum.get() {
-                        return Err(KelResolutionError::NotFound);
-                    }
-                    if is_done {
-                        return Err(KelResolutionError::BackendUnavailable);
-                    }
-                    continue;
-                }
-                match inspect_genesis_kind(&current, &batch.kel_candidates) {
-                    GenesisKind::Delegated(delegator) => break Some(delegator),
-                    GenesisKind::Root => break None,
-                    GenesisKind::Indeterminate if is_done => {
-                        return Err(KelResolutionError::BackendUnavailable);
-                    }
-                    GenesisKind::Indeterminate => {}
-                }
-            };
-            stack.push((current.clone(), gatherer));
-            match next_delegator {
-                Some(delegator) => {
-                    current = delegator;
-                }
-                None => break,
-            }
-        }
-
-        if stack.len() > MAX_DELEGATION_DEPTH.saturating_add(1) {
-            return Err(KelResolutionError::Conflict);
-        }
+        let mut stack =
+            gather_delegation_chain(subject, self.min_quorum, |aid| self.start_gatherer(aid))
+                .await?;
 
         let mut parent: Option<ResolvedWitnessKel> = None;
         let mut delegator_chain_frames: Vec<Vec<CesrFrame>> = Vec::new();
-        while let Some((layer_subject, mut gatherer)) = stack.pop() {
+        while let Some(DelegationLayer {
+            subject: layer_subject,
+            mut gatherer,
+        }) = stack.pop()
+        {
             let parent_kel = parent.as_ref().map(|entry| entry.verified.clone());
             let mut resolved = self
                 .verify_from_started_gatherer(&layer_subject, &mut gatherer, parent_kel)
@@ -546,6 +505,79 @@ impl<Id: MeshIdentity + 'static> WitnessPoolClient<Id> {
         })
         .await
     }
+}
+
+struct DelegationLayer<F: Future<Output = WitnessFetchOutcome>> {
+    subject: ControllerAid,
+    gatherer: WitnessGatherer<F>,
+}
+
+/// Walk `dip` delegator hops from `subject` up to `MAX_DELEGATION_DEPTH`, returning each
+/// layer's live [`WitnessGatherer`] (without dropping pending witnesses) and failing closed
+/// with [`KelResolutionError::Conflict`] on cycles or chains exceeding `MAX_DELEGATION_DEPTH`
+/// without reaching a [`GenesisKind::Root`].
+async fn gather_delegation_chain<F, Start>(
+    subject: &ControllerAid,
+    min_quorum: NonZeroUsize,
+    mut start_gatherer: Start,
+) -> Result<Vec<DelegationLayer<F>>, KelResolutionError>
+where
+    F: Future<Output = WitnessFetchOutcome>,
+    Start: FnMut(&ControllerAid) -> Result<WitnessGatherer<F>, KelResolutionError>,
+{
+    let mut stack = Vec::new();
+    let mut visited: BTreeSet<ControllerAid> = BTreeSet::new();
+    let mut current = subject.clone();
+    let mut reached_root = false;
+
+    for _depth in 0..=MAX_DELEGATION_DEPTH {
+        if !visited.insert(current.clone()) {
+            return Err(KelResolutionError::Conflict);
+        }
+        let mut gatherer = start_gatherer(&current)?;
+        // Peek genesis frames without dropping pending witnesses so `toad > min_quorum`
+        // and fast-corrupt witnesses can still resume waiting during verification!
+        let next_delegator = loop {
+            let progress = gatherer.next_progress().await;
+            let is_done = matches!(progress, GatherProgress::Done(_));
+            let outcomes = match progress {
+                GatherProgress::Partial(v) | GatherProgress::Done(v) => v,
+            };
+            let batch = GatheredSubjectCandidates::from_outcomes(&current, outcomes);
+            if batch.kel_candidates.is_empty() {
+                if batch.unknown_count >= min_quorum.get() {
+                    return Err(KelResolutionError::NotFound);
+                }
+                if is_done {
+                    return Err(KelResolutionError::BackendUnavailable);
+                }
+                continue;
+            }
+            match inspect_genesis_kind(&current, &batch.kel_candidates) {
+                GenesisKind::Delegated(delegator) => break Some(delegator),
+                GenesisKind::Root => break None,
+                GenesisKind::Indeterminate if is_done => {
+                    return Err(KelResolutionError::BackendUnavailable);
+                }
+                GenesisKind::Indeterminate => {}
+            }
+        };
+        stack.push(DelegationLayer {
+            subject: current.clone(),
+            gatherer,
+        });
+        if let Some(delegator) = next_delegator {
+            current = delegator;
+        } else {
+            reached_root = true;
+            break;
+        }
+    }
+
+    if !reached_root {
+        return Err(KelResolutionError::Conflict);
+    }
+    Ok(stack)
 }
 
 async fn fetch_single_witness_bounded<Id: MeshIdentity + 'static>(
@@ -1252,6 +1284,49 @@ mod tests {
         .map_err(|err| format!("fast quorum should succeed early: {err:?}"))?;
         assert!(start.elapsed() < Duration::from_millis(500));
         assert_eq!(resolved_fast.verified.state().sn().value(), 0);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn delegation_chain_exceeding_max_depth_fails_closed_with_conflict()
+    -> Result<(), Box<dyn std::error::Error>> {
+        // Build a 6-AID chain (`root -> d1 -> d2 -> d3 -> d4 -> d5`: 5 delegation hops > MAX_DELEGATION_DEPTH = 4).
+        let root_c = test_custody(0xB0)?;
+        let root = incept(&root_c, &InceptionConfig::from_custody(&root_c)?)?;
+        let mut frames_by_aid: BTreeMap<ControllerAid, CesrFrame> = BTreeMap::new();
+        let _ = frames_by_aid.insert(root.aid.clone(), root.inception_frame);
+
+        let mut parent_aid = root.aid;
+        for hop in 1_u8..=5 {
+            let child_c = test_custody(0xB0_u8.wrapping_add(hop))?;
+            let child = delegate_incept(
+                parent_aid,
+                &child_c,
+                &InceptionConfig::from_custody(&child_c)?,
+            )?;
+            let child_aid = ControllerAid::new(child.aid.as_identifier().clone())?;
+            let _ = frames_by_aid.insert(child_aid.clone(), child.inception_frame);
+            parent_aid = child_aid;
+        }
+
+        let quorum = NonZeroUsize::new(1).ok_or("nz")?;
+        let err = gather_delegation_chain(&parent_aid, quorum, |aid| {
+            let frame = frames_by_aid.get(aid).cloned();
+            let fut = delayed_outcome(
+                Duration::ZERO,
+                match frame {
+                    Some(f) => WitnessFetchOutcome::Complete {
+                        kel_frames: vec![f],
+                        receipts: Vec::new(),
+                    },
+                    None => WitnessFetchOutcome::UnknownSubject,
+                },
+            );
+            Ok(WitnessGatherer::new(vec![fut], quorum, Duration::ZERO))
+        })
+        .await
+        .err();
+        assert_eq!(err, Some(KelResolutionError::Conflict));
         Ok(())
     }
 }
