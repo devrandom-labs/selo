@@ -6,10 +6,14 @@ use keri::KeyStateSnapshot;
 use keri_codec::ParsedCesrFrame;
 use keri_events::{BasicPrefix, KeriEvent};
 use mnesis::AggregateState;
-use selo_core::{ControllerAid, EventSaid, InfraNodeAid, RoleIdentifierError, SequenceNo};
+use selo_core::{
+    ControllerAid, EventSaid, InfraNodeAid, PreVerifiedEvent, RoleIdentifierError, SequenceNo,
+};
 
+use super::delegation::DelegationAnchor;
 use super::event_frame::parse_key_event;
 use super::ledger::{CommittedKelRecord, KelLedgerEvent, SupersededKelTransition};
+use super::rejection::KelRejection;
 
 /// Whether a log's durable events replayed into a consistent key event log.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -132,7 +136,10 @@ fn continues(key_state: Option<&KeyStateSnapshot>, event: &KeriEvent<'_>) -> boo
 
 /// The key state after `event`, folded without verifying it: the decision that committed
 /// the event verified its signatures.
-fn folded(prior: Option<KeyStateSnapshot>, event: &KeriEvent<'_>) -> Option<KeyStateSnapshot> {
+pub(super) fn folded(
+    prior: Option<KeyStateSnapshot>,
+    event: &KeriEvent<'_>,
+) -> Option<KeyStateSnapshot> {
     match (prior, event) {
         (None, KeriEvent::Inception(icp)) => Some(KeyStateSnapshot::genesis(icp)),
         (None, KeriEvent::DelegatedInception(dip)) => {
@@ -152,6 +159,31 @@ fn key_state_of(records: &[CommittedKelRecord]) -> Option<KeyStateSnapshot> {
         let event = parse_key_event(&record.frame).ok()?;
         folded(prior, event.event()).map(Some)
     })?
+}
+
+/// The parsed event of the committed `record`.
+pub(super) fn recorded_event(record: &CommittedKelRecord) -> Result<ParsedCesrFrame, KelRejection> {
+    parse_key_event(&record.frame).map_err(|fault| KelRejection::RecordedFrame {
+        sn: record.sn,
+        fault,
+    })
+}
+
+/// A committed event among `records` that seals `delegated`, searched from the head back: a
+/// delegator seals an event shortly before that event is submitted.
+fn sealing_event(
+    records: &[CommittedKelRecord],
+    delegated: &KeriEvent<'_>,
+) -> Result<Option<ParsedCesrFrame>, KelRejection> {
+    records
+        .iter()
+        .rev()
+        .map(recorded_event)
+        .find(|parsed| match parsed {
+            Ok(event) => event.event().anchor_position(delegated).is_some(),
+            Err(_unreadable) => true,
+        })
+        .transpose()
 }
 
 const fn is_establishment(event: &KeriEvent<'_>) -> bool {
@@ -248,6 +280,33 @@ impl KelAggregateState {
             .iter()
             .position(|member| member == witness.as_basic_prefix())
             .and_then(|place| u32::try_from(place).ok())
+    }
+
+    /// What this log, as a delegator's, holds for `delegated`: its key state with a committed
+    /// event of its own that seals `delegated`, or with its latest committed event when none
+    /// seals it. `None` while the log holds no inception.
+    ///
+    /// # Errors
+    /// Returns [`KelRejection::LogCorrupted`] if the log failed to replay, and
+    /// [`KelRejection::RecordedFrame`] if a committed record no longer parses.
+    pub fn anchor_for(
+        &self,
+        delegated: &PreVerifiedEvent,
+    ) -> Result<Option<DelegationAnchor>, KelRejection> {
+        if self.log.health == KelLogHealth::Corrupted {
+            return Err(KelRejection::LogCorrupted);
+        }
+        let Some(delegator) = self.key_state() else {
+            return Ok(None);
+        };
+        let delegating_event = match sealing_event(&self.log.records, delegated.frame().event())? {
+            Some(sealing) => Some(sealing),
+            None => self.log.records.last().map(recorded_event).transpose()?,
+        };
+        Ok(delegating_event.map(|delegating_event| DelegationAnchor {
+            delegator: delegator.clone(),
+            delegating_event,
+        }))
     }
 
     /// The key state the events committed before `sn` establish, when `sn` is a committed

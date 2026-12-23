@@ -11,20 +11,24 @@ use std::num::NonZeroU32;
 use bytes::Bytes;
 use cesr::core::indexer::code::IndexMode;
 use cesr::core::matter::code::DigestCode;
-use cesr::core::primitives::Siger;
+use cesr::core::primitives::{Number, Siger};
 use cesr::crypto::{SignatureAlgorithm, SigningKeyMaterial, digest};
 use cesr_stream::group::{ControllerIdxSigs, WitnessIdxSigs};
-use keri_codec::{InceptionBuilder, InteractionBuilder, RotationBuilder, SerializedEvent};
-use keri_events::{BasicPrefix, Digest, Said, Seal, SigningThreshold, VerifyingKey};
+use keri_codec::{
+    DelegatedInceptionBuilder, DelegatedRotationBuilder, InceptionBuilder, InteractionBuilder,
+    RotationBuilder, SerializedEvent,
+};
+use keri_events::{BasicPrefix, ConfigTrait, Digest, Said, Seal, SigningThreshold, VerifyingKey};
 use mnesis::{AggregateState, Events, Handle};
 use selo_actors::{
-    CommittedKelRecord, KelAggregateState, KelEntity, KelEventLimit, KelLedgerEvent, KelRejection,
-    SubmitKelEvent, WitnessAdmissionPolicy,
+    CommittedKelRecord, DelegationAnchor, KelAggregateState, KelEntity, KelEventLimit,
+    KelLedgerEvent, KelRejection, SubmitKelEvent, WitnessAdmissionPolicy,
 };
 use selo_core::{
     CesrFrame, ControllerAid, EventSaid, InfraNodeAid, KeyAlgorithm, KeyTransferability,
-    SecretSeed, SequenceNo, Signer, SoftwareKeyPair,
+    PreVerifiedEvent, SecretSeed, SequenceNo, Signer, SoftwareKeyPair,
 };
+use selo_verify::{VerificationPolicy, Verifier};
 
 pub(crate) type FixtureError = Box<dyn Error>;
 
@@ -127,6 +131,82 @@ pub(crate) fn inception(
         .witnesses(witnesses.witnesses)
         .witness_threshold(witnesses.threshold)
         .build()?)
+}
+
+/// Single-key inception declaring `witnesses` whose identifier refuses to delegate.
+pub(crate) fn inception_forbidding_delegation(
+    current: &ControllerKey,
+    next: &ControllerKey,
+    witnesses: WitnessSet,
+) -> Result<SerializedEvent, FixtureError> {
+    Ok(InceptionBuilder::new()
+        .keys(vec![current.verifying.clone()])
+        .threshold(SigningThreshold::Simple(1))
+        .next_keys(vec![next.commitment.clone()])
+        .next_threshold(SigningThreshold::Simple(1))
+        .witnesses(witnesses.witnesses)
+        .witness_threshold(witnesses.threshold)
+        .config(vec![ConfigTrait::DoNotDelegate])
+        .build()?)
+}
+
+/// Single-key inception delegated by `delegator`, declaring `witnesses`.
+pub(crate) fn delegated_inception(
+    delegator: &ControllerAid,
+    current: &ControllerKey,
+    next: &ControllerKey,
+    witnesses: WitnessSet,
+) -> Result<SerializedEvent, FixtureError> {
+    Ok(
+        DelegatedInceptionBuilder::new(delegator.as_identifier().clone())
+            .keys(vec![current.verifying.clone()])
+            .threshold(SigningThreshold::Simple(1))
+            .next_keys(vec![next.commitment.clone()])
+            .next_threshold(SigningThreshold::Simple(1))
+            .witnesses(witnesses.witnesses)
+            .witness_threshold(witnesses.threshold)
+            .build()?,
+    )
+}
+
+/// Single-key delegated rotation built from `spec`.
+pub(crate) fn delegated_rotation(spec: RotationSpec<'_>) -> Result<SerializedEvent, FixtureError> {
+    Ok(DelegatedRotationBuilder::new()
+        .prefix(spec.subject.as_identifier().clone())
+        .prior_event_said(spec.prior.clone())
+        .keys(vec![spec.revealed.verifying.clone()])
+        .prior_witnesses(spec.prior_witnesses)
+        .sn(spec.sn)
+        .threshold(SigningThreshold::Simple(1))
+        .next_keys(vec![spec.next.commitment.clone()])
+        .next_threshold(SigningThreshold::Simple(1))
+        .witness_removals(spec.removed_witnesses)
+        .witness_threshold(spec.witness_threshold)
+        .build()?)
+}
+
+/// Event seal by which a delegator approves `delegated`, the event of `subject` at `sn`.
+pub(crate) fn event_seal(
+    delegated: &SerializedEvent,
+    subject: &ControllerAid,
+    sn: u128,
+) -> Seal<'static> {
+    Seal::Event {
+        i: subject.as_identifier().clone(),
+        s: Number::new(sn),
+        d: delegated.said().clone(),
+    }
+}
+
+/// `frame` bound to its coordinate, as a witness holds a submitted event of an identifier
+/// it knows to be delegated by `known_delegator`.
+pub(crate) fn pre_verified(
+    frame: &CesrFrame,
+    known_delegator: Option<&ControllerAid>,
+) -> Result<PreVerifiedEvent, FixtureError> {
+    let parsed =
+        Verifier::new(VerificationPolicy::standard()).parse_event_frame(frame.shared().clone())?;
+    Ok(PreVerifiedEvent::admit(parsed, known_delegator.cloned())?)
 }
 
 /// Inception held by both `holders`, each of whom must sign, declaring `witnesses`.
@@ -263,10 +343,21 @@ impl WitnessedLog {
         self
     }
 
-    /// Decide `frame` and fold what was decided; the events decided, in order.
+    /// Decide `frame` with nothing of a delegator's log and fold what was decided; the events
+    /// decided, in order.
     pub(crate) fn submit(
         &mut self,
         frame: &CesrFrame,
+    ) -> Result<Vec<KelLedgerEvent>, KelRejection> {
+        self.submit_delegated(frame, None)
+    }
+
+    /// Decide `frame` with what the witness holds of its delegator's log and fold what was
+    /// decided; the events decided, in order.
+    pub(crate) fn submit_delegated(
+        &mut self,
+        frame: &CesrFrame,
+        delegation_anchor: Option<DelegationAnchor>,
     ) -> Result<Vec<KelLedgerEvent>, KelRejection> {
         let decided = KelEntity::handle(
             &self.state,
@@ -276,6 +367,7 @@ impl WitnessedLog {
                 witness: self.witness.clone(),
                 admission: self.admission,
                 event_limit: self.event_limit,
+                delegation_anchor,
             },
         )?;
         let events: Vec<KelLedgerEvent> = decided.iter().flat_map(Events::iter).cloned().collect();

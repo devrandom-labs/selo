@@ -5,6 +5,7 @@ mod admission;
 mod aggregate_id;
 mod contest;
 mod decision;
+mod delegation;
 mod event_frame;
 mod ledger;
 mod log_state;
@@ -15,6 +16,7 @@ use selo_core::{CesrFrame, ControllerAid, InfraNodeAid};
 
 pub use admission::{KelEventLimit, WitnessAdmissionPolicy};
 pub use aggregate_id::KelAggregateId;
+pub use delegation::DelegationAnchor;
 pub use ledger::{CommittedKelRecord, KelLedgerEvent, SupersededKelTransition};
 pub use log_state::{KelAggregateState, KelLogHealth};
 pub use rejection::KelRejection;
@@ -32,6 +34,8 @@ pub struct SubmitKelEvent {
     pub admission: WitnessAdmissionPolicy,
     /// Most events this witness keeps for one identifier.
     pub event_limit: KelEventLimit,
+    /// What this witness holds of the delegator's log, for an event of a delegated identifier.
+    pub delegation_anchor: Option<DelegationAnchor>,
 }
 
 /// The key event log of one identifier, kept by one witness.

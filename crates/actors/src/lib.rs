@@ -20,9 +20,9 @@ pub use escrow_store::{
     ParkEvent, ParkedEvent, ParkedEvents, ReadParked, ReleaseParked,
 };
 pub use kel_entity::{
-    CommittedKelRecord, KelAggregateId, KelAggregateState, KelEntity, KelEventLimit,
-    KelLedgerEvent, KelLogHealth, KelRejection, SubmitKelEvent, SupersededKelTransition,
-    WitnessAdmissionPolicy,
+    CommittedKelRecord, DelegationAnchor, KelAggregateId, KelAggregateState, KelEntity,
+    KelEventLimit, KelLedgerEvent, KelLogHealth, KelRejection, SubmitKelEvent,
+    SupersededKelTransition, WitnessAdmissionPolicy,
 };
 pub use receipt_store::{
     InMemoryReceiptStore, InMemoryReceiptTable, PlaceReceipt, ReadReceipt, ReadReceiptRange,

@@ -46,6 +46,15 @@ pub enum KelRejection {
         /// SAID of the event committed there.
         recorded: EventSaid,
     },
+    /// A delegated recovery rotation whose delegator's seal does not outrank the seal of the
+    /// rotation already committed at its sequence number.
+    #[error("the rotation committed at sequence number {} outranks this recovery", .sn.value())]
+    RecoveryOutranked {
+        /// The contested sequence number.
+        sn: SequenceNo,
+        /// SAID of the rotation committed there.
+        recorded: EventSaid,
+    },
     /// An event contesting a committed sequence number does not carry the controller's
     /// signatures, so it convicts nobody.
     #[error("contesting event is not authenticated by the controller: {0}")]
