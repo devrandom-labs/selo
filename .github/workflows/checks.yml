@@ -97,17 +97,31 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
+          extract_matrix_derivations() {
+            local workflow_file="$1"
+            if python3 -c 'import yaml' >/dev/null 2>&1; then
+              python3 -c '
+          import sys, yaml
+          doc = yaml.safe_load(open(sys.argv[1], encoding="utf-8"))
+          for item in doc["jobs"]["flake_shards"]["strategy"]["matrix"]["include"]:
+              for drv in str(item["derivations"]).split():
+                  print(drv)
+          ' "$workflow_file"
+            else
+              ruby -ryaml -e '
+          doc = YAML.load_file(ARGV[0])
+          doc.fetch("jobs").fetch("flake_shards").fetch("strategy").fetch("matrix").fetch("include").each do |item|
+            item.fetch("derivations").to_s.split.each { |drv| puts drv }
+          end
+          ' "$workflow_file"
+            fi
+          }
           nix eval .#packages.x86_64-linux --apply 'attrs: builtins.mapAttrs (_: v: v.drvPath) attrs' --json >/dev/null
           nix eval .#devShells.x86_64-linux --apply 'attrs: builtins.mapAttrs (_: v: v.drvPath) attrs' --json >/dev/null
           nix eval .#checks.x86_64-linux --apply 'attrs: builtins.mapAttrs (_: v: v.drvPath) attrs' --json >/dev/null
           nix eval .#formatter.x86_64-linux.drvPath --raw >/dev/null
           expected=$(nix eval .#checks.x86_64-linux --json --apply builtins.attrNames | jq -r '.[]' | LC_ALL=C sort)
-          configured=$(printf '%s\n' \
-            selo-ast-grep selo-fmt selo-layer-isolation selo-nostd selo-wasm32 \
-            selo-build selo-clippy selo-doc selo-doctest \
-            selo-test \
-            selo-postgres-test selo-node-smoke selo-node-image-smoke \
-            | LC_ALL=C sort)
+          configured=$(extract_matrix_derivations .github/workflows/checks.yml | LC_ALL=C sort)
           if [[ "$expected" != "$configured" ]]; then
             echo "Flake check shards in .github/workflows/checks.yml do not match flake.nix checks:" >&2
             diff -u <(printf '%s\n' "$expected") <(printf '%s\n' "$configured") >&2 || true
