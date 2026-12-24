@@ -66,6 +66,7 @@
           fileset = pkgs.lib.fileset.difference (pkgs.lib.fileset.unions [
             (craneLib.fileset.commonCargoSources ./.)
             ./crates/verify/tests/corpus
+            ./crates/core/tests/corpus
             ./.cargo/mutants.toml
             (pkgs.lib.fileset.maybeMissing ./.cargo/mutants-baseline.json)
           ]) (pkgs.lib.fileset.maybeMissing ./fuzz);
@@ -83,6 +84,57 @@
             ++ compilerTools;
         };
         cargoArtifacts = craneLib.buildDepsOnly commonArgs;
+        seloNodeAuditable = craneLib.buildPackage (
+          commonArgs
+          // {
+            inherit cargoArtifacts;
+            pname = "selo-node";
+            cargoExtraArgs = "--package selo-node --bin selo-node --features postgres";
+            doCheck = false;
+            doNotPostBuildInstallCargoBinaries = true;
+            dontStrip = true;
+            nativeBuildInputs = (commonArgs.nativeBuildInputs or [ ]) ++ [ pkgs.cargo-auditable ];
+            buildPhaseCargoCommand = ''
+              cargo auditable build --release --locked --package selo-node --bin selo-node --features postgres
+            '';
+            installPhaseCommand = ''
+              mkdir -p "$out/bin"
+              cp target/release/selo-node "$out/bin/selo-node"
+            '';
+          }
+        );
+        seloNodeImage = pkgs.dockerTools.buildLayeredImage {
+          name = "ghcr.io/devrandom-labs/selo-node";
+          tag = "latest";
+          created = "1970-01-01T00:00:01Z";
+          contents = [
+            seloNodeAuditable
+            pkgs.cacert
+          ];
+          fakeRootCommands = ''
+            mkdir -p ./var/lib/selo ./run/selo
+            chown 65532:65532 ./var/lib/selo ./run/selo
+            chmod 0750 ./var/lib/selo ./run/selo
+          '';
+          enableFakechroot = true;
+          config = {
+            User = "65532:65532";
+            Entrypoint = [ "${seloNodeAuditable}/bin/selo-node" ];
+            ExposedPorts = {
+              "7447/tcp" = { };
+            };
+            Env = [
+              "SSL_CERT_FILE=${pkgs.cacert}/etc/ssl/certs/ca-bundle.crt"
+            ];
+            Labels = {
+              "org.opencontainers.image.title" = "selo-node";
+              "org.opencontainers.image.description" =
+                "Pure-Bombay KERI witness, registrar, relay, and mesh router (zero HTTP/Axum)";
+              "org.opencontainers.image.source" = "https://github.com/devrandom-labs/selo";
+              "org.opencontainers.image.licenses" = "AGPL-3.0-only";
+            };
+          };
+        };
       in
       {
         # The single gate: `nix flake check` (build, test, no_std, wasm32,
@@ -162,7 +214,10 @@
 
                 verify_core_banned='(^|[[:space:]])(mnesis|tokio|bombay|zenoh|axum|fjall|sqlx|jsonschema)([-_][a-z0-9_-]+)? v'
                 bombay_banned='(^|[[:space:]])(axum|fjall|mnesis[-_]postgres|sqlx)([-_][a-z0-9_-]+)? v'
+                actors_banned='(^|[[:space:]])((axum|fjall|mnesis[-_]fjall|mnesis[-_]postgres|sqlx)([-_][a-z0-9_-]+)?|[a-z0-9_-]*kms[a-z0-9_-]*) v'
                 node_banned='(^|[[:space:]])axum([-_][a-z0-9_-]+)? v'
+                push_banned='(^|[[:space:]])(axum|fjall|mnesis[-_]fjall|mnesis[-_]postgres|sqlx)([-_][a-z0-9_-]+)? v'
+                gateway_banned='(^|[[:space:]])(fjall|mnesis[-_]fjall|mnesis[-_]postgres|sqlx)([-_][a-z0-9_-]+)? v'
 
                 check_forbidden selo-verify "$verify_core_banned" --no-default-features
                 check_forbidden selo-verify "$verify_core_banned"
@@ -172,8 +227,14 @@
                 check_forbidden selo-core "$verify_core_banned" --all-features
                 check_forbidden selo-bombay "$bombay_banned"
                 check_forbidden selo-bombay "$bombay_banned" --all-features
+                check_forbidden selo-actors "$actors_banned"
+                check_forbidden selo-actors "$actors_banned" --all-features
                 check_forbidden selo-node "$node_banned"
                 check_forbidden selo-node "$node_banned" --all-features
+                check_forbidden selo-push "$push_banned"
+                check_forbidden selo-push "$push_banned" --all-features
+                check_forbidden selo-gateway "$gateway_banned"
+                check_forbidden selo-gateway "$gateway_banned" --all-features
               '';
             }
           );
@@ -182,7 +243,16 @@
             commonArgs
             // {
               inherit cargoArtifacts;
-              cargoClippyExtraArgs = "--workspace --all-targets -- --deny warnings";
+              cargoClippyExtraArgs = "--workspace --all-targets --all-features -- --deny warnings";
+            }
+          );
+          selo-postgres-test = craneLib.cargoTest (
+            commonArgs
+            // {
+              inherit cargoArtifacts;
+              pnameSuffix = "-postgres-test";
+              nativeBuildInputs = (commonArgs.nativeBuildInputs or [ ]) ++ [ pkgs.postgresql ];
+              cargoTestExtraArgs = "-p selo-node --features postgres --test postgres_store_conformance";
             }
           );
           selo-doc = craneLib.cargoDoc (
@@ -202,10 +272,54 @@
               buildPhaseCargoCommand = "cargo test --locked --workspace --doc";
             }
           );
+          selo-node-smoke =
+            pkgs.runCommand "selo-node-smoke"
+              {
+                nativeBuildInputs = [
+                  seloNodeAuditable
+                  pkgs.jq
+                ];
+              }
+              ''
+                help_out="$(selo-node --help)"
+                printf '%s\n' "$help_out" | grep -q "Pure-Bombay KERI witness"
+                ver_out="$(selo-node --version)"
+                printf '%s\n' "$ver_out" | grep -q "selo-node"
+                touch "$out"
+              '';
+        }
+        // pkgs.lib.optionalAttrs pkgs.stdenv.hostPlatform.isLinux {
+          selo-node-image-smoke =
+            pkgs.runCommand "selo-node-image-smoke"
+              {
+                nativeBuildInputs = [
+                  pkgs.gnutar
+                  pkgs.gzip
+                  pkgs.jq
+                ];
+              }
+              ''
+                mkdir -p unpacked
+                tar -xf "${seloNodeImage}" -C unpacked
+                cfg_file="$(jq -r '.[0].Config' unpacked/manifest.json)"
+                user="$(jq -r '.config.User' "unpacked/$cfg_file")"
+                test "$user" = "65532:65532"
+                entry="$(jq -r '.config.Entrypoint[0]' "unpacked/$cfg_file")"
+                printf '%s\n' "$entry" | grep -q "/bin/selo-node$"
+                # Verify minimal closure contains zero /bin/sh or /bin/bash
+                for layer in $(jq -r '.[0].Layers[]' unpacked/manifest.json); do
+                  if tar -tf "unpacked/$layer" | grep -Eq '(^|/)bin/(sh|bash)$'; then
+                    echo "error: minimal selo-node OCI image must not contain a shell" >&2
+                    exit 1
+                  fi
+                done
+                touch "$out"
+              '';
         };
 
         packages = {
           default = self.checks.${system}.selo-build;
+          selo-node = seloNodeAuditable;
           mutants = craneLib.mkCargoDerivation (
             commonArgs
             // {
@@ -269,6 +383,9 @@
               '';
             }
           );
+        }
+        // pkgs.lib.optionalAttrs pkgs.stdenv.hostPlatform.isLinux {
+          selo-node-image = seloNodeImage;
         };
 
         formatter = pkgs.nixfmt;
@@ -283,6 +400,7 @@
             just
             nixfmt
             pkg-config
+            postgresql
             fenix.packages.${system}.rust-analyzer
           ];
         };

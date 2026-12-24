@@ -195,6 +195,7 @@ REST and standards-based web authentication remain completely outside `selo-node
     - **DPoP (RFC 9449)** sender-constrains tokens (`cnf.jkt`) directly to the device's non-extractable P-256 / PQ signing key.
     - **Token Exchange (RFC 8693)** maps directly onto KERI delegated AIDs (`dip`/`drt`) when an AI agent acts on behalf of a human principal.
 - **V0.1 seam on `selo-node`:** Expose clean read/verify RPCs (`WitnessRpc::get_key_state`, `RegistrarRpc::resolve_handle`, `VerifierRpc::verify_challenge`) from Day 1 so `selo-gateway` plugs in later without modifying `selo-node` internals.
+- **HTTP stack & middleware ownership (Axum / Tower only):** `selo-gateway` mounts its Axum `Router` onto `bombay::App::serve_client_ingress`, which is strictly a thin `axum::serve` bridge. All HTTP-level protections — request timeouts (`tower_http::timeout::TimeoutLayer`), body size limits (`tower_http::limit::RequestBodyLimitLayer` / `axum::extract::DefaultBodyLimit`), concurrency/rate limits (`tower::limit::ConcurrencyLimitLayer`), CORS, and tracing — live on the Axum `Router` using standard Axum/Tower/Hyper crates, and TLS plus TCP/header slowloris termination live at the edge proxy / ingress controller (Envoy/Nginx/Cloudflare/k8s ingress). Never hand-roll HTTP/1.1 header parsers, custom `AsyncRead`/`AsyncWrite` stream guards, or HTTP timeout state machines inside `bombay::http` or `selo-gateway`.
 
 ---
 

@@ -10,11 +10,14 @@ use keri_events::{Identifier, KeriEvent, MessageType, Said};
 
 use crate::VerificationPolicy;
 use crate::error::VerifyError;
-use crate::kel::{
-    EventCoordinate, ParsedKelStream, PendingEvent, SignatureBudget, VerifiedKel,
-    check_stream_size, cmp_identifier, ensure_no_orphan_receipts, increment_frame_count,
-    push_detached_receipt, push_or_coalesce_event, verify_parsed_single_aid,
+use crate::event_coordinate::{EventCoordinate, cmp_identifier};
+use crate::kel::{VerifiedKel, verify_parsed_single_aid};
+use crate::kel_stream::{
+    ParsedKelStream, PendingEvent, ensure_no_orphan_receipts, push_detached_receipt,
+    push_or_coalesce_event,
 };
+use crate::signature_budget::SignatureBudget;
+use crate::stream_bounds::{check_frame_size, check_stream_size, increment_frame_count};
 
 /// Cryptographically authenticated KERI signed message envelope (`exn`).
 ///
@@ -174,16 +177,10 @@ fn parse_single_envelope(
     signed_envelope: &[u8],
     policy: VerificationPolicy,
 ) -> Result<ExnMessage<'_>, VerifyError> {
-    let limits = policy.limits();
-    let max_bytes = limits
-        .frame
-        .max_body_bytes
-        .saturating_add(limits.frame.max_attachment_bytes);
-    if signed_envelope.is_empty() || signed_envelope.len() > max_bytes {
-        return Err(VerifyError::FrameSize);
-    }
+    check_frame_size(policy, signed_envelope)?;
     let (message, rest) =
-        ExnMessage::parse(signed_envelope, limits).map_err(VerifyError::EnvelopeWire)?;
+        ExnMessage::parse_with_genus(signed_envelope, policy.frame_limits(), policy.genus())
+            .map_err(VerifyError::EnvelopeWire)?;
     if !rest.is_empty() {
         return Err(VerifyError::TrailingBytes);
     }
@@ -199,9 +196,7 @@ fn authenticate_parsed_envelope(
     envelope: &ExnMessage<'_>,
     budget: &mut SignatureBudget,
 ) -> Result<VerifiedEnvelope, VerifyError> {
-    if kel.min_verified_toad() < policy.min_witness_count() {
-        return Err(VerifyError::InsufficientWitnessPolicy);
-    }
+    kel.require_witness_floor(policy)?;
     let said = envelope
         .exn()
         .said()
@@ -288,7 +283,8 @@ fn parse_grouped_aid_streams<'a>(
     while !remaining.is_empty() {
         raw_frames = increment_frame_count(raw_frames, policy.max_stream_frame_count())?;
         let (message, rest) =
-            Message::parse(remaining, policy.limits()).map_err(VerifyError::Message)?;
+            Message::parse_with_genus(remaining, policy.frame_limits(), policy.genus())
+                .map_err(VerifyError::Message)?;
         remaining = rest;
         match message {
             Message::Event(ev) => {
@@ -317,12 +313,11 @@ fn parse_grouped_aid_streams<'a>(
                     let before = group.events.len();
                     push_or_coalesce_event(policy, &mut group.stream_aid, &mut group.events, &ev)?;
                     if group.events.len() > before {
-                        total_events = total_events.saturating_add(1);
-                        if total_events > policy.max_stream_event_count() {
-                            return Err(VerifyError::EventLimitExceeded {
-                                limit: policy.max_stream_event_count(),
-                            });
-                        }
+                        let limit = policy.max_stream_event_count();
+                        total_events = total_events
+                            .checked_add(1)
+                            .filter(|counted| *counted <= limit)
+                            .ok_or(VerifyError::EventLimitExceeded { limit })?;
                     }
                 }
             }
@@ -392,12 +387,11 @@ fn ensure_all_kels_in_signer_chain(
         let Some(parent) = kel.state().delegator() else {
             break;
         };
-        depth = depth.saturating_add(1);
-        if depth > policy.max_delegation_depth_limit() {
-            return Err(VerifyError::DelegationDepthExceeded {
-                limit: policy.max_delegation_depth_limit(),
-            });
-        }
+        let limit = policy.max_delegation_depth_limit();
+        depth = depth
+            .checked_add(1)
+            .filter(|reached| *reached <= limit)
+            .ok_or(VerifyError::DelegationDepthExceeded { limit })?;
         cursor = CanonicalIdentifier {
             id: parent.clone().into_static(),
         };

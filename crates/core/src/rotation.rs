@@ -1,19 +1,16 @@
-//! Crash-safe 2-phase rotation state machine kernel (`RotationLedger`),
-//! validated [`PendingRotation`] wire records, and Kani bounded proofs.
+//! Crash-safe 2-phase rotation state machine kernel (`RotationLedger`) and its Kani bounded
+//! proofs, with the validated [`PendingRotation`] record as a child module.
 
-use alloc::string::String;
-use cesr::core::matter::code::DigestCode;
-use cesr::core::primitives::Number;
-use keri::Authority;
-use keri_codec::EventMessage;
-use keri_events::{Identifier, KeriEvent, RotationEvent, Said, Seal};
-use selo_verify::DEFAULT_MESSAGE_LIMITS;
+mod pending;
+
 use serde::{Deserialize, Deserializer, Serialize, Serializer, de};
 use subtle::ConstantTimeEq;
 
-use crate::custody::{PromotionReceipt, PromotionTicket};
-use crate::error::{FrameValidationError, RotationTransitionError};
-use crate::{CesrFrame, parse_said_qb64};
+use crate::custody::PromotionReceipt;
+use crate::error::RotationTransitionError;
+use crate::identifiers::{EventSaid, SequenceNo, SequenceOverflowError};
+
+pub use pending::{FinalizedRotation, PendingRotation};
 
 /// Maximum active key generation that can still stage a fresh `g + 2` pre-rotated key.
 pub(crate) const MAX_PREPARABLE_GENERATION: u64 = u64::MAX - 2;
@@ -76,7 +73,7 @@ pub enum KelCommitProof {
 
 /// Compact, heap-free, `Copy` phase of the 2-phase rotation state machine.
 ///
-/// Uses `#[repr(u8)]` to keep the discriminant 1 byte despite `u128` sequence fields.
+/// Uses `#[repr(u8)]` to keep the discriminant 1 byte despite 128-bit sequence fields.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 #[repr(u8)]
 pub enum RotationPhase {
@@ -85,7 +82,7 @@ pub enum RotationPhase {
         /// Active device key generation (`0` at inception).
         active_generation: u64,
         /// Latest committed KEL sequence number (`0` at inception).
-        committed_sn: u128,
+        committed_sn: SequenceNo,
     },
     /// A rotation for `command_id` targeting `next_sn = committed_sn + 1` is prepared
     /// and awaits KEL commit proof before device key promotion.
@@ -93,11 +90,11 @@ pub enum RotationPhase {
         /// Active device key generation (unchanged until `finalize`).
         active_generation: u64,
         /// Committed KEL sequence number prior to this rotation.
-        committed_sn: u128,
+        committed_sn: SequenceNo,
         /// Stable idempotency key for the prepared rotation.
         command_id: RotationCommandId,
         /// Exact next KEL sequence number (`committed_sn + 1`).
-        next_sn: u128,
+        next_sn: SequenceNo,
     },
 }
 
@@ -106,7 +103,7 @@ pub enum RotationPhase {
 pub struct LedgerPromotionRecord {
     command_id: RotationCommandId,
     promoted_generation: u64,
-    committed_sn: u128,
+    committed_sn: SequenceNo,
 }
 
 impl LedgerPromotionRecord {
@@ -115,7 +112,7 @@ impl LedgerPromotionRecord {
     pub const fn new(
         command_id: RotationCommandId,
         promoted_generation: u64,
-        committed_sn: u128,
+        committed_sn: SequenceNo,
     ) -> Self {
         Self {
             command_id,
@@ -138,7 +135,7 @@ impl LedgerPromotionRecord {
 
     /// Sequence number at which the promoted rotation committed in the KEL.
     #[must_use]
-    pub const fn committed_sn(&self) -> u128 {
+    pub const fn committed_sn(&self) -> SequenceNo {
         self.committed_sn
     }
 }
@@ -150,16 +147,19 @@ impl LedgerPromotionRecord {
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct LastPromotedRotation {
     record: LedgerPromotionRecord,
-    rotation_said: Said<'static>,
+    rotation_said: EventSaid,
 }
 
+/// Stored form of a [`LastPromotedRotation`]: the sequence number is an integer here, as
+/// every record written so far carries it, and not the hexadecimal text a
+/// [`SequenceNo`] takes elsewhere.
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct LastPromotedRotationWire {
     command_id: RotationCommandId,
     promoted_generation: u64,
     committed_sn: u128,
-    rotation_said: String,
+    rotation_said: EventSaid,
 }
 
 impl LastPromotedRotation {
@@ -168,8 +168,8 @@ impl LastPromotedRotation {
     pub const fn new(
         command_id: RotationCommandId,
         promoted_generation: u64,
-        committed_sn: u128,
-        rotation_said: Said<'static>,
+        committed_sn: SequenceNo,
+        rotation_said: EventSaid,
     ) -> Self {
         Self {
             record: LedgerPromotionRecord::new(command_id, promoted_generation, committed_sn),
@@ -191,13 +191,13 @@ impl LastPromotedRotation {
 
     /// Sequence number at which the promoted rotation committed in the KEL.
     #[must_use]
-    pub const fn committed_sn(&self) -> u128 {
+    pub const fn committed_sn(&self) -> SequenceNo {
         self.record.committed_sn
     }
 
     /// Canonical committed rotation event SAID (`d`).
     #[must_use]
-    pub const fn rotation_said(&self) -> &Said<'static> {
+    pub const fn rotation_said(&self) -> &EventSaid {
         &self.rotation_said
     }
 
@@ -213,8 +213,8 @@ impl Serialize for LastPromotedRotation {
         let wire = LastPromotedRotationWire {
             command_id: self.record.command_id,
             promoted_generation: self.record.promoted_generation,
-            committed_sn: self.record.committed_sn,
-            rotation_said: self.rotation_said.to_qb64(),
+            committed_sn: self.record.committed_sn.value(),
+            rotation_said: self.rotation_said.clone(),
         };
         wire.serialize(serializer)
     }
@@ -223,13 +223,11 @@ impl Serialize for LastPromotedRotation {
 impl<'de> Deserialize<'de> for LastPromotedRotation {
     fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
         let wire = LastPromotedRotationWire::deserialize(deserializer)?;
-        let rotation_said = parse_said_qb64(&wire.rotation_said)
-            .ok_or_else(|| de::Error::custom("invalid CESR rotation_said"))?;
         Ok(Self::new(
             wire.command_id,
             wire.promoted_generation,
-            wire.committed_sn,
-            rotation_said,
+            SequenceNo::new(wire.committed_sn),
+            wire.rotation_said,
         ))
     }
 }
@@ -245,8 +243,8 @@ pub enum PrepareOutcome {
 
 /// Internal 1-byte-discriminant optional promotion record inside [`RotationLedger`].
 ///
-/// Avoids `Option<LedgerPromotionRecord>`'s 16-byte discriminant (due to `u128` alignment)
-/// so outer `Result<RotationLedger, _>` enums niche into a 1-byte tag instead of `u128`.
+/// Avoids `Option<LedgerPromotionRecord>`'s 16-byte discriminant (due to 128-bit alignment)
+/// so outer `Result<RotationLedger, _>` enums niche into a 1-byte tag instead of 16 bytes.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 #[repr(u8)]
 enum RecordedPromotion {
@@ -284,7 +282,7 @@ impl RotationLedger {
         Self {
             phase: RotationPhase::Idle {
                 active_generation: 0,
-                committed_sn: 0,
+                committed_sn: SequenceNo::ZERO,
             },
             last_promoted: RecordedPromotion::Absent,
             last_abandoned: None,
@@ -319,7 +317,7 @@ impl RotationLedger {
                 next_sn,
             } => {
                 if active_generation > MAX_PREPARABLE_GENERATION
-                    || committed_sn.checked_add(1) != Some(next_sn)
+                    || committed_sn.next() != Ok(next_sn)
                 {
                     return Err(RotationTransitionError::InvalidLedgerInvariant);
                 }
@@ -335,7 +333,7 @@ impl RotationLedger {
         if let Some(promoted) = last_promoted {
             if promoted.promoted_generation == 0
                 || promoted.promoted_generation > active_generation
-                || promoted.committed_sn == 0
+                || promoted.committed_sn == SequenceNo::ZERO
                 || promoted.committed_sn > committed_sn
             {
                 return Err(RotationTransitionError::InvalidLedgerInvariant);
@@ -378,7 +376,7 @@ impl RotationLedger {
 
     /// Latest committed KEL sequence number tracked by this ledger.
     #[must_use]
-    pub const fn committed_sn(&self) -> u128 {
+    pub const fn committed_sn(&self) -> SequenceNo {
         match self.phase {
             RotationPhase::Idle { committed_sn, .. }
             | RotationPhase::Prepared { committed_sn, .. } => committed_sn,
@@ -412,7 +410,7 @@ impl RotationLedger {
     pub fn prepare(
         &mut self,
         command_id: RotationCommandId,
-        requested_next_sn: u128,
+        requested_next_sn: SequenceNo,
     ) -> Result<PrepareOutcome, RotationTransitionError> {
         match self.phase {
             RotationPhase::Idle {
@@ -429,9 +427,7 @@ impl RotationLedger {
                 {
                     return Err(RotationTransitionError::CommandAlreadyAbandoned);
                 }
-                let expected = committed_sn
-                    .checked_add(1)
-                    .ok_or(RotationTransitionError::SequenceOverflow)?;
+                let expected = next_sequence(committed_sn)?;
                 if requested_next_sn != expected {
                     return Err(RotationTransitionError::SequenceMismatch {
                         expected,
@@ -475,7 +471,7 @@ impl RotationLedger {
     pub fn finalize(
         &mut self,
         command_id: RotationCommandId,
-        kel_committed_sn: u128,
+        kel_committed_sn: SequenceNo,
         proof: KelCommitProof,
     ) -> Result<PromotionReceipt, RotationTransitionError> {
         match self.phase {
@@ -567,16 +563,14 @@ impl RotationLedger {
     /// or [`RotationTransitionError::SequenceMismatch`] / [`RotationTransitionError::SequenceOverflow`].
     pub fn record_verified_interaction(
         &mut self,
-        next_sn: u128,
+        next_sn: SequenceNo,
     ) -> Result<(), RotationTransitionError> {
         match self.phase {
             RotationPhase::Idle {
                 active_generation,
                 committed_sn,
             } => {
-                let expected = committed_sn
-                    .checked_add(1)
-                    .ok_or(RotationTransitionError::SequenceOverflow)?;
+                let expected = next_sequence(committed_sn)?;
                 if next_sn != expected {
                     return Err(RotationTransitionError::SequenceMismatch {
                         expected,
@@ -594,210 +588,10 @@ impl RotationLedger {
     }
 }
 
-/// Validated crash-safe 2-phase rotation ticket persisted before device key promotion (HLD §3.1).
-///
-/// Serializes strictly as `{ command_id, rotation_frame, promotion_ticket }` and re-validates
-/// canonical CESR framing, `BLAKE3-512` pre-rotation commitments, and controller signatures
-/// on deserialization so corrupted or tampered storage cannot diverge metadata from bytes.
-#[derive(Clone, Debug, Eq, PartialEq)]
-pub struct PendingRotation {
-    command_id: RotationCommandId,
-    aid: Identifier<'static>,
-    rotation_said: Said<'static>,
-    prior_said: Said<'static>,
-    next_sn: u128,
-    kind: RotationKind,
-    rotation_frame: CesrFrame,
-    promotion_ticket: PromotionTicket,
-}
-
-#[derive(Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-struct PendingRotationWire {
-    command_id: RotationCommandId,
-    rotation_frame: CesrFrame,
-    promotion_ticket: PromotionTicket,
-}
-
-impl PendingRotation {
-    /// Validate a canonical signed `rot` or `drt` frame and bind it to `command_id` and
-    /// `promotion_ticket`.
-    ///
-    /// Verifies canonical framing, `BLAKE3-512` pre-rotation commitments, and controller
-    /// signatures against the rotation's declared `k` and `kt`.
-    ///
-    /// # Errors
-    /// Returns [`FrameValidationError`] if the frame is not a valid authenticated `rot`/`drt`
-    /// with non-empty `BLAKE3-512` pre-rotation commitments.
-    pub fn new(
-        command_id: RotationCommandId,
-        rotation_frame: CesrFrame,
-        promotion_ticket: PromotionTicket,
-    ) -> Result<Self, FrameValidationError> {
-        let (message, rest) =
-            EventMessage::parse(rotation_frame.as_bytes(), DEFAULT_MESSAGE_LIMITS)
-                .map_err(|source| FrameValidationError::Wire { source })?;
-        if !rest.is_empty() {
-            return Err(FrameValidationError::TrailingBytes);
-        }
-        let parsed = extract_rotation(message.event())?;
-        if parsed.event.sn().value() == 0 {
-            return Err(FrameValidationError::ZeroRotationSequence);
-        }
-        if !parsed.event.prefix().is_transferable()
-            || parsed
-                .event
-                .keys()
-                .iter()
-                .any(|vk| !vk.as_matter().code().is_transferable())
-        {
-            return Err(FrameValidationError::NonTransferableRotation);
-        }
-        validate_rotation_next_keys(parsed.event)?;
-        Authority::new(parsed.event.keys(), parsed.event.threshold())
-            .verify(message.body(), message.sigs())
-            .map_err(|source| FrameValidationError::UnauthenticatedRotation { source })?;
-
-        Ok(Self {
-            command_id,
-            aid: parsed.event.prefix().clone().into_static(),
-            rotation_said: parsed.event.said().clone().into_static(),
-            prior_said: parsed.event.prior_event_said().clone().into_static(),
-            next_sn: parsed.event.sn().value(),
-            kind: parsed.kind,
-            rotation_frame,
-            promotion_ticket,
-        })
-    }
-
-    /// Stable rotation idempotency key.
-    #[must_use]
-    pub const fn command_id(&self) -> RotationCommandId {
-        self.command_id
-    }
-
-    /// Identifier prefix (`i`) of this rotation.
-    #[must_use]
-    pub const fn aid(&self) -> &Identifier<'static> {
-        &self.aid
-    }
-
-    /// Canonical rotation event SAID (`d`).
-    #[must_use]
-    pub const fn rotation_said(&self) -> &Said<'static> {
-        &self.rotation_said
-    }
-
-    /// Predecessor event SAID (`p`).
-    #[must_use]
-    pub const fn prior_said(&self) -> &Said<'static> {
-        &self.prior_said
-    }
-
-    /// Sequence number (`s`) of this rotation.
-    #[must_use]
-    pub const fn next_sn(&self) -> u128 {
-        self.next_sn
-    }
-
-    /// Whether this pending rotation is direct (`rot`) or delegated (`drt`).
-    #[must_use]
-    pub const fn kind(&self) -> RotationKind {
-        self.kind
-    }
-
-    /// Exact canonical signed `rot` or `drt` CESR wire frame.
-    #[must_use]
-    pub const fn rotation_frame(&self) -> &CesrFrame {
-        &self.rotation_frame
-    }
-
-    /// Opaque bounded device-scoped promotion ticket (never raw key material).
-    #[must_use]
-    pub const fn promotion_ticket(&self) -> &PromotionTicket {
-        &self.promotion_ticket
-    }
-
-    /// Event seal (`Seal::Event { i, s, d }`) that a delegator anchors to authorize a `drt`.
-    #[must_use]
-    pub fn anchor_seal(&self) -> Seal<'static> {
-        Seal::Event {
-            i: self.aid.clone(),
-            s: Number::new(self.next_sn),
-            d: self.rotation_said.clone(),
-        }
-    }
-}
-
-impl Serialize for PendingRotation {
-    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
-        let wire = PendingRotationWire {
-            command_id: self.command_id,
-            rotation_frame: self.rotation_frame.clone(),
-            promotion_ticket: self.promotion_ticket.clone(),
-        };
-        wire.serialize(serializer)
-    }
-}
-
-impl<'de> Deserialize<'de> for PendingRotation {
-    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
-        let wire = PendingRotationWire::deserialize(deserializer)?;
-        Self::new(wire.command_id, wire.rotation_frame, wire.promotion_ticket)
-            .map_err(de::Error::custom)
-    }
-}
-
-struct ParsedRotation<'a> {
-    kind: RotationKind,
-    event: &'a RotationEvent<'a>,
-}
-
-fn extract_rotation<'a>(
-    event: &'a KeriEvent<'a>,
-) -> Result<ParsedRotation<'a>, FrameValidationError> {
-    match event {
-        KeriEvent::Rotation(rot) => Ok(ParsedRotation {
-            kind: RotationKind::Direct,
-            event: rot,
-        }),
-        KeriEvent::DelegatedRotation(drt) => Ok(ParsedRotation {
-            kind: RotationKind::Delegated,
-            event: drt.rotation(),
-        }),
-        _ => Err(FrameValidationError::WrongEventKind),
-    }
-}
-
-fn validate_rotation_next_keys(rotation: &RotationEvent<'_>) -> Result<(), FrameValidationError> {
-    if rotation.next_keys().is_empty() {
-        return Err(FrameValidationError::MissingPreRotationCommitments);
-    }
-    if rotation
-        .next_keys()
-        .iter()
-        .any(|digest| *digest.as_matter().code() != DigestCode::Blake3_512)
-    {
-        return Err(FrameValidationError::WeakPreRotationDigest);
-    }
-    Ok(())
-}
-
-/// Authoritative confirmation returned when a prepared rotation finishes Phase 2 promotion.
-#[derive(Clone, Debug, Eq, PartialEq)]
-pub struct FinalizedRotation {
-    /// Stable rotation command identifier.
-    pub command_id: RotationCommandId,
-    /// Identifier prefix (`i`) whose key generation was promoted.
-    pub aid: Identifier<'static>,
-    /// Committed rotation event SAID (`d`).
-    pub rotation_said: Said<'static>,
-    /// Sequence number at which the rotation committed in the KEL.
-    pub committed_sn: u128,
-    /// Active key generation after promotion.
-    pub active_generation: u64,
-    /// Whether this call performed fresh promotion or replayed an already-promoted ack.
-    pub receipt: PromotionReceipt,
+fn next_sequence(committed_sn: SequenceNo) -> Result<SequenceNo, RotationTransitionError> {
+    committed_sn
+        .next()
+        .map_err(|SequenceOverflowError| RotationTransitionError::SequenceOverflow)
 }
 
 #[cfg(kani)]
@@ -807,13 +601,18 @@ mod kani_proofs {
         RotationCommandId, RotationLedger, RotationPhase, RotationTransitionError,
     };
     use crate::custody::PromotionReceipt;
+    use crate::identifiers::SequenceNo;
 
     struct PreparedFixture {
         ledger: RotationLedger,
         pending_cmd: RotationCommandId,
         active_gen: u64,
-        committed_sn: u128,
-        next_sn: u128,
+        committed_sn: SequenceNo,
+        next_sn: SequenceNo,
+    }
+
+    fn any_sequence_no() -> SequenceNo {
+        SequenceNo::new(kani::any())
     }
 
     fn any_command_id() -> RotationCommandId {
@@ -835,14 +634,14 @@ mod kani_proofs {
 
     fn any_valid_idle_ledger() -> RotationLedger {
         let active_generation: u64 = kani::any();
-        let committed_sn: u128 = kani::any();
+        let committed_sn = any_sequence_no();
         let has_promoted: bool = kani::any();
         let last_promoted = if has_promoted {
             let cmd = any_command_id();
             let promoted_gen: u64 = kani::any();
-            let sn: u128 = kani::any();
+            let sn = any_sequence_no();
             kani::assume(promoted_gen >= 1 && promoted_gen <= active_generation);
-            kani::assume(sn >= 1 && sn <= committed_sn);
+            kani::assume(sn >= SequenceNo::new(1) && sn <= committed_sn);
             Some(LedgerPromotionRecord::new(cmd, promoted_gen, sn))
         } else {
             None
@@ -872,19 +671,19 @@ mod kani_proofs {
 
     fn any_valid_prepared_ledger() -> PreparedFixture {
         let active_generation: u64 = kani::any();
-        let committed_sn: u128 = kani::any();
+        let committed_sn = any_sequence_no();
         kani::assume(active_generation <= MAX_PREPARABLE_GENERATION);
-        kani::assume(committed_sn < u128::MAX);
-        let next_sn = committed_sn + 1;
+        kani::assume(committed_sn.value() < u128::MAX);
+        let next_sn = SequenceNo::new(committed_sn.value() + 1);
         let pending_cmd = any_command_id();
         let has_promoted: bool = kani::any();
         let last_promoted = if has_promoted {
             let cmd = any_command_id();
             let promoted_gen: u64 = kani::any();
-            let sn: u128 = kani::any();
+            let sn = any_sequence_no();
             kani::assume(cmd != pending_cmd);
             kani::assume(promoted_gen >= 1 && promoted_gen <= active_generation);
-            kani::assume(sn >= 1 && sn <= committed_sn);
+            kani::assume(sn >= SequenceNo::new(1) && sn <= committed_sn);
             Some(LedgerPromotionRecord::new(cmd, promoted_gen, sn))
         } else {
             None
@@ -934,7 +733,7 @@ mod kani_proofs {
         let snapshot = ledger;
 
         let other_cmd = any_command_id();
-        let other_sn: u128 = kani::any();
+        let other_sn = any_sequence_no();
         let prep_result = ledger.prepare(other_cmd, other_sn);
         if other_cmd != pending_cmd || other_sn != next_sn {
             assert_eq!(
@@ -947,7 +746,7 @@ mod kani_proofs {
             assert_eq!(ledger, snapshot);
         }
 
-        let ixn_sn: u128 = kani::any();
+        let ixn_sn = any_sequence_no();
         let ixn_result = ledger.record_verified_interaction(ixn_sn);
         assert_eq!(
             ixn_result,
@@ -972,7 +771,7 @@ mod kani_proofs {
         } = any_valid_prepared_ledger();
         let before = ledger;
         let cmd = any_command_id();
-        let kel_sn: u128 = kani::any();
+        let kel_sn = any_sequence_no();
         let proof = any_proof();
 
         let result = ledger.finalize(cmd, kel_sn, proof);
@@ -989,7 +788,7 @@ mod kani_proofs {
         let mut idle_ledger = any_valid_idle_ledger();
         let idle_before = idle_ledger;
         let idle_cmd = any_command_id();
-        let idle_sn: u128 = kani::any();
+        let idle_sn = any_sequence_no();
         let idle_proof = any_proof();
         let idle_res = idle_ledger.finalize(idle_cmd, idle_sn, idle_proof);
         assert_eq!(idle_ledger, idle_before);
@@ -1019,7 +818,7 @@ mod kani_proofs {
         assert_eq!(first, Ok(PromotionReceipt::Promoted));
         assert_eq!(ledger.active_generation(), active_gen + 1);
 
-        let replay_sn: u128 = kani::any();
+        let replay_sn = any_sequence_no();
         let replay_proof = any_proof();
         let replay = ledger.finalize(pending_cmd, replay_sn, replay_proof);
         if replay_proof == KelCommitProof::Committed && replay_sn >= next_sn {
@@ -1030,7 +829,7 @@ mod kani_proofs {
             assert_eq!(ledger.active_generation(), active_gen + 1);
         }
 
-        let reuse_sn: u128 = kani::any();
+        let reuse_sn = any_sequence_no();
         let reuse = ledger.prepare(pending_cmd, reuse_sn);
         assert_eq!(reuse, Err(RotationTransitionError::CommandAlreadyFinalized));
     }
@@ -1066,7 +865,7 @@ mod kani_proofs {
                     committed_sn,
                 }
             );
-            let reuse_sn: u128 = kani::any();
+            let reuse_sn = any_sequence_no();
             let reuse = ledger.prepare(pending_cmd, reuse_sn);
             assert_eq!(reuse, Err(RotationTransitionError::CommandAlreadyAbandoned));
         }
@@ -1079,10 +878,10 @@ mod kani_proofs {
         let mut ledger = any_valid_idle_ledger();
         let before = ledger;
         let cmd = any_command_id();
-        let req_sn: u128 = kani::any();
+        let req_sn = any_sequence_no();
 
         let prep = ledger.prepare(cmd, req_sn);
-        if before.committed_sn() == u128::MAX {
+        if before.committed_sn().value() == u128::MAX {
             assert!(matches!(
                 prep,
                 Err(RotationTransitionError::SequenceOverflow
@@ -1108,13 +907,16 @@ mod kani_proofs {
         }
 
         let mut ixn_ledger = before;
-        let ixn_sn: u128 = kani::any();
+        let ixn_sn = any_sequence_no();
         let ixn_res = ixn_ledger.record_verified_interaction(ixn_sn);
-        if before.committed_sn() == u128::MAX {
+        if before.committed_sn().value() == u128::MAX {
             assert_eq!(ixn_res, Err(RotationTransitionError::SequenceOverflow));
             assert_eq!(ixn_ledger, before);
         } else if ixn_res.is_ok() {
-            assert_eq!(ixn_ledger.committed_sn(), before.committed_sn() + 1);
+            assert_eq!(
+                ixn_ledger.committed_sn().value(),
+                before.committed_sn().value() + 1
+            );
             assert_eq!(ixn_ledger.active_generation(), before.active_generation());
         }
     }

@@ -4,32 +4,45 @@
 //! Uses explicit `#[source]` fields (zero `#[from]` sprawl) to preserve every
 //! authoritative upstream failure cleanly.
 
+use alloc::boxed::Box;
+
 use cesr::core::indexer::error::IndexerValidationError;
 use cesr::core::matter::error::MatterBuildError;
-use cesr::crypto::DigestError;
+use cesr::crypto::{DigestError, KeyError, SaltError, SignatureError};
 use cesr_stream::ParseError;
 use hpke::HpkeError;
 use keri::Rejection;
 use keri_codec::{CodecError, EventMessageError, FrameError};
-use selo_verify::MAX_WIRE_FRAME_BYTES;
+use keri_events::ThresholdBitmaskError;
 
-use crate::relay_crypto::{XWingKeyId, XWingKeyPurpose};
+use crate::frame::HIGH_ASSURANCE_MAX_FRAME_BYTES;
+use crate::identifiers::SequenceNo;
+use crate::xwing_keys::{XWingKeyId, XWingKeyPurpose};
 
 /// Failure constructing or validating a [`crate::CesrFrame`] or [`crate::PendingRotation`].
 #[derive(Debug, thiserror::Error)]
 pub enum FrameValidationError {
-    /// Frame was empty or exceeded the 1 MiB bound.
-    #[error("CESR frame is empty or exceeds {MAX_WIRE_FRAME_BYTES} bytes")]
-    SizeBound,
+    /// Frame held no bytes.
+    #[error("CESR frame is empty")]
+    Empty,
+    /// Frame exceeded the high-assurance mesh bound.
+    #[error("CESR frame of {len} bytes exceeds {HIGH_ASSURANCE_MAX_FRAME_BYTES} bytes")]
+    Oversize {
+        /// Length of the refused frame.
+        len: usize,
+    },
     /// Trailing bytes remained after parsing one KERI event message.
     #[error("CESR frame must contain exactly one event message with no trailing bytes")]
     TrailingBytes,
-    /// Canonical JSON or CESR attachment decoding failed.
-    #[error("canonical CESR event parsing failed: {source}")]
+    /// The frame is one key event message under neither CESR code table.
+    #[error(
+        "frame is not one key event message in CESR genus 1.00 ({genus_1}) or 2.00 ({genus_2})"
+    )]
     Wire {
-        /// Underlying wire parse failure.
-        #[source]
-        source: EventMessageError,
+        /// Why the frame does not read under the genus 1.00 code table.
+        genus_1: Box<EventMessageError>,
+        /// Why the frame does not read under the genus 2.00 code table.
+        genus_2: Box<EventMessageError>,
     },
     /// Parsed event was not a rotation (`rot` or `drt`).
     #[error("pending rotation frame must contain a rot or drt event")]
@@ -106,6 +119,9 @@ pub enum CustodyError {
     /// Promotion was attempted before the staged rotation payload was signed.
     #[error("staged rotation has not been signed yet")]
     RotationNotSigned,
+    /// Staged rotation was already signed and cannot be abandoned without a superseding KEL commit.
+    #[error("already-signed staged rotation cannot be abandoned without superseding KEL commit")]
+    SignedRotationCannotBeAbandoned,
     /// Sign retry supplied a conflicting rotation SAID or payload for the same staged slot.
     #[error("conflicting rotation payload or SAID for already-signed staged rotation")]
     ConflictingRotationPayload,
@@ -149,6 +165,27 @@ pub enum CustodyError {
         #[source]
         source: DigestError,
     },
+    /// Stretching a root salt into a seed failed.
+    #[error("stretching the root salt into a seed failed: {source}")]
+    Stretch {
+        /// Underlying Argon2id stretch failure.
+        #[source]
+        source: SaltError,
+    },
+    /// A signing key, or its verifying key, could not be derived from a seed.
+    #[error("deriving a signing key from its seed failed: {source}")]
+    KeyDerivation {
+        /// Underlying key derivation failure.
+        #[source]
+        source: KeyError,
+    },
+    /// The signing operation itself failed.
+    #[error("signing failed: {source}")]
+    Signing {
+        /// Underlying signing failure.
+        #[source]
+        source: SignatureError,
+    },
 }
 
 /// Pure, heap-free, `Copy` transition failure for [`crate::RotationLedger`].
@@ -184,12 +221,12 @@ pub enum RotationTransitionError {
     #[error("rotation is already committed in the verified KEL and must be finalized")]
     AlreadyCommittedInKel,
     /// Requested sequence number does not equal `committed_sn + 1`.
-    #[error("expected sequence number {expected}, got {actual}")]
+    #[error("expected sequence number {expected}, got {actual} (KERI hexadecimal)")]
     SequenceMismatch {
         /// Required next sequence number.
-        expected: u128,
+        expected: SequenceNo,
         /// Supplied sequence number.
-        actual: u128,
+        actual: SequenceNo,
     },
     /// Sequence number would overflow `u128`.
     #[error("sequence number overflow")]
@@ -279,12 +316,14 @@ pub enum ControllerError<E: core::error::Error> {
     #[error("verified KEL delegator does not match controller delegator")]
     DelegatorMismatch,
     /// Verified KEL sequence number is behind or inconsistent with the controller's committed head.
-    #[error("verified KEL head sn {actual_sn} disagrees with controller sn {expected_sn}")]
+    #[error(
+        "verified KEL head sn {actual_sn} disagrees with controller sn {expected_sn} (KERI hexadecimal)"
+    )]
     StaleKelHead {
         /// Expected controller sequence number.
-        expected_sn: u128,
+        expected_sn: SequenceNo,
         /// Sequence number observed in the verified KEL.
-        actual_sn: u128,
+        actual_sn: SequenceNo,
     },
     /// Verified KEL latest SAID or establishment coordinate disagrees with controller state.
     #[error("verified KEL head SAID or establishment coordinate disagrees with controller state")]
@@ -295,6 +334,13 @@ pub enum ControllerError<E: core::error::Error> {
     /// Single active signer key does not satisfy the verified KEL's current signing threshold.
     #[error("signer key does not satisfy the verified KEL current signing threshold")]
     SigningThresholdUnsatisfied,
+    /// Signer key position lies beyond the positions a signing-threshold judgment addresses.
+    #[error("signer key position is not addressable by the signing threshold: {source}")]
+    SignerPositionUnaddressable {
+        /// Underlying threshold bitmask addressing failure.
+        #[source]
+        source: ThresholdBitmaskError,
+    },
     /// Custody's exposed pre-rotated key does not open any commitment in the verified KEL's `n`.
     #[error("staged verifying key does not match any prior next-key commitment in verified KEL")]
     PreRotationCommitmentMismatch,
@@ -310,6 +356,17 @@ pub enum ControllerError<E: core::error::Error> {
     /// Pending rotation is already committed in the verified KEL and cannot be abandoned.
     #[error("pending rotation is already committed in the verified KEL and must be finalized")]
     RotationAlreadyCommitted,
+    /// Signed pending rotation cannot be abandoned while it may still commit in the KEL
+    /// (prevents KERI self-equivocation; re-send the signed frame or wait for a superseding
+    /// establishment event at `>= next_sn`).
+    #[error(
+        "signed pending rotation cannot be abandoned until a different establishment event commits at >= next_sn"
+    )]
+    SignedRotationCannotBeAbandoned,
+    /// Another uncommitted interaction event is already pending at this sequence number
+    /// with conflicting anchors or predecessor SAID.
+    #[error("conflicting uncommitted interaction event is already pending at this sequence number")]
+    ConflictingPendingInteraction,
     /// Rehydration inputs (`VerifiedKel`, `PendingRotation`, `LastPromotedRotation`) are inconsistent.
     #[error("controller rehydration inputs are inconsistent with verified KEL")]
     InvalidRehydrationState,
@@ -372,15 +429,12 @@ pub enum RelayCryptoError<E: core::error::Error> {
     /// Keyring version counter reached `u64::MAX`.
     #[error("X-Wing keyring version counter overflow")]
     VersionOverflow,
-    /// Command identifier qb64 string was malformed or non-canonical.
-    #[error("command identifier must be a canonical CESR SAID")]
-    InvalidCommandId,
     /// Routing context qb64 encoding or field length bounds were invalid.
     #[error("envelope context encoding or field length bounds are invalid")]
     InvalidContextEncoding,
-    /// A transferable basic prefix (`D...` / `1AAJ...`) was supplied without a verified KEL.
-    #[error("transferable basic prefix requires VerifiedKel sender authority")]
-    TransferableBasicPrefixRequiresKel,
+    /// A sealed frame length does not fit the platform word.
+    #[error("sealed frame length overflows the platform word")]
+    WireLengthOverflow,
     /// Sealed wire frame was shorter than the minimum valid sealed envelope size.
     #[error("sealed wire frame length {actual} is shorter than minimum {min} bytes")]
     WireFrameTooShort {
@@ -411,13 +465,19 @@ pub enum RelayCryptoError<E: core::error::Error> {
         /// Maximum permitted wire bytes (`2,048`).
         max_bytes: usize,
     },
-    /// Relay envelope exceeded the bounded `1 MiB` wire ceiling.
+    /// Relay envelope exceeded the high-assurance mesh frame bound (`128 KiB`).
     #[error("sealed relay envelope is {wire_bytes} bytes, exceeding {max_bytes}-byte limit")]
     RelayEnvelopeTooLarge {
         /// Computed or observed wire byte length.
         wire_bytes: usize,
-        /// Maximum permitted wire bytes (`1,048,576`).
+        /// Maximum permitted wire bytes (`131,072`).
         max_bytes: usize,
+    },
+    /// Sealed frame text was not canonical unpadded URL-safe Base64.
+    #[error("sealed frame text is not canonical unpadded URL-safe Base64: {reason}")]
+    WireTextEncoding {
+        /// Why the decoder refused the text.
+        reason: base64::DecodeError,
     },
     /// Signer's current verifying key is not an active signing key in the verified KEL.
     #[error("sender signer verifying key is not active in the supplied verified KEL")]

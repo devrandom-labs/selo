@@ -1,0 +1,118 @@
+//! The witness's signature over an event its hosted log holds.
+//!
+//! A receipt is signed only from a [`CommittedKelProof`], so a witness cannot receipt an
+//! event its log does not hold. A witness keeps the first receipt it stores for an event and
+//! never replaces it, so a signer answers only with a receipt whose signature it verified
+//! under the witness's own key: a bad signature that left the signer would stand for good.
+
+mod custody;
+mod receipt_frame;
+
+use std::convert::Infallible;
+
+use bombay::actors::external::Service;
+use bombay::behavior::{Never, OwnedItem};
+use cesr::crypto::VerificationError;
+use cesr_stream::ParseError;
+use keri_codec::{CodecError, FrameError};
+use selo_core::{CesrFrame, FrameValidationError, InfraNodeAid};
+use selo_verify::VerifyError;
+
+pub use self::custody::{CustodyWitnessSigner, SoftwareWitnessSigner};
+use crate::kel_commit_gate::CommittedKelProof;
+use crate::receipt_store::ReceiptCoordinate;
+
+/// Sign this witness's receipt of the event `proof` proves committed.
+#[derive(Debug)]
+pub struct SignWitnessReceipt {
+    /// Proof that the witness's hosted log holds the event.
+    pub proof: CommittedKelProof,
+}
+
+/// A witness's signed receipt of one committed event.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct SignedWitnessReceipt {
+    /// The event the receipt covers.
+    pub coordinate: ReceiptCoordinate,
+    /// Commit-time supersession branch generation copied from the [`CommittedKelProof`].
+    pub branch_generation: u64,
+    /// Subject-wide log branch generation observed when the [`CommittedKelProof`] was issued.
+    pub observed_log_generation: u64,
+    /// The receipt message with the witness's signature attached.
+    pub receipt: CesrFrame,
+}
+
+/// The witness's key custody failed, and this is the custody's own error.
+#[derive(Debug, thiserror::Error)]
+#[error("the witness key custody failed")]
+pub struct SigningFault(#[source] Box<dyn std::error::Error + Send + Sync>);
+
+impl SigningFault {
+    /// Report `cause` as the custody's failure.
+    pub fn new(cause: impl std::error::Error + Send + Sync + 'static) -> Self {
+        Self(Box::new(cause))
+    }
+}
+
+/// Why a signed signature could not be framed as a receipt message.
+#[derive(Debug, thiserror::Error)]
+pub enum ReceiptFramingFault {
+    /// The receipt body did not serialize.
+    #[error("the receipt body did not serialize")]
+    Body(#[from] CodecError),
+    /// The signature did not encode as an attachment group.
+    #[error("the signature did not encode as an attachment group")]
+    SignatureGroup(#[from] ParseError),
+    /// The receipt and its signature did not frame as one message.
+    #[error("the receipt and its signature did not frame as one message")]
+    Message(#[from] FrameError),
+    /// The framed receipt is not a frame this node carries.
+    #[error("the framed receipt is not a frame this node carries")]
+    Frame(#[from] FrameValidationError),
+}
+
+/// Why no receipt was signed. The operation is handed back with its proof.
+#[derive(Debug, thiserror::Error)]
+pub enum WitnessSigningRefusal {
+    /// The proof was made for the hosted log of another witness.
+    #[error("the proof was made for witness {proved_for}")]
+    OtherWitness {
+        /// The witness the proof was made for.
+        proved_for: InfraNodeAid,
+    },
+    /// The frame the proof carries does not parse as one signed key event.
+    #[error("the committed frame does not parse as one signed key event")]
+    CommittedFrame(#[source] VerifyError),
+    /// The witness's key custody did not sign.
+    #[error("the witness key custody did not sign")]
+    Custody(#[source] SigningFault),
+    /// The custody signed at another place than the witness's place in the witness set.
+    #[error("the signature is indexed {signed}, and the witness's place is {place}")]
+    MisplacedSignature {
+        /// Place of the witness in the witness set governing the event.
+        place: u32,
+        /// Place the signature is indexed at.
+        signed: u32,
+    },
+    /// The signature does not verify under the witness's own key.
+    #[error("the signature does not verify under the witness's key")]
+    UnverifiedSignature(#[source] VerificationError),
+    /// The signature could not be framed as a receipt message.
+    #[error("the signed receipt could not be framed")]
+    Framing(#[source] ReceiptFramingFault),
+}
+
+impl OwnedItem for SignWitnessReceipt {
+    type Accepted = SignedWitnessReceipt;
+    type Rejection = WitnessSigningRefusal;
+    type Prerequisite = Never;
+}
+
+/// A signer of one witness's receipts.
+///
+/// A completed signing answers with a receipt whose signature the signer verified under the
+/// witness's own key. Signing changes nothing durable, so it is never uncertain: a signer
+/// that cannot say whether it signed refuses, and the operation is signed again.
+pub trait WitnessSigner: Service<SignWitnessReceipt, Infallible> {}
+
+impl<Backend> WitnessSigner for Backend where Backend: Service<SignWitnessReceipt, Infallible> {}

@@ -11,9 +11,9 @@ use proptest::prelude::*;
 use selo_core::{
     AbandonReceipt, ControllerLedger, CustodyError, InceptionConfig, KelCommitProof, KeyAlgorithm,
     PendingRotation, PrepareOutcome, PromotionReceipt, PromotionTicket, RotationCommandId,
-    RotationLedger, RotationPhase, RotationPlan, RotationTransitionError, SecretSeed, Signer,
-    SoftwareCustody, SoftwareKeyPair, abandon_rotation, finalize_rotation, incept, interact,
-    prepare_rotation,
+    RotationLedger, RotationPhase, RotationPlan, RotationTransitionError, SecretSeed, SequenceNo,
+    Signer, SoftwareCustody, SoftwareKeyPair, abandon_rotation, finalize_rotation, incept,
+    interact, prepare_rotation,
 };
 use selo_verify::{VerificationPolicy, Verifier};
 
@@ -108,7 +108,7 @@ fn step_ledger_op(ledger: &mut RotationLedger, op: LedgerOp) -> Result<(), TestC
             let Ok(cmd) = cmd_id(cmd_tag) else {
                 return Err(TestCaseError::fail("non-zero cmd"));
             };
-            let req_sn = apply_delta(before.committed_sn(), sn_delta);
+            let req_sn = SequenceNo::new(apply_delta(before.committed_sn().value(), sn_delta));
             let res = ledger.prepare(cmd, req_sn);
             prop_assert_eq!(ledger.active_generation(), before.active_generation());
             prop_assert_eq!(ledger.committed_sn(), before.committed_sn());
@@ -139,7 +139,7 @@ fn step_ledger_op(ledger: &mut RotationLedger, op: LedgerOp) -> Result<(), TestC
             } else {
                 KelCommitProof::NotCommitted
             };
-            let kel_sn = apply_delta(before.committed_sn(), sn_delta);
+            let kel_sn = SequenceNo::new(apply_delta(before.committed_sn().value(), sn_delta));
             let res = ledger.finalize(cmd, kel_sn, proof);
             if !committed {
                 prop_assert!(res.is_err());
@@ -148,7 +148,10 @@ fn step_ledger_op(ledger: &mut RotationLedger, op: LedgerOp) -> Result<(), TestC
             match res {
                 Ok(PromotionReceipt::Promoted) => {
                     prop_assert_eq!(ledger.active_generation(), before.active_generation() + 1);
-                    prop_assert_eq!(ledger.committed_sn(), before.committed_sn() + 1);
+                    prop_assert_eq!(
+                        ledger.committed_sn().value(),
+                        before.committed_sn().value() + 1
+                    );
                     let is_idle = matches!(ledger.phase(), RotationPhase::Idle { .. });
                     prop_assert!(is_idle);
                 }
@@ -178,7 +181,7 @@ fn step_ledger_op(ledger: &mut RotationLedger, op: LedgerOp) -> Result<(), TestC
             }
         }
         LedgerOp::RecordInteraction { sn_delta } => {
-            let next_sn = apply_delta(before.committed_sn(), sn_delta);
+            let next_sn = SequenceNo::new(apply_delta(before.committed_sn().value(), sn_delta));
             let res = ledger.record_verified_interaction(next_sn);
             prop_assert_eq!(ledger.active_generation(), before.active_generation());
             if matches!(before.phase(), RotationPhase::Prepared { .. }) {
@@ -233,7 +236,7 @@ fn crash_and_rehydrate(harness: &mut E2eHarness) -> Result<(), TestCaseError> {
 
 fn commit_pending_to_kel(harness: &mut E2eHarness) -> Result<(), TestCaseError> {
     if let Some(pending) = harness.ctrl.pending_rotation().cloned()
-        && harness.kel.state().sn().value() + 1 == pending.next_sn()
+        && harness.kel.state().sn().value() + 1 == pending.next_sn().value()
     {
         let mut next_stream = harness.stream.clone();
         next_stream.extend_from_slice(pending.rotation_frame().as_bytes());
@@ -286,7 +289,12 @@ fn step_e2e_op(harness: &mut E2eHarness, op: EndToEndOp) -> Result<(), TestCaseE
             }
         }
         EndToEndOp::InteractAndCommit => {
-            if let Ok(ixn) = interact(&harness.ctrl, &harness.custody, &harness.kel, Vec::new()) {
+            if let Ok(ixn) = interact(
+                &mut harness.ctrl,
+                &harness.custody,
+                &harness.kel,
+                Vec::new(),
+            ) {
                 let mut next_stream = harness.stream.clone();
                 next_stream.extend_from_slice(ixn.interaction_frame.as_bytes());
                 let Ok(verified) = harness.verifier.verify_kel_stream(&next_stream) else {
@@ -321,7 +329,7 @@ fn step_e2e_op(harness: &mut E2eHarness, op: EndToEndOp) -> Result<(), TestCaseE
         }
     }
     if harness.ctrl.pending_rotation().is_none()
-        && harness.ctrl.committed_sn() == harness.kel.state().sn().value()
+        && harness.ctrl.committed_sn().value() == harness.kel.state().sn().value()
     {
         let Ok(active_vk) = harness.custody.current_verifying_key() else {
             return Err(TestCaseError::fail("active vk"));

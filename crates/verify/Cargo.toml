@@ -19,15 +19,18 @@ std = [
 ]
 
 [dependencies]
+bytes = { workspace = true }
 cesr = { workspace = true, features = ["core", "crypto", "alloc"] }
 cesr-stream = { workspace = true, features = ["alloc"] }
 keri-events = { workspace = true, features = ["alloc"] }
 keri-codec = { workspace = true, features = ["alloc"] }
 keri = { workspace = true, features = ["alloc", "wire"] }
+smallvec = { workspace = true }
 thiserror = { workspace = true }
 
 [dev-dependencies]
 proptest = { workspace = true }
+serde_json = { workspace = true }
 
 [lints]
 workspace = true

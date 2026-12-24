@@ -6,18 +6,22 @@
 
 use alloc::collections::BTreeSet;
 use alloc::vec::Vec;
+use cesr::core::indexer::builder::IndexerBuilder;
+use cesr::core::indexer::code::IndexMode;
 use cesr::core::matter::code::CesrCode;
-use cesr::core::primitives::Siger;
-use cesr::crypto::verify;
+use cesr::core::primitives::{Cigar, Siger};
+use cesr::crypto::{SignatureAlgorithm, verify};
 use keri::{ReceiptError, ReceiptedEvent, TransferableEndorsement, WitnessIndex, Witnessing};
-use keri_codec::{MessageLimits, ReceiptMessage, TransferableReceipt};
+use keri_codec::{ReceiptCouple, ReceiptMessage, TransferableReceipt};
 use keri_events::{BasicPrefix, Identifier, Toad};
 
 use crate::VerificationPolicy;
-use crate::error::VerifyError;
-use crate::kel::{
-    EventCoordinate, SignatureBudget, VerifiedEvent, VerifiedKel, establishment_authority,
-};
+use crate::error::{VerifyError, WitnessCoupleError};
+use crate::event_authentication::establishment_authority;
+use crate::event_coordinate::EventCoordinate;
+use crate::kel::{VerifiedEvent, VerifiedKel};
+use crate::signature_budget::SignatureBudget;
+use crate::stream_bounds::check_frame_size;
 
 /// Pure threshold verdict used for witness quorum checks and bounded verification proofs.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -153,15 +157,15 @@ impl WitnessReceiptSet {
                 accepted_sn: self.coordinate.sn().value(),
             }));
         }
-        let mut added = 0usize;
-        for &index in receipt.witness_indices() {
-            if usize::try_from(index.value()).is_ok_and(|pos| pos < self.governing_witnesses.len())
-                && self.verified_indices.insert(index)
-            {
-                added = added.saturating_add(1);
-            }
-        }
-        Ok(added)
+        let governing = self.governing_witnesses.len();
+        Ok(receipt
+            .witness_indices()
+            .iter()
+            .filter(|index| {
+                usize::try_from(index.value()).is_ok_and(|pos| pos < governing)
+                    && self.verified_indices.insert(**index)
+            })
+            .count())
     }
 
     /// Count of distinct verified governing witnesses accumulated so far.
@@ -240,17 +244,12 @@ impl PartialOrd for CanonicalBasicPrefix {
 /// Parse one detached receipt frame enforcing frame byte bounds and zero trailing bytes.
 pub(crate) fn parse_single_receipt(
     receipt_frame: &[u8],
-    limits: MessageLimits,
+    policy: VerificationPolicy,
 ) -> Result<ReceiptMessage<'_>, VerifyError> {
-    let max_bytes = limits
-        .frame
-        .max_body_bytes
-        .saturating_add(limits.frame.max_attachment_bytes);
-    if receipt_frame.is_empty() || receipt_frame.len() > max_bytes {
-        return Err(VerifyError::FrameSize);
-    }
+    check_frame_size(policy, receipt_frame)?;
     let (message, rest) =
-        ReceiptMessage::parse(receipt_frame, limits).map_err(VerifyError::ReceiptWire)?;
+        ReceiptMessage::parse_with_genus(receipt_frame, policy.frame_limits(), policy.genus())
+            .map_err(VerifyError::ReceiptWire)?;
     if !rest.is_empty() {
         return Err(VerifyError::TrailingBytes);
     }
@@ -264,7 +263,7 @@ pub(crate) fn verify_standalone_receipt(
     receipt_frame: &[u8],
     endorsers: &[&VerifiedKel],
 ) -> Result<VerifiedReceipt, VerifyError> {
-    let message = parse_single_receipt(receipt_frame, policy.limits())?;
+    let message = parse_single_receipt(receipt_frame, policy)?;
     let receipted = event.receipted_event();
     receipted
         .named_by(message.receipt())
@@ -319,8 +318,9 @@ pub(crate) fn verify_standalone_receipt(
 /// Verify all detached `rct` messages attached to one event inside a KEL stream.
 ///
 /// Fails closed on any invalid `-B` wig, invalid `-C` couple, or unverified `-F` group.
-/// Returns verified `-B` wigs for inclusion in `Signed.wigs` without fabricating `Siger`s
-/// from `-C` couples (Law 4).
+/// Returns one indexed witness signature per newly receipted governing witness,
+/// for inclusion in `Signed.wigs`: each verified `-B` wig, and each verified
+/// `-C` couple of a governing witness expressed at that witness's position.
 pub(crate) fn verify_stream_detached_receipts<'a>(
     receipted: &ReceiptedEvent<'_>,
     witnessing: &Witnessing<'_>,
@@ -344,7 +344,14 @@ pub(crate) fn verify_stream_detached_receipts<'a>(
             &mut verified_wigs,
             budget,
         )?;
-        verify_stream_couples(receipted.signed_bytes, message.couples(), budget)?;
+        verify_stream_couples(
+            witnessing,
+            receipted.signed_bytes,
+            message.couples(),
+            verified_indices,
+            &mut verified_wigs,
+            budget,
+        )?;
     }
     Ok(verified_wigs)
 }
@@ -393,9 +400,16 @@ fn verify_stream_wigs<'a>(
     Ok(())
 }
 
+/// Verify each `-C` couple, and count a couple of a governing witness at that
+/// witness's position exactly as a `-B` wig is counted.
+///
+/// A couple of any other endorser is verified and counts toward nothing.
 fn verify_stream_couples(
+    witnessing: &Witnessing<'_>,
     body_bytes: &[u8],
-    couples: &[keri_codec::ReceiptCouple<'_>],
+    couples: &[ReceiptCouple<'_>],
+    verified_indices: &mut BTreeSet<WitnessIndex>,
+    verified_wigs: &mut Vec<Siger<'_>>,
     budget: &mut SignatureBudget,
 ) -> Result<(), VerifyError> {
     for couple in couples {
@@ -406,8 +420,39 @@ fn verify_stream_couples(
             couple.signature(),
         )
         .map_err(VerifyError::CoupleSignature)?;
+        let Some(index) = witnessing.witness_index(couple.receiptor()) else {
+            continue;
+        };
+        if verified_indices.insert(index) {
+            verified_wigs.push(indexed_witness_signature(index, couple.signature())?);
+        }
     }
     Ok(())
+}
+
+/// The indexed witness signature a verified couple of the governing witness at
+/// `index` stands for.
+///
+/// The key-state fold counts only indexed witness signatures toward the witness
+/// threshold, and re-verifies this one against the witness key at `index`.
+/// keripy stores a witness's verified couple the same way
+/// (`Kevery.processReceipt`, `eventing.py:4553-4558`).
+fn indexed_witness_signature(
+    index: WitnessIndex,
+    signature: &Cigar<'_>,
+) -> Result<Siger<'static>, WitnessCoupleError> {
+    let code = *signature.code();
+    let algorithm = SignatureAlgorithm::from_signature_code(code)
+        .ok_or(WitnessCoupleError::UnindexedSignatureCode { code })?;
+    let indexer = IndexerBuilder::new()
+        .with_code(
+            algorithm
+                .indexed_code(IndexMode::CurrentOnly)
+                .for_index(index.value()),
+        )
+        .with_index(index.value())?
+        .with_raw(signature.raw().to_vec())?;
+    Ok(Siger::new(indexer))
 }
 
 fn verify_receipt_wigs(
@@ -430,7 +475,7 @@ fn verify_receipt_wigs(
 fn verify_receipt_couples(
     witnessing: &Witnessing<'_>,
     body_bytes: &[u8],
-    couples: &[keri_codec::ReceiptCouple<'_>],
+    couples: &[ReceiptCouple<'_>],
     witness_indices: &mut BTreeSet<WitnessIndex>,
     non_witness_set: &mut BTreeSet<CanonicalBasicPrefix>,
     budget: &mut SignatureBudget,
@@ -467,9 +512,7 @@ fn verify_receipt_transferables(
         let Some(endorser_kel) = find_endorser_kel(endorsers, endorsement.receiptor) else {
             return Err(VerifyError::Receipt(ReceiptError::EvidenceRequired));
         };
-        if endorser_kel.min_verified_toad() < policy.min_witness_count() {
-            return Err(VerifyError::InsufficientWitnessPolicy);
-        }
+        endorser_kel.require_witness_floor(policy)?;
         let Some(recorded) = endorser_kel.event_at(endorsement.sn.value()) else {
             return Err(VerifyError::Receipt(ReceiptError::EvidenceRequired));
         };
@@ -529,7 +572,7 @@ mod tests {
     use keri_events::{BasicPrefix, Identifier, Said, Toad};
 
     use super::{CanonicalBasicPrefix, VerifiedReceipt, WitnessReceiptSet};
-    use crate::kel::EventCoordinate;
+    use crate::event_coordinate::EventCoordinate;
 
     fn sample_prefix(byte: u8) -> Result<BasicPrefix<'static>, MatterBuildError> {
         let matter = MatterBuilder::new()

@@ -1,0 +1,20 @@
+[package]
+name = "selo-store-conformance"
+version = "0.1.0"
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+authors.workspace = true
+repository.workspace = true
+description = "Portable conformance laws every Selo receipt store, escrow store and relay queue backend must satisfy"
+
+[dependencies]
+selo-actors = { workspace = true }
+selo-core = { workspace = true, features = ["std"] }
+selo-bombay = { workspace = true }
+bombay = { workspace = true, features = ["durable", "remote"] }
+bytes = { workspace = true }
+thiserror = { workspace = true, features = ["std"] }
+
+[lints]
+workspace = true

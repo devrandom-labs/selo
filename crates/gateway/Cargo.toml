@@ -1,0 +1,44 @@
+[package]
+name = "selo-gateway"
+version = "0.1.0"
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+authors.workspace = true
+repository.workspace = true
+description = "Stateless edge HTTP+CESR, OOBI, Blindable TEL, and OAuth 2.1 / DPoP / PKCE gateway over outbound-only Bombay Network::client."
+
+[dependencies]
+base64 = { workspace = true, features = ["std"] }
+bombay = { workspace = true, features = ["remote", "axum"] }
+bytes = { workspace = true }
+cesr = { workspace = true, features = ["core", "crypto", "std"] }
+getrandom = { workspace = true }
+hmac = "0.12"
+keri = { workspace = true, features = ["std"] }
+keri-codec = { workspace = true, features = ["std"] }
+keri-events = { workspace = true, features = ["std"] }
+p256 = { version = "0.13.2", default-features = false, features = ["ecdsa"] }
+selo-actors = { workspace = true }
+selo-bombay = { workspace = true }
+selo-core = { workspace = true, features = ["std"] }
+selo-verify = { workspace = true, features = ["std"] }
+serde = { workspace = true, features = ["std", "derive"] }
+serde_json = { workspace = true }
+sha2 = "0.10"
+subtle = "2.6"
+thiserror = { workspace = true, features = ["std"] }
+tokio = { workspace = true, features = ["rt", "rt-multi-thread", "macros", "time", "net"] }
+tower = { version = "0.5", features = ["limit", "timeout"] }
+zeroize = "1.9"
+
+[dev-dependencies]
+cesr-stream = { workspace = true, features = ["std"] }
+p256 = { version = "0.13.2", default-features = false, features = ["ecdsa"] }
+selo-node = { path = "../node" }
+selo-store-conformance = { workspace = true }
+tempfile = { workspace = true }
+tower-service = "0.3"
+
+[lints]
+workspace = true

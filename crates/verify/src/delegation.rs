@@ -2,14 +2,16 @@
 //! and verified multi-level Rule B/C contest chain assembly.
 
 use alloc::vec::Vec;
-use cesr::core::matter::code::CesrCode;
 use keri::{DelegationContest, DelegationError, Rejection};
-use keri_events::{ConfigTrait, Identifier, KeriEvent, Said, Seal};
+use keri_events::{ConfigTrait, Identifier, KeriEvent};
 
+use crate::VerificationPolicy;
 use crate::error::VerifyError;
-use crate::kel::{EventCoordinate, VerifiedEvent, VerifiedKel};
+use crate::event_coordinate::EventCoordinate;
+use crate::kel::{VerifiedEvent, VerifiedKel};
 
 /// Borrowed zero-allocation coordinate fields for heap-free seal-anchoring proofs.
+#[cfg(any(test, kani))]
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) struct CoordinateSlice<'a> {
     /// CESR derivation code string of the identifier prefix.
@@ -34,6 +36,7 @@ pub(crate) enum SealMatchVerdict {
 }
 
 /// Pure, heap-free seal coordinate check shared across verification and Kani proofs.
+#[cfg(any(test, kani))]
 #[must_use]
 pub(crate) fn seal_matches_coordinate(
     seal: CoordinateSlice<'_>,
@@ -51,22 +54,21 @@ pub(crate) fn seal_matches_coordinate(
     }
 }
 
-fn coordinate_slice_of<'a>(
-    aid: &'a Identifier<'_>,
-    sn: u128,
-    said: &'a Said<'_>,
-) -> CoordinateSlice<'a> {
-    let (aid_code, aid_raw) = match aid {
-        Identifier::Basic(basic) => (basic.as_matter().code().as_str(), basic.as_matter().raw()),
-        Identifier::SelfAddressing(sa) => (sa.as_matter().code().as_str(), sa.as_matter().raw()),
-    };
-    CoordinateSlice {
-        aid_code,
-        aid_raw,
-        sn,
-        said_code: said.as_matter().code().as_str(),
-        said_raw: said.as_matter().raw(),
+/// Refuse a delegator chain deeper than `policy` allows, or one in which `kel` or any
+/// delegator was verified under a witness threshold below the policy floor.
+pub(crate) fn check_delegator_chain_policy(
+    policy: VerificationPolicy,
+    kel: &VerifiedKel,
+    delegator_chain: &[&VerifiedKel],
+) -> Result<(), VerifyError> {
+    let limit = policy.max_delegation_depth_limit();
+    if delegator_chain.len() > limit {
+        return Err(VerifyError::DelegationDepthExceeded { limit });
     }
+    kel.require_witness_floor(policy)?;
+    delegator_chain
+        .iter()
+        .try_for_each(|delegator| delegator.require_witness_floor(policy))
 }
 
 /// Check K4 delegator identity and `DoNotDelegate` policy BEFORE scanning for an anchor seal.
@@ -199,14 +201,8 @@ pub(crate) fn anchor_coordinate_of(anchor: &VerifiedEvent) -> EventCoordinate {
     anchor.coordinate().clone()
 }
 
-fn seal_coordinate_option<'a>(seal: &'a Seal<'_>) -> Option<CoordinateSlice<'a>> {
-    match seal {
-        Seal::Event { i, s, d } => Some(coordinate_slice_of(i, s.value(), d)),
-        _ => None,
-    }
-}
-
-/// Pure, heap-free first-matching anchor scan shared across verification and Kani proofs.
+/// Pure, heap-free first-matching anchor scan shared across tests and Kani proofs.
+#[cfg(any(test, kani))]
 pub(crate) fn first_matching_anchor<'a>(
     anchors: impl IntoIterator<Item = Option<CoordinateSlice<'a>>>,
     target: CoordinateSlice<'_>,
@@ -225,13 +221,7 @@ fn event_anchors_delegated(
     delegating: &KeriEvent<'_>,
     delegated: &KeriEvent<'_>,
 ) -> SealMatchVerdict {
-    let target = coordinate_slice_of(delegated.prefix(), delegated.sn().value(), delegated.said());
-    if first_matching_anchor(
-        delegating.anchors().iter().map(seal_coordinate_option),
-        target,
-    )
-    .is_some()
-    {
+    if delegating.anchor_position(delegated).is_some() {
         SealMatchVerdict::Matched
     } else {
         SealMatchVerdict::NotMatched

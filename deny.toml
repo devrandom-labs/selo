@@ -7,7 +7,8 @@ ignore = [
     { id = "RUSTSEC-2026-0542", reason = "Audited humantime 2.4.0 timestamp uses only via uhlc 0.8.2 and zenoh-util 1.10.1 (matches bombay/deny.toml)." },
     { id = "RUSTSEC-2024-0436", reason = "Audited paste 1.0.15 only via token-cell 2.1.1 (matches bombay/deny.toml)." },
     { id = "RUSTSEC-2026-0620", reason = "curve25519-dalek AVX-512 backend bug; selo never enables the AVX-512 backend (serial/fiat/AVX2 are unaffected). Remove once ed25519-dalek updates curve25519-dalek." },
-    { id = "RUSTSEC-2026-0387", reason = "crypto-bigint 0.5.5 via RustCrypto p256 0.13 / k256 0.13 in cesr-rs 0.12.0; remove once RustCrypto releases p256/k256 on patched crypto-bigint." },
+    { id = "RUSTSEC-2026-0387", reason = "crypto-bigint 0.5.5 via RustCrypto p256 0.13 / k256 0.13 in cesr-rs 0.13.0 (and cesr-rs 0.12.0 under bombay-rs 0.20.0); remove once RustCrypto releases p256/k256 on patched crypto-bigint." },
+    { id = "RUSTSEC-2026-0173", reason = "proc-macro-error2 2.0.1 is unmaintained with no successor release; it is a build-time proc-macro reached only via hax-lib-macros 0.3.7 under libcrux-ml-dsa 0.0.13 (cesr-rs 0.13.0). Remove once libcrux drops hax-lib-macros or hax moves off proc-macro-error2." },
 ]
 
 [licenses]
@@ -16,6 +17,7 @@ unused-allowed-license = "allow"
 # Third-party dependencies stay restricted to this permissive allowlist.
 allow = [
     "MIT",
+    "MIT-0",
     "Apache-2.0",
     "Apache-2.0 WITH LLVM-exception",
     "BSD-2-Clause",
@@ -38,7 +40,11 @@ exceptions = [
     { crate = "selo-verify", allow = ["AGPL-3.0-only"] },
     { crate = "selo-core", allow = ["AGPL-3.0-only"] },
     { crate = "selo-bombay", allow = ["AGPL-3.0-only"] },
+    { crate = "selo-actors", allow = ["AGPL-3.0-only"] },
+    { crate = "selo-store-conformance", allow = ["AGPL-3.0-only"] },
     { crate = "selo-node", allow = ["AGPL-3.0-only"] },
+    { crate = "selo-push", allow = ["AGPL-3.0-only"] },
+    { crate = "selo-gateway", allow = ["AGPL-3.0-only"] },
 ]
 
 [licenses.private]
@@ -48,6 +54,74 @@ ignore = true
 multiple-versions = "allow"
 wildcards = "deny"
 allow-wildcard-paths = true
+# Version floors for post-quantum crates with published soundness advisories, kept
+# identical to `cesr/deny.toml`: RUSTSEC-2026-0077 (libcrux-ml-dsa < 0.0.13),
+# RUSTSEC-2026-0207 (libcrux-sha3 < 0.0.13), CVE-2026-22705 (RustCrypto ml-dsa < 0.1.0-rc.3).
+# cargo-deny matches a `name@version` spec at that exact version only, so each floor is the
+# explicit list of every published version below it.
+deny = [
+    { crate = "libcrux-ml-dsa@0.0.13-pre.1", reason = "RUSTSEC-2026-0077" },
+    { crate = "libcrux-ml-dsa@0.0.12", reason = "RUSTSEC-2026-0077" },
+    { crate = "libcrux-ml-dsa@0.0.12-pre.1", reason = "RUSTSEC-2026-0077" },
+    { crate = "libcrux-ml-dsa@0.0.11", reason = "RUSTSEC-2026-0077" },
+    { crate = "libcrux-ml-dsa@0.0.11-pre.1", reason = "RUSTSEC-2026-0077" },
+    { crate = "libcrux-ml-dsa@0.0.10", reason = "RUSTSEC-2026-0077" },
+    { crate = "libcrux-ml-dsa@0.0.10-pre.1", reason = "RUSTSEC-2026-0077" },
+    { crate = "libcrux-ml-dsa@0.0.9", reason = "RUSTSEC-2026-0077" },
+    { crate = "libcrux-ml-dsa@0.0.9-rc.2", reason = "RUSTSEC-2026-0077" },
+    { crate = "libcrux-ml-dsa@0.0.9-rc.1", reason = "RUSTSEC-2026-0077" },
+    { crate = "libcrux-ml-dsa@0.0.8", reason = "RUSTSEC-2026-0077" },
+    { crate = "libcrux-ml-dsa@0.0.8-rc.1", reason = "RUSTSEC-2026-0077" },
+    { crate = "libcrux-ml-dsa@0.0.7", reason = "RUSTSEC-2026-0077" },
+    { crate = "libcrux-ml-dsa@0.0.7-pre.2", reason = "RUSTSEC-2026-0077" },
+    { crate = "libcrux-ml-dsa@0.0.7-pre.1", reason = "RUSTSEC-2026-0077" },
+    { crate = "libcrux-ml-dsa@0.0.6", reason = "RUSTSEC-2026-0077" },
+    { crate = "libcrux-ml-dsa@0.0.6-pre.1", reason = "RUSTSEC-2026-0077" },
+    { crate = "libcrux-ml-dsa@0.0.5", reason = "RUSTSEC-2026-0077" },
+    { crate = "libcrux-ml-dsa@0.0.5-pre.1", reason = "RUSTSEC-2026-0077" },
+    { crate = "libcrux-ml-dsa@0.0.4", reason = "RUSTSEC-2026-0077" },
+    { crate = "libcrux-ml-dsa@0.0.4-pre.1", reason = "RUSTSEC-2026-0077" },
+    { crate = "libcrux-ml-dsa@0.0.3", reason = "RUSTSEC-2026-0077" },
+    { crate = "libcrux-sha3@0.0.13-pre.1", reason = "RUSTSEC-2026-0207" },
+    { crate = "libcrux-sha3@0.0.12", reason = "RUSTSEC-2026-0207" },
+    { crate = "libcrux-sha3@0.0.12-pre.1", reason = "RUSTSEC-2026-0207" },
+    { crate = "libcrux-sha3@0.0.11", reason = "RUSTSEC-2026-0207" },
+    { crate = "libcrux-sha3@0.0.11-pre.1", reason = "RUSTSEC-2026-0207" },
+    { crate = "libcrux-sha3@0.0.10", reason = "RUSTSEC-2026-0207" },
+    { crate = "libcrux-sha3@0.0.10-pre.1", reason = "RUSTSEC-2026-0207" },
+    { crate = "libcrux-sha3@0.0.9", reason = "RUSTSEC-2026-0207" },
+    { crate = "libcrux-sha3@0.0.9-rc.1", reason = "RUSTSEC-2026-0207" },
+    { crate = "libcrux-sha3@0.0.8", reason = "RUSTSEC-2026-0207" },
+    { crate = "libcrux-sha3@0.0.8-rc.1", reason = "RUSTSEC-2026-0207" },
+    { crate = "libcrux-sha3@0.0.7", reason = "RUSTSEC-2026-0207" },
+    { crate = "libcrux-sha3@0.0.7-pre.2", reason = "RUSTSEC-2026-0207" },
+    { crate = "libcrux-sha3@0.0.7-pre.1", reason = "RUSTSEC-2026-0207" },
+    { crate = "libcrux-sha3@0.0.6", reason = "RUSTSEC-2026-0207" },
+    { crate = "libcrux-sha3@0.0.6-pre.1", reason = "RUSTSEC-2026-0207" },
+    { crate = "libcrux-sha3@0.0.5", reason = "RUSTSEC-2026-0207" },
+    { crate = "libcrux-sha3@0.0.5-pre.1", reason = "RUSTSEC-2026-0207" },
+    { crate = "libcrux-sha3@0.0.4", reason = "RUSTSEC-2026-0207" },
+    { crate = "libcrux-sha3@0.0.4-pre.1", reason = "RUSTSEC-2026-0207" },
+    { crate = "libcrux-sha3@0.0.3", reason = "RUSTSEC-2026-0207" },
+    { crate = "libcrux-sha3@0.0.3-alpha.3", reason = "RUSTSEC-2026-0207" },
+    { crate = "libcrux-sha3@0.0.3-alpha.2", reason = "RUSTSEC-2026-0207" },
+    { crate = "libcrux-sha3@0.0.2", reason = "RUSTSEC-2026-0207" },
+    { crate = "libcrux-sha3@0.0.2-beta.3", reason = "RUSTSEC-2026-0207" },
+    { crate = "libcrux-sha3@0.0.2-beta.2", reason = "RUSTSEC-2026-0207" },
+    { crate = "libcrux-sha3@0.0.2-alpha.3", reason = "RUSTSEC-2026-0207" },
+    { crate = "libcrux-sha3@0.0.2-alpha.2", reason = "RUSTSEC-2026-0207" },
+    { crate = "libcrux-sha3@0.0.2-alpha.1", reason = "RUSTSEC-2026-0207" },
+    { crate = "ml-dsa@0.1.0-rc.2", reason = "CVE-2026-22705" },
+    { crate = "ml-dsa@0.1.0-rc.1", reason = "CVE-2026-22705" },
+    { crate = "ml-dsa@0.1.0-rc.0", reason = "CVE-2026-22705" },
+    { crate = "ml-dsa@0.1.0-pre.2", reason = "CVE-2026-22705" },
+    { crate = "ml-dsa@0.1.0-pre.1", reason = "CVE-2026-22705" },
+    { crate = "ml-dsa@0.1.0-pre.0", reason = "CVE-2026-22705" },
+    { crate = "ml-dsa@0.0.4", reason = "CVE-2026-22705" },
+    { crate = "ml-dsa@0.0.3", reason = "CVE-2026-22705" },
+    { crate = "ml-dsa@0.0.2", reason = "CVE-2026-22705" },
+    { crate = "ml-dsa@0.0.1", reason = "CVE-2026-22705" },
+]
 
 [sources]
 unknown-registry = "deny"
