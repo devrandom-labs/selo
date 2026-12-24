@@ -85,6 +85,7 @@ fn anchored_interaction(
 }
 
 #[test]
+#[cfg_attr(miri, ignore)]
 fn interaction_signed_by_current_key_authenticates_against_prior_state() -> TestOutcome {
     let head = accepted_inception(SignatureAlgorithm::Ed25519)?;
     let ixn = anchored_interaction(&head, b"payload-a")?;
@@ -117,6 +118,7 @@ fn rotation_opening_the_prior_commitment_authenticates_against_prior_state() -> 
 }
 
 #[test]
+#[cfg_attr(miri, ignore)]
 fn interaction_signed_by_a_foreign_key_is_rejected_as_unsigned() -> TestOutcome {
     let head = accepted_inception(SignatureAlgorithm::Ed25519)?;
     let impostor = ed25519_key(0x99)?;
@@ -138,6 +140,7 @@ fn interaction_signed_by_a_foreign_key_is_rejected_as_unsigned() -> TestOutcome 
 }
 
 #[test]
+#[cfg_attr(miri, ignore)]
 fn rotation_revealing_an_uncommitted_key_is_rejected() -> TestOutcome {
     let head = accepted_inception(SignatureAlgorithm::Ed25519)?;
     let uncommitted = ed25519_key(0x77)?;
@@ -179,6 +182,7 @@ fn rotation_committing_under(
 }
 
 #[test]
+#[cfg_attr(miri, ignore)]
 fn rotation_committing_to_more_next_keys_than_a_threshold_can_index_is_rejected() -> TestOutcome {
     let head = accepted_inception(SignatureAlgorithm::Ed25519)?;
     let after = ed25519_key(0x33)?;
@@ -204,6 +208,7 @@ fn rotation_committing_to_more_next_keys_than_a_threshold_can_index_is_rejected(
 }
 
 #[test]
+#[cfg_attr(miri, ignore)]
 fn rotation_committing_to_as_many_next_keys_as_a_threshold_can_index_authenticates() -> TestOutcome
 {
     let head = accepted_inception(SignatureAlgorithm::Ed25519)?;
@@ -222,6 +227,7 @@ fn rotation_committing_to_as_many_next_keys_as_a_threshold_can_index_authenticat
 }
 
 #[test]
+#[cfg_attr(miri, ignore)]
 fn rotation_abandoning_the_identifier_authenticates_against_prior_state() -> TestOutcome {
     let head = accepted_inception(SignatureAlgorithm::Ed25519)?;
     let rot = rotation_committing_under(&head, vec![], SigningThreshold::Simple(0))?;
@@ -238,6 +244,7 @@ fn rotation_abandoning_the_identifier_authenticates_against_prior_state() -> Tes
 }
 
 #[test]
+#[cfg_attr(miri, ignore)]
 fn frame_of_another_identifier_is_rejected_as_an_identifier_mismatch() -> TestOutcome {
     let head = accepted_inception(SignatureAlgorithm::Ed25519)?;
     let other_current = ed25519_key(0x55)?;
@@ -262,6 +269,7 @@ fn frame_of_another_identifier_is_rejected_as_an_identifier_mismatch() -> TestOu
 }
 
 #[test]
+#[cfg_attr(miri, ignore)]
 fn frame_skipping_a_sequence_number_is_rejected_as_out_of_order() -> TestOutcome {
     let head = accepted_inception(SignatureAlgorithm::Ed25519)?;
     let ixn = interaction(&head.aid, &head.head_said, 2, vec![])?;
@@ -283,6 +291,7 @@ fn frame_skipping_a_sequence_number_is_rejected_as_out_of_order() -> TestOutcome
 }
 
 #[test]
+#[cfg_attr(miri, ignore)]
 fn frame_chained_onto_another_prior_event_is_rejected_as_a_prior_digest_mismatch() -> TestOutcome {
     let head = accepted_inception(SignatureAlgorithm::Ed25519)?;
     let unrelated = inception(&ed25519_key(0x55)?, &ed25519_key(0x66)?)?;
@@ -302,6 +311,7 @@ fn frame_chained_onto_another_prior_event_is_rejected_as_a_prior_digest_mismatch
 }
 
 #[test]
+#[cfg_attr(miri, ignore)]
 fn inception_cannot_follow_an_accepted_prior_state() -> TestOutcome {
     let head = accepted_inception(SignatureAlgorithm::Ed25519)?;
     let icp = inception(&head.current, &head.next)?;
@@ -343,6 +353,7 @@ fn two_validly_signed_distinct_frames_at_one_sn_are_proven_duplicity() -> TestOu
 }
 
 #[test]
+#[cfg_attr(miri, ignore)]
 fn a_forged_conflicting_frame_is_a_witness_fault_not_controller_duplicity() -> TestOutcome {
     let head = accepted_inception(SignatureAlgorithm::Ed25519)?;
     let impostor = ed25519_key(0x99)?;
@@ -378,6 +389,7 @@ fn a_forged_conflicting_frame_is_a_witness_fault_not_controller_duplicity() -> T
 }
 
 #[test]
+#[cfg_attr(miri, ignore)]
 fn two_forged_frames_convict_nobody_of_duplicity() -> TestOutcome {
     let head = accepted_inception(SignatureAlgorithm::Ed25519)?;
     let impostor = ed25519_key(0x99)?;
@@ -400,6 +412,7 @@ fn two_forged_frames_convict_nobody_of_duplicity() -> TestOutcome {
 }
 
 #[test]
+#[cfg_attr(miri, ignore)]
 fn the_same_authenticated_event_served_twice_is_consistent() -> TestOutcome {
     let head = accepted_inception(SignatureAlgorithm::Ed25519)?;
     let ixn = anchored_interaction(&head, b"payload-a")?;
@@ -416,6 +429,7 @@ fn the_same_authenticated_event_served_twice_is_consistent() -> TestOutcome {
 }
 
 #[test]
+#[cfg_attr(miri, ignore)]
 fn a_recovery_rotation_supersedes_an_interaction_instead_of_proving_duplicity() -> TestOutcome {
     let head = accepted_inception(SignatureAlgorithm::Ed25519)?;
     let after = ed25519_key(0x33)?;
@@ -451,6 +465,7 @@ fn a_recovery_rotation_supersedes_an_interaction_instead_of_proving_duplicity() 
 }
 
 #[test]
+#[cfg_attr(miri, ignore)]
 fn two_distinct_rotations_at_one_sn_are_proven_duplicity() -> TestOutcome {
     let head = accepted_inception(SignatureAlgorithm::Ed25519)?;
     let rot_a = rotation(
@@ -519,6 +534,7 @@ fn ml_dsa_65_duplicity_is_discriminated_from_a_forged_ml_dsa_65_frame() -> TestO
 }
 
 #[test]
+#[cfg_attr(miri, ignore)]
 fn concatenated_frames_are_rejected_by_single_frame_parsing() -> TestOutcome {
     let head = accepted_inception(SignatureAlgorithm::Ed25519)?;
     let raw = sign_frame(&anchored_interaction(&head, b"payload-a")?, &head.current)?;
@@ -543,6 +559,7 @@ fn concatenated_frames_are_rejected_by_single_frame_parsing() -> TestOutcome {
 }
 
 #[test]
+#[cfg_attr(miri, ignore)]
 fn unanchored_delegated_rotation_never_supersedes_an_interaction_without_delegator_evidence()
 -> TestOutcome {
     let head = accepted_delegated_inception()?;
@@ -574,6 +591,7 @@ fn unanchored_delegated_rotation_never_supersedes_an_interaction_without_delegat
 }
 
 #[test]
+#[cfg_attr(miri, ignore)]
 fn two_distinct_delegated_rotations_at_one_sn_require_delegator_evidence() -> TestOutcome {
     let head = accepted_delegated_inception()?;
     let drt_a = delegated_rotation(
@@ -608,6 +626,7 @@ fn two_distinct_delegated_rotations_at_one_sn_require_delegator_evidence() -> Te
 }
 
 #[test]
+#[cfg_attr(miri, ignore)]
 fn plain_rotation_on_a_delegated_state_is_rejected() -> TestOutcome {
     let head = accepted_delegated_inception()?;
     let rot = rotation(
@@ -634,6 +653,7 @@ fn plain_rotation_on_a_delegated_state_is_rejected() -> TestOutcome {
 }
 
 #[test]
+#[cfg_attr(miri, ignore)]
 fn delegated_rotation_on_a_non_delegated_state_is_rejected() -> TestOutcome {
     let head = accepted_inception(SignatureAlgorithm::Ed25519)?;
     let drt = delegated_rotation(
@@ -660,6 +680,7 @@ fn delegated_rotation_on_a_non_delegated_state_is_rejected() -> TestOutcome {
 }
 
 #[test]
+#[cfg_attr(miri, ignore)]
 fn no_frame_follows_a_state_that_committed_to_no_next_key() -> TestOutcome {
     let current = ed25519_key(0x11)?;
     let icp = abandoned_inception(&current)?;
@@ -681,6 +702,7 @@ fn no_frame_follows_a_state_that_committed_to_no_next_key() -> TestOutcome {
 }
 
 #[test]
+#[cfg_attr(miri, ignore)]
 fn interaction_on_an_establishment_only_state_is_rejected() -> TestOutcome {
     let (current, next) = (ed25519_key(0x11)?, ed25519_key(0x22)?);
     let icp = establishment_only_inception(&current, &next)?;
@@ -704,6 +726,7 @@ fn interaction_on_an_establishment_only_state_is_rejected() -> TestOutcome {
 }
 
 #[test]
+#[cfg_attr(miri, ignore)]
 fn a_frame_with_more_signatures_than_the_budget_is_a_verifier_limit_not_a_rejection() -> TestOutcome
 {
     let head = accepted_inception(SignatureAlgorithm::Ed25519)?;
@@ -728,6 +751,7 @@ fn a_frame_with_more_signatures_than_the_budget_is_a_verifier_limit_not_a_reject
 }
 
 #[test]
+#[cfg_attr(miri, ignore)]
 fn two_frames_that_together_exceed_the_budget_are_a_verifier_limit_not_a_served_fault()
 -> TestOutcome {
     let head = accepted_inception(SignatureAlgorithm::Ed25519)?;

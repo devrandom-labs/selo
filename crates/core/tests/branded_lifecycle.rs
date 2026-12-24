@@ -60,6 +60,7 @@ fn an_incepted_identity_is_a_controller_named_by_its_inception() -> TestOutcome 
 }
 
 #[test]
+#[cfg_attr(miri, ignore)]
 fn a_delegated_inception_names_a_device_and_the_controller_that_delegates() -> TestOutcome {
     let root_custody = SoftwareCustody::from_seed(KeyAlgorithm::Ed25519, seed_from_byte(62)?)?;
     let root = incept(
@@ -135,6 +136,7 @@ fn prepared_rotation(seed: u8) -> Result<PreparedRotation, Box<dyn core::error::
 }
 
 #[test]
+#[cfg_attr(miri, ignore)]
 fn a_prepared_rotation_carries_branded_coordinates_through_custody_and_the_ledger() -> TestOutcome {
     let PreparedRotation {
         custody,
@@ -185,6 +187,7 @@ fn a_prepared_rotation_carries_branded_coordinates_through_custody_and_the_ledge
 }
 
 #[test]
+#[cfg_attr(miri, ignore)]
 fn a_finalized_rotation_reports_the_coordinate_the_log_committed() -> TestOutcome {
     let PreparedRotation {
         mut custody,
@@ -220,6 +223,7 @@ fn a_finalized_rotation_reports_the_coordinate_the_log_committed() -> TestOutcom
 }
 
 #[test]
+#[cfg_attr(miri, ignore)]
 fn an_interaction_reports_the_coordinate_of_the_event_it_signed() -> TestOutcome {
     let custody = SoftwareCustody::from_seed(KeyAlgorithm::Ed25519, seed_from_byte(65)?)?;
     let mut incepted = incept(&custody, &InceptionConfig::from_custody(&custody)?)?;

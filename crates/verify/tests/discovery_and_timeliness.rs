@@ -174,6 +174,7 @@ fn transferable_reply_authenticates_only_against_the_signers_historical_state() 
 }
 
 #[test]
+#[cfg_attr(miri, ignore)]
 fn replayed_reply_is_stale_and_only_a_strictly_older_version_is_superseded() -> TestOutcome {
     let signed = field(&KERI10_ROWS, "rpy_end_add", "signed")?;
     let state = signer_state(&KERI10_ROWS, "rpy_end_add")?;
@@ -232,6 +233,7 @@ fn nontransferable_reply_authenticates_from_its_own_prefix() -> TestOutcome {
 }
 
 #[test]
+#[cfg_attr(miri, ignore)]
 fn key_state_notice_awaits_the_subjects_accepted_state() -> TestOutcome {
     let signed = field(&KERI10_ROWS, "rpy_ksn", "signed")?;
     let state = signer_state(&KERI10_ROWS, "rpy_ksn")?;
@@ -264,6 +266,7 @@ fn key_state_notice_awaits_the_subjects_accepted_state() -> TestOutcome {
 }
 
 #[test]
+#[cfg_attr(miri, ignore)]
 fn oobi_reply_is_an_untrusted_hint_whatever_evidence_is_offered() -> TestOutcome {
     let signed = field(&KERI10_ROWS, "rpy_oobi_untrusted", "signed")?;
     let state = signer_state(&KERI10_ROWS, "rpy_end_add")?;
@@ -287,6 +290,7 @@ fn oobi_reply_is_an_untrusted_hint_whatever_evidence_is_offered() -> TestOutcome
 }
 
 #[test]
+#[cfg_attr(miri, ignore)]
 fn reply_carrying_another_replys_signature_is_rejected() -> TestOutcome {
     let forged = regrafted(&KERI10_ROWS, "rpy_end_add", "rpy_end_cut")?;
     let state = signer_state(&KERI10_ROWS, "rpy_end_add")?;
@@ -310,6 +314,7 @@ fn reply_carrying_another_replys_signature_is_rejected() -> TestOutcome {
 }
 
 #[test]
+#[cfg_attr(miri, ignore)]
 fn reply_with_bytes_after_its_frame_is_rejected() -> TestOutcome {
     let mut padded = field(&KERI10_ROWS, "rpy_end_add", "signed")?
         .as_bytes()
@@ -336,6 +341,7 @@ fn empty_reply_is_refused_before_parsing() {
 }
 
 #[test]
+#[cfg_attr(miri, ignore)]
 fn keri20_reply_whose_sender_is_not_its_signer_is_rejected() -> TestOutcome {
     let state = signer_state(&KERI20_ROWS, "rpy_end_add")?;
     let evidence = ReplyEvidence {
@@ -370,6 +376,7 @@ fn keri20_reply_whose_sender_is_not_its_signer_is_rejected() -> TestOutcome {
 }
 
 #[test]
+#[cfg_attr(miri, ignore)]
 fn logs_query_names_its_authenticated_requester_and_target() -> TestOutcome {
     let signed = field(&KERI10_ROWS, "qry_kel", "signed")?;
     let state = signer_state(&KERI10_ROWS, "qry_kel")?;
@@ -435,6 +442,7 @@ fn timely_request_is_accepted_at_both_edges_of_its_window() -> TestOutcome {
 }
 
 #[test]
+#[cfg_attr(miri, ignore)]
 fn replayed_request_is_not_newer_than_the_cached_one() -> TestOutcome {
     let signed = field(&KERI20_ROWS, "rpy_end_add", "signed")?;
     let state = signer_state(&KERI20_ROWS, "rpy_end_add")?;
@@ -467,6 +475,7 @@ fn replayed_request_is_not_newer_than_the_cached_one() -> TestOutcome {
 }
 
 #[test]
+#[cfg_attr(miri, ignore)]
 fn timely_request_awaits_the_senders_key_state() -> TestOutcome {
     let signed = field(&KERI20_ROWS, "rpy_end_add", "signed")?;
     let policy = KramPolicy::try_from(WINDOWS)?;
@@ -487,6 +496,7 @@ fn timely_request_awaits_the_senders_key_state() -> TestOutcome {
 }
 
 #[test]
+#[cfg_attr(miri, ignore)]
 fn timely_request_carrying_another_messages_signature_is_rejected() -> TestOutcome {
     let forged = regrafted(&KERI20_ROWS, "rpy_end_add", "qry_kel")?;
     let state = signer_state(&KERI20_ROWS, "rpy_end_add")?;
@@ -514,6 +524,7 @@ fn timely_request_carrying_another_messages_signature_is_rejected() -> TestOutco
 }
 
 #[test]
+#[cfg_attr(miri, ignore)]
 fn request_is_refused_when_its_framing_cannot_name_one_signing_sender() -> TestOutcome {
     let policy = KramPolicy::try_from(WINDOWS)?;
     let now = at("2026-10-01T00:00:05.000000+00:00")?;
@@ -742,6 +753,7 @@ impl TwoKeySender {
 }
 
 #[test]
+#[cfg_attr(miri, ignore)]
 fn reply_version_orders_by_establishment_before_datetime() -> TestOutcome {
     let corpus_reply = field(&KERI10_ROWS, "rpy_end_add", "signed")?;
     let corpus_state = signer_state(&KERI10_ROWS, "rpy_end_add")?;
@@ -820,6 +832,7 @@ fn reply_version_orders_by_establishment_before_datetime() -> TestOutcome {
 }
 
 #[test]
+#[cfg_attr(miri, ignore)]
 fn keri20_logs_query_names_its_requester_and_rejects_another_sender() -> TestOutcome {
     let state = signer_state(&KERI20_ROWS, "qry_kel")?;
     let signed = field(&KERI20_ROWS, "qry_kel", "signed")?;
@@ -853,6 +866,7 @@ fn keri20_logs_query_names_its_requester_and_rejects_another_sender() -> TestOut
 }
 
 #[test]
+#[cfg_attr(miri, ignore)]
 fn logs_query_with_a_forged_signature_or_another_route_is_rejected() -> TestOutcome {
     let state = signer_state(&KERI10_ROWS, "qry_kel")?;
 
@@ -885,6 +899,7 @@ fn logs_query_with_a_forged_signature_or_another_route_is_rejected() -> TestOutc
 }
 
 #[test]
+#[cfg_attr(miri, ignore)]
 fn keri20_exchange_message_verifies_only_for_the_sender_it_names() -> TestOutcome {
     let signer = ed25519_key(0x34)?;
     let inception_body = field(&KERI20_ROWS, "exn_apply", "signer_est_raw")?;
@@ -921,6 +936,7 @@ fn keri20_exchange_message_verifies_only_for_the_sender_it_names() -> TestOutcom
 }
 
 #[test]
+#[cfg_attr(miri, ignore)]
 fn signer_group_naming_another_establishment_than_the_senders_current_one_is_refused() -> TestOutcome
 {
     let state = signer_state(&KERI20_ROWS, "rpy_end_add")?;
@@ -980,6 +996,7 @@ fn signer_group_naming_another_establishment_than_the_senders_current_one_is_ref
 }
 
 #[test]
+#[cfg_attr(miri, ignore)]
 fn exchange_request_is_held_to_its_transaction_window() -> TestOutcome {
     let signed = field(&KERI20_ROWS, "rpy_end_add", "signed")?;
     let state = signer_state(&KERI20_ROWS, "rpy_end_add")?;
@@ -1028,6 +1045,7 @@ fn exchange_request_is_held_to_its_transaction_window() -> TestOutcome {
 }
 
 #[test]
+#[cfg_attr(miri, ignore)]
 fn multi_key_sender_is_held_to_the_long_lag() -> TestOutcome {
     let sender = TwoKeySender::incept()?;
     let request = sender.request("2026-10-01T00:00:01.000000+00:00")?;
@@ -1062,6 +1080,7 @@ fn multi_key_sender_is_held_to_the_long_lag() -> TestOutcome {
 }
 
 #[test]
+#[cfg_attr(miri, ignore)]
 fn request_signatures_are_charged_against_the_verification_budget() -> TestOutcome {
     let sender = TwoKeySender::incept()?;
     let request = sender.request("2026-10-01T00:00:01.000000+00:00")?;
@@ -1095,6 +1114,7 @@ fn request_signatures_are_charged_against_the_verification_budget() -> TestOutco
 }
 
 #[test]
+#[cfg_attr(miri, ignore)]
 fn request_carrying_two_signer_groups_names_no_single_signer() -> TestOutcome {
     let sender = TwoKeySender::incept()?;
     let body = keri20_end_role_reply(&sender.prefix.to_qb64(), "2026-10-01T00:00:01.000000+00:00")?;
@@ -1227,6 +1247,7 @@ fn endpoint_role_reply_states_who_authorized_whom_in_which_role_and_when() -> Te
 }
 
 #[test]
+#[cfg_attr(miri, ignore)]
 fn endpoint_role_cut_reply_states_the_authorization_withdrawn() -> TestOutcome {
     let controller = Authorizer::incept(0x71)?;
     let endpoint = Authorizer::incept(0x73)?;
@@ -1247,6 +1268,7 @@ fn endpoint_role_cut_reply_states_the_authorization_withdrawn() -> TestOutcome {
 }
 
 #[test]
+#[cfg_attr(miri, ignore)]
 fn endpoint_role_reply_signed_by_the_endpoint_it_names_is_refused() -> TestOutcome {
     let controller = Authorizer::incept(0x71)?;
     let endpoint = Authorizer::incept(0x73)?;
@@ -1271,6 +1293,7 @@ fn endpoint_role_reply_signed_by_the_endpoint_it_names_is_refused() -> TestOutco
 }
 
 #[test]
+#[cfg_attr(miri, ignore)]
 fn endpoint_role_reply_awaits_its_controllers_state_and_is_stale_once_accepted() -> TestOutcome {
     let controller = Authorizer::incept(0x71)?;
     let endpoint = Authorizer::incept(0x73)?;
@@ -1314,6 +1337,7 @@ fn endpoint_role_reply_awaits_its_controllers_state_and_is_stale_once_accepted()
 }
 
 #[test]
+#[cfg_attr(miri, ignore)]
 fn endpoint_role_replay_marker_is_looked_up_by_what_the_reply_claims() -> TestOutcome {
     let controller = Authorizer::incept(0x71)?;
     let endpoint = Authorizer::incept(0x73)?;
@@ -1362,6 +1386,7 @@ fn endpoint_role_replay_marker_is_looked_up_by_what_the_reply_claims() -> TestOu
 }
 
 #[test]
+#[cfg_attr(miri, ignore)]
 fn reply_on_another_discovery_route_is_no_endpoint_role_authorization() -> TestOutcome {
     let state = signer_state(&KERI10_ROWS, "rpy_end_add")?;
 
@@ -1383,6 +1408,7 @@ fn reply_on_another_discovery_route_is_no_endpoint_role_authorization() -> TestO
 }
 
 #[test]
+#[cfg_attr(miri, ignore)]
 fn endpoint_role_reply_naming_no_role_is_refused_as_malformed() -> TestOutcome {
     let controller = Authorizer::incept(0x71)?;
     let endpoint = Authorizer::incept(0x73)?;

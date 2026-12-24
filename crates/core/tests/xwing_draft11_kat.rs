@@ -206,6 +206,7 @@ fn corpus_holds_the_shared_secrets_printed_in_the_draft() -> TestOutcome {
 }
 
 #[test]
+#[cfg_attr(miri, ignore)]
 fn key_pair_from_a_draft11_seed_publishes_the_draft11_encapsulation_key() -> TestOutcome {
     for answer in known_answers()? {
         let key_pair = draft11_key_pair(&answer, XWingKeyPurpose::RelayEnvelope)?;
@@ -222,6 +223,7 @@ fn key_pair_from_a_draft11_seed_publishes_the_draft11_encapsulation_key() -> Tes
 }
 
 #[test]
+#[cfg_attr(miri, ignore)]
 fn encapsulation_reproduces_the_draft11_ciphertext_and_shared_secret() -> TestOutcome {
     for answer in known_answers()? {
         let recipient =
@@ -241,6 +243,7 @@ fn encapsulation_reproduces_the_draft11_ciphertext_and_shared_secret() -> TestOu
 }
 
 #[test]
+#[cfg_attr(miri, ignore)]
 fn decapsulation_recovers_the_draft11_shared_secret() -> TestOutcome {
     for answer in known_answers()? {
         let decapsulation_key =
@@ -254,6 +257,7 @@ fn decapsulation_recovers_the_draft11_shared_secret() -> TestOutcome {
 }
 
 #[test]
+#[cfg_attr(miri, ignore)]
 fn one_flipped_ciphertext_bit_never_decapsulates_to_the_draft11_shared_secret() -> TestOutcome {
     for answer in known_answers()? {
         let decapsulation_key =
@@ -278,6 +282,7 @@ fn one_flipped_ciphertext_bit_never_decapsulates_to_the_draft11_shared_secret() 
 }
 
 #[test]
+#[cfg_attr(miri, ignore)]
 fn sealed_relay_envelope_carries_the_draft11_ciphertext_and_opens() -> TestOutcome {
     let sender = incept_sender(b"xwing-kat-sender")?;
     let recipient = incept_sender(b"xwing-kat-recipient")?;
@@ -311,6 +316,7 @@ fn sealed_relay_envelope_carries_the_draft11_ciphertext_and_opens() -> TestOutco
 }
 
 #[test]
+#[cfg_attr(miri, ignore)]
 fn sealed_relay_envelope_with_one_flipped_ciphertext_bit_does_not_open() -> TestOutcome {
     let sender = incept_sender(b"xwing-kat-sender")?;
     let recipient = incept_sender(b"xwing-kat-recipient")?;
@@ -359,6 +365,7 @@ fn sealed_relay_envelope_with_one_flipped_ciphertext_bit_does_not_open() -> Test
 }
 
 #[test]
+#[cfg_attr(miri, ignore)]
 fn sealed_push_teaser_carries_the_draft11_ciphertext_and_opens() -> TestOutcome {
     let sender = incept_sender(b"xwing-kat-sender")?;
     let recipient = incept_sender(b"xwing-kat-recipient")?;

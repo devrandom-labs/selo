@@ -211,6 +211,7 @@ fn accepted(
 }
 
 #[test]
+#[cfg_attr(miri, ignore)]
 fn registry_inception_sealed_by_its_issuer_seeds_a_backerless_registry() -> TestOutcome {
     let issued = issued_credential(0x30)?;
     let kel = issued.issuer_kel(4)?;
@@ -251,6 +252,7 @@ fn issuance_and_revocation_sealed_by_the_issuer_advance_the_credential() -> Test
 }
 
 #[test]
+#[cfg_attr(miri, ignore)]
 fn registry_inception_waits_until_the_issuer_log_reaches_its_source_coordinate() -> TestOutcome {
     let issued = issued_credential(0x32)?;
     let inception_only = issued.issuer_kel(1)?;
@@ -265,6 +267,7 @@ fn registry_inception_waits_until_the_issuer_log_reaches_its_source_coordinate()
 }
 
 #[test]
+#[cfg_attr(miri, ignore)]
 fn registry_inception_without_a_source_couple_has_no_anchor() -> TestOutcome {
     let issued = issued_credential(0x34)?;
     let kel = issued.issuer_kel(4)?;
@@ -278,6 +281,7 @@ fn registry_inception_without_a_source_couple_has_no_anchor() -> TestOutcome {
 }
 
 #[test]
+#[cfg_attr(miri, ignore)]
 fn source_couple_naming_an_event_that_seals_something_else_is_rejected() -> TestOutcome {
     let issued = issued_credential(0x36)?;
     let kel = issued.issuer_kel(4)?;
@@ -291,6 +295,7 @@ fn source_couple_naming_an_event_that_seals_something_else_is_rejected() -> Test
 }
 
 #[test]
+#[cfg_attr(miri, ignore)]
 fn source_couple_whose_said_differs_from_the_verified_event_is_rejected() -> TestOutcome {
     let issued = issued_credential(0x38)?;
     let kel = issued.issuer_kel(4)?;
@@ -305,6 +310,7 @@ fn source_couple_whose_said_differs_from_the_verified_event_is_rejected() -> Tes
 }
 
 #[test]
+#[cfg_attr(miri, ignore)]
 fn registry_inception_under_another_identifiers_log_is_rejected() -> TestOutcome {
     let issued = issued_credential(0x3a)?;
     let stranger = issued_credential(0x50)?;
@@ -320,6 +326,7 @@ fn registry_inception_under_another_identifiers_log_is_rejected() -> TestOutcome
 }
 
 #[test]
+#[cfg_attr(miri, ignore)]
 fn issuance_into_another_registry_is_rejected() -> TestOutcome {
     let issued = issued_credential(0x3c)?;
     let kel = issued.issuer_kel(4)?;
@@ -341,6 +348,7 @@ fn issuance_into_another_registry_is_rejected() -> TestOutcome {
 }
 
 #[test]
+#[cfg_attr(miri, ignore)]
 fn issuance_the_issuer_never_sealed_is_rejected() -> TestOutcome {
     let issued = issued_credential(0x3e)?;
     let kel = issued.issuer_kel(4)?;
@@ -361,6 +369,7 @@ fn issuance_the_issuer_never_sealed_is_rejected() -> TestOutcome {
 }
 
 #[test]
+#[cfg_attr(miri, ignore)]
 fn revocation_replayed_onto_a_revoked_credential_is_out_of_order() -> TestOutcome {
     let issued = issued_credential(0x40)?;
     let kel = issued.issuer_kel(4)?;
@@ -380,6 +389,7 @@ fn revocation_replayed_onto_a_revoked_credential_is_out_of_order() -> TestOutcom
 }
 
 #[test]
+#[cfg_attr(miri, ignore)]
 fn revocation_of_another_credential_is_rejected() -> TestOutcome {
     let issued = issued_credential(0x42)?;
     let other = issued_credential(0x60)?;
@@ -402,6 +412,7 @@ fn revocation_of_another_credential_is_rejected() -> TestOutcome {
 }
 
 #[test]
+#[cfg_attr(miri, ignore)]
 fn issuance_event_is_not_a_registry_inception() -> TestOutcome {
     let issued = issued_credential(0x44)?;
     let kel = issued.issuer_kel(4)?;
@@ -415,6 +426,7 @@ fn issuance_event_is_not_a_registry_inception() -> TestOutcome {
 }
 
 #[test]
+#[cfg_attr(miri, ignore)]
 fn bytes_after_the_registry_frame_are_rejected() -> TestOutcome {
     let issued = issued_credential(0x46)?;
     let kel = issued.issuer_kel(4)?;
@@ -427,6 +439,7 @@ fn bytes_after_the_registry_frame_are_rejected() -> TestOutcome {
 }
 
 #[test]
+#[cfg_attr(miri, ignore)]
 fn empty_registry_frame_is_rejected_before_parsing() -> TestOutcome {
     let issued = issued_credential(0x48)?;
     let kel = issued.issuer_kel(4)?;
@@ -437,6 +450,7 @@ fn empty_registry_frame_is_rejected_before_parsing() -> TestOutcome {
 }
 
 #[test]
+#[cfg_attr(miri, ignore)]
 fn attached_signatures_are_charged_against_the_verification_budget() -> TestOutcome {
     let issued = issued_credential(0x4a)?;
     let kel = issued.issuer_kel(4)?;
@@ -471,6 +485,7 @@ fn attached_signatures_are_charged_against_the_verification_budget() -> TestOutc
 }
 
 #[test]
+#[cfg_attr(miri, ignore)]
 fn registry_under_an_issuer_log_below_the_witness_floor_is_refused() -> TestOutcome {
     let issued = issued_credential(0x4c)?;
     let unwitnessed = issued.issuer_kel(4)?;

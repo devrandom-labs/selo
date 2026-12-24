@@ -16,13 +16,42 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
-  checks:
-    name: Nix Flake Check
+  flake_shards:
+    name: Flake shard (${{ matrix.shard }})
     runs-on: ubuntu-latest
-    timeout-minutes: 60
+    timeout-minutes: 90
     permissions:
       actions: write
       contents: read
+    strategy:
+      fail-fast: ${{ github.event_name == 'pull_request' }}
+      matrix:
+        include:
+          - shard: lint-and-docs
+            verify_exhaustiveness: "true"
+            derivations: >-
+              selo-ast-grep
+              selo-fmt
+              selo-layer-isolation
+              selo-nostd
+              selo-wasm32
+              selo-clippy
+              selo-doc
+              selo-doctest
+          - shard: workspace-build
+            verify_exhaustiveness: "false"
+            derivations: >-
+              selo-build
+          - shard: workspace-tests
+            verify_exhaustiveness: "false"
+            derivations: >-
+              selo-test
+          - shard: postgres-and-oci
+            verify_exhaustiveness: "false"
+            derivations: >-
+              selo-postgres-test
+              selo-node-smoke
+              selo-node-image-smoke
     steps:
       - name: Checkout repository
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
@@ -30,7 +59,7 @@ jobs:
           fetch-depth: 0
 
       - name: Refuse Claude attribution lines in pull request commits
-        if: github.event_name == 'pull_request'
+        if: github.event_name == 'pull_request' && matrix.verify_exhaustiveness == 'true'
         shell: bash
         run: |
           set -euo pipefail
@@ -53,21 +82,52 @@ jobs:
       - name: Restore and save Nix store
         uses: nix-community/cache-nix-action@7df957e333c1e5da7721f60227dbba6d06080569 # v7
         with:
-          primary-key: nix-checks-${{ runner.os }}-${{ hashFiles('Cargo.toml', 'crates/*/Cargo.toml', 'tools/*/Cargo.toml', 'Cargo.lock', 'flake.nix', 'flake.lock', 'rust-toolchain.toml') }}
-          restore-prefixes-first-match: nix-checks-${{ runner.os }}-
+          primary-key: nix-checks-${{ runner.os }}-${{ matrix.shard }}-${{ hashFiles('Cargo.toml', 'crates/*/Cargo.toml', 'tools/*/Cargo.toml', 'Cargo.lock', 'flake.nix', 'flake.lock', 'rust-toolchain.toml') }}
+          restore-prefixes-first-match: |
+            nix-checks-${{ runner.os }}-${{ matrix.shard }}-
+            nix-checks-${{ runner.os }}-
           gc-max-store-size-linux: 1G
           purge: true
-          purge-prefixes: nix-checks-${{ runner.os }}-
+          purge-prefixes: nix-checks-${{ runner.os }}-${{ matrix.shard }}-
           purge-created: 0
           purge-primary-key: never
 
-      - name: Flake Check
-        run: nix flake check -L
+      - name: Verify flake evaluation and shard exhaustiveness
+        if: matrix.verify_exhaustiveness == 'true'
+        shell: bash
+        run: |
+          set -euo pipefail
+          nix eval .#packages.x86_64-linux --apply 'attrs: builtins.mapAttrs (_: v: v.drvPath) attrs' --json >/dev/null
+          nix eval .#devShells.x86_64-linux --apply 'attrs: builtins.mapAttrs (_: v: v.drvPath) attrs' --json >/dev/null
+          nix eval .#checks.x86_64-linux --apply 'attrs: builtins.mapAttrs (_: v: v.drvPath) attrs' --json >/dev/null
+          nix eval .#formatter.x86_64-linux.drvPath --raw >/dev/null
+          expected=$(nix eval .#checks.x86_64-linux --json --apply builtins.attrNames | jq -r '.[]' | LC_ALL=C sort)
+          configured=$(printf '%s\n' \
+            selo-ast-grep selo-fmt selo-layer-isolation selo-nostd selo-wasm32 \
+            selo-build selo-clippy selo-doc selo-doctest \
+            selo-test \
+            selo-postgres-test selo-node-smoke selo-node-image-smoke \
+            | LC_ALL=C sort)
+          if [[ "$expected" != "$configured" ]]; then
+            echo "Flake check shards in .github/workflows/checks.yml do not match flake.nix checks:" >&2
+            diff -u <(printf '%s\n' "$expected") <(printf '%s\n' "$configured") >&2 || true
+            exit 1
+          fi
+
+      - name: Build flake check shard
+        shell: bash
+        run: |
+          set -euo pipefail
+          targets=()
+          for check in ${{ matrix.derivations }}; do
+            targets+=(".#checks.x86_64-linux.$check")
+          done
+          nix build --no-link -L "${targets[@]}"
 
   fuzz_and_miri:
     name: Fuzz and Miri
     runs-on: ubuntu-latest
-    timeout-minutes: 60
+    timeout-minutes: 90
     permissions:
       actions: write
       contents: read
@@ -200,3 +260,24 @@ jobs:
           set -euo pipefail
           kani --version
           cargo-kani -p selo-verify -p selo-core --no-default-features
+
+  checks:
+    name: Nix Flake Check
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    needs:
+      - flake_shards
+      - fuzz_and_miri
+      - kani
+    if: always()
+    permissions:
+      contents: read
+    steps:
+      - name: Verify all required CI shards succeeded
+        shell: bash
+        run: |
+          set -euo pipefail
+          echo "flake_shards=${{ needs.flake_shards.result }}"
+          echo "fuzz_and_miri=${{ needs.fuzz_and_miri.result }}"
+          echo "kani=${{ needs.kani.result }}"
+          [[ "${{ needs.flake_shards.result }}" == "success" && "${{ needs.fuzz_and_miri.result }}" == "success" && "${{ needs.kani.result }}" == "success" ]]

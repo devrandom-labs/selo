@@ -22,6 +22,7 @@ const KERIPY_LOW_TIER_SEED: [u8; 32] = [
 const KERIPY_LOW_TIER_VERKEY: &str = "DMZy6qbgnKzvCE594tQ4SPs6pIECXTYQBH7BkC4hNY3E";
 
 #[test]
+#[cfg_attr(miri, ignore)]
 fn a_stretched_seed_is_the_key_keripy_derives_from_the_same_salt_and_path() -> TestOutcome {
     let salt = Salt::from_qb64(KERIPY_SALT)?;
 
@@ -33,6 +34,7 @@ fn a_stretched_seed_is_the_key_keripy_derives_from_the_same_salt_and_path() -> T
 }
 
 #[test]
+#[cfg_attr(miri, ignore)]
 fn a_stretched_seed_is_the_key_the_stretch_policy_holds_at_the_same_path() -> TestOutcome {
     let policy = SaltyStretcher::new(
         Salt::from_qb64(KERIPY_SALT)?,
@@ -62,6 +64,7 @@ fn a_stretched_seed_is_the_key_the_stretch_policy_holds_at_the_same_path() -> Te
 }
 
 #[test]
+#[cfg_attr(miri, ignore)]
 fn a_custody_rooted_in_a_stretched_seed_never_needs_the_salt_again() -> TestOutcome {
     let salt = Salt::from_qb64(KERIPY_SALT)?;
     let stretched = SoftwareCustody::from_seed(

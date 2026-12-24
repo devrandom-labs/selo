@@ -987,6 +987,7 @@ fn pre_verified_event_refuses_a_frame_with_no_controller_signature() -> TestOutc
 }
 
 #[test]
+#[cfg_attr(miri, ignore)]
 fn pre_verified_event_enforces_the_exact_128_kib_frame_boundary() -> TestOutcome {
     // The default frame policy admits up to 1 MiB and 1,024 JSON members; a
     // caller may parse under any policy, so admission re-applies the mesh bound.

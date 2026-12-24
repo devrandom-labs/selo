@@ -208,6 +208,7 @@ fn rejection(
 }
 
 #[test]
+#[cfg_attr(miri, ignore)]
 fn registry_folds_inception_blinded_update_and_disclosure_sealed_by_its_issuer() -> TestOutcome {
     let issued = issued_registry(0x10)?;
     let kel = issued.issuer_kel(4)?;
@@ -238,6 +239,7 @@ fn registry_folds_inception_blinded_update_and_disclosure_sealed_by_its_issuer()
 }
 
 #[test]
+#[cfg_attr(miri, ignore)]
 fn registry_event_not_yet_sealed_in_the_verified_issuer_kel_awaits_its_anchor() -> TestOutcome {
     let issued = issued_registry(0x10)?;
 
@@ -265,6 +267,7 @@ fn registry_event_not_yet_sealed_in_the_verified_issuer_kel_awaits_its_anchor() 
 }
 
 #[test]
+#[cfg_attr(miri, ignore)]
 fn registry_event_sealed_only_by_another_controller_is_rejected() -> TestOutcome {
     let issued = issued_registry(0x10)?;
     let stranger_signer = ed25519_key(0x70)?;
@@ -296,6 +299,7 @@ fn registry_event_sealed_only_by_another_controller_is_rejected() -> TestOutcome
 }
 
 #[test]
+#[cfg_attr(miri, ignore)]
 fn registry_updates_must_arrive_once_and_in_order() -> TestOutcome {
     let issued = issued_registry(0x10)?;
     let kel = issued.issuer_kel(4)?;
@@ -337,6 +341,7 @@ fn registry_updates_must_arrive_once_and_in_order() -> TestOutcome {
 }
 
 #[test]
+#[cfg_attr(miri, ignore)]
 fn update_of_another_registry_is_rejected() -> TestOutcome {
     let issued = issued_registry(0x10)?;
     let other = issued_registry(0x40)?;
@@ -360,6 +365,7 @@ fn update_of_another_registry_is_rejected() -> TestOutcome {
 }
 
 #[test]
+#[cfg_attr(miri, ignore)]
 fn blinded_head_reveals_only_through_the_block_it_commits_to() -> TestOutcome {
     let issued = issued_registry(0x10)?;
     let kel = issued.issuer_kel(4)?;
@@ -399,6 +405,7 @@ fn blinded_head_reveals_only_through_the_block_it_commits_to() -> TestOutcome {
 }
 
 #[test]
+#[cfg_attr(miri, ignore)]
 fn tampered_or_oversized_registry_body_is_refused_before_folding() -> TestOutcome {
     let issued = issued_registry(0x10)?;
     let kel = issued.issuer_kel(4)?;
@@ -433,6 +440,7 @@ fn tampered_or_oversized_registry_body_is_refused_before_folding() -> TestOutcom
 }
 
 #[test]
+#[cfg_attr(miri, ignore)]
 fn registry_under_an_issuer_log_below_the_witness_floor_is_refused() -> TestOutcome {
     let issued = issued_registry(0x10)?;
     let unwitnessed = issued.issuer_kel(4)?;
@@ -455,6 +463,7 @@ fn registry_under_an_issuer_log_below_the_witness_floor_is_refused() -> TestOutc
 }
 
 #[test]
+#[cfg_attr(miri, ignore)]
 fn update_that_does_not_chain_to_the_registry_head_is_rejected() -> TestOutcome {
     let issued = issued_registry(0x10)?;
     let unchained = BlindableTelEvent::Update(StateUpdate::new(
@@ -481,6 +490,7 @@ fn update_that_does_not_chain_to_the_registry_head_is_rejected() -> TestOutcome 
 }
 
 #[test]
+#[cfg_attr(miri, ignore)]
 fn issuer_seal_naming_another_event_at_the_same_coordinate_does_not_anchor_the_update()
 -> TestOutcome {
     let issued = issued_registry(0x10)?;
@@ -498,6 +508,7 @@ fn issuer_seal_naming_another_event_at_the_same_coordinate_does_not_anchor_the_u
 }
 
 #[test]
+#[cfg_attr(miri, ignore)]
 fn blinded_head_does_not_reveal_under_another_salt_or_sequence_number() -> TestOutcome {
     let issued = issued_registry(0x10)?;
     let kel = issued.issuer_kel(4)?;

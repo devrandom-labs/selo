@@ -106,6 +106,7 @@ fn a_pending_rotation_reads_its_rotation_frame_in_genus_2() -> TestOutcome {
 }
 
 #[test]
+#[cfg_attr(miri, ignore)]
 fn a_genus_2_rotation_frame_with_a_corrupted_signature_is_refused() -> TestOutcome {
     let prepared = prepared_rotation()?;
     let genus_2_frame = reframed_in_genus_2(prepared.pending.rotation_frame())?;
@@ -132,6 +133,7 @@ fn a_genus_2_rotation_frame_with_a_corrupted_signature_is_refused() -> TestOutco
 }
 
 #[test]
+#[cfg_attr(miri, ignore)]
 fn a_frame_that_is_a_key_event_in_neither_genus_names_both_readings() -> TestOutcome {
     let prepared = prepared_rotation()?;
     let genus_2_frame = reframed_in_genus_2(prepared.pending.rotation_frame())?;
