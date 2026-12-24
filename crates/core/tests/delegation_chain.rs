@@ -24,7 +24,7 @@ fn custody(tag: u8) -> Result<SoftwareCustody, Box<dyn core::error::Error>> {
 #[cfg_attr(miri, ignore)]
 fn chain_of_a_controller_and_its_device_is_branded_with_both_roles() -> TestOutcome {
     let root_custody = custody(0x61)?;
-    let root = incept(
+    let mut root = incept(
         &root_custody,
         &InceptionConfig::from_custody(&root_custody)?,
     )?;
@@ -36,7 +36,7 @@ fn chain_of_a_controller_and_its_device_is_branded_with_both_roles() -> TestOutc
         &InceptionConfig::from_custody(&device_custody)?,
     )?;
     let anchor = interact(
-        &root.controller,
+        &mut root.controller,
         &root_custody,
         &root_at_inception,
         vec![device.anchor_seal.clone()],
@@ -69,19 +69,19 @@ fn chain_of_a_controller_and_its_device_is_branded_with_both_roles() -> TestOutc
 #[cfg_attr(miri, ignore)]
 fn chain_through_a_delegated_controller_lists_its_anchor_before_the_roots() -> TestOutcome {
     let root_custody = custody(0x71)?;
-    let root = incept(
+    let mut root = incept(
         &root_custody,
         &InceptionConfig::from_custody(&root_custody)?,
     )?;
     let root_at_inception = verifier().verify_kel_stream(root.inception_frame.as_bytes())?;
     let mid_custody = custody(0x72)?;
-    let mid = delegate_incept(
+    let mut mid = delegate_incept(
         root.aid.clone(),
         &mid_custody,
         &InceptionConfig::from_custody(&mid_custody)?,
     )?;
     let root_anchor = interact(
-        &root.controller,
+        &mut root.controller,
         &root_custody,
         &root_at_inception,
         vec![mid.anchor_seal.clone()],
@@ -104,7 +104,7 @@ fn chain_through_a_delegated_controller_lists_its_anchor_before_the_roots() -> T
     )?;
     // The middle controller idles for one event, so its anchor and the root's sit at
     // different sequence numbers.
-    let mid_idle = interact(&mid.controller, &mid_custody, &mid_at_inception, vec![])?;
+    let mid_idle = interact(&mut mid.controller, &mid_custody, &mid_at_inception, vec![])?;
     let mid_idled = verifier().verify_delegated_kel_stream(
         &[
             mid.inception_frame.as_bytes(),
@@ -116,7 +116,7 @@ fn chain_through_a_delegated_controller_lists_its_anchor_before_the_roots() -> T
     let mut mid_controller = mid.controller;
     mid_controller.observe_kel(&mid_idled)?;
     let mid_anchor = interact(
-        &mid_controller,
+        &mut mid_controller,
         &mid_custody,
         &mid_idled,
         vec![device.anchor_seal.clone()],

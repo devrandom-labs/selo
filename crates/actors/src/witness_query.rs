@@ -332,7 +332,7 @@ where
         };
         match asked(&mut service.reader, lookup).await {
             Outcome::Completed(log) if log.health() == KelLogHealth::Sound => {
-                match log.key_state().cloned() {
+                match log.last_establishment_key_state() {
                     Some(snapshot) => Outcome::Completed(ResolvedControllerState::clean(snapshot)),
                     None => Outcome::Rejected {
                         operation,
@@ -705,7 +705,7 @@ where
 
         match freshest {
             Some(kel) => Outcome::Completed(ResolvedControllerState::clean(
-                keri::KeyStateSnapshot::from(&kel.state()),
+                kel.last_establishment_snapshot().clone(),
             )),
             None => Outcome::Uncertain {
                 operation,

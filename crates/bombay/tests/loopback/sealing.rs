@@ -86,7 +86,7 @@ impl SealedCommand {
         let phone_keys = XWingEncryptionKeyring::new(XWingKeyPair::from_seed(
             XWingKeyPurpose::RelayEnvelope,
             SecretSeed::from_bytes(&mut seed)?,
-        ));
+        )?);
         let plaintext = vec![b'C'; HIGH_ASSURANCE_MAX_FRAME_BYTES - MIN_SEALED_WIRE_BYTES];
         let sender_aid = SenderAid::from(deployment.controller().clone());
         let recipient_node = deployment.phone().clone();

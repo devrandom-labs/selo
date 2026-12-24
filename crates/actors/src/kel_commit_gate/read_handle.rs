@@ -7,7 +7,7 @@ use bombay::actors::external::{Outcome, Service};
 use bombay::behavior::{Never, OwnedItem};
 use selo_core::{ControllerAid, EventSaid, InfraNodeAid};
 
-use super::hosted_logs::{HostedKelLogs, KelReadFault};
+use super::hosted_logs::{HostedKelLogReads, KelReadFault};
 use super::proof::CommittedKelProof;
 use crate::kel_entity::KelAggregateState;
 use crate::receipt_store::ReceiptCoordinate;
@@ -82,7 +82,7 @@ pub struct KelReadHandle<Logs> {
     witness: Arc<InfraNodeAid>,
 }
 
-impl<Logs: HostedKelLogs> KelReadHandle<Logs> {
+impl<Logs: HostedKelLogReads> KelReadHandle<Logs> {
     /// Read `logs` for the receipts of `witness`.
     pub fn new(logs: Logs, witness: InfraNodeAid) -> Self {
         Self {
@@ -117,7 +117,7 @@ impl<Logs: HostedKelLogs> KelReadHandle<Logs> {
     }
 }
 
-impl<Logs: HostedKelLogs> Service<ReadKelLog, Infallible> for KelReadHandle<Logs> {
+impl<Logs: HostedKelLogReads> Service<ReadKelLog, Infallible> for KelReadHandle<Logs> {
     type Runner = Self;
 
     fn prepare(&mut self) -> Self {
@@ -132,7 +132,7 @@ impl<Logs: HostedKelLogs> Service<ReadKelLog, Infallible> for KelReadHandle<Logs
     }
 }
 
-impl<Logs: HostedKelLogs> Service<ProveCommittedEvent, Infallible> for KelReadHandle<Logs> {
+impl<Logs: HostedKelLogReads> Service<ProveCommittedEvent, Infallible> for KelReadHandle<Logs> {
     type Runner = Self;
 
     fn prepare(&mut self) -> Self {

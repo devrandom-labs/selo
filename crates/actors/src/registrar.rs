@@ -21,13 +21,16 @@ use bombay::behavior::{
     Actions, ActiveTurn, Behavior, BehaviorActed, BehaviorBase, EventLayer, InitializationTurn,
     InterpreterRequests, MessageProtocol, Never, NoBirths, OwnedItem, SendLayer, User,
 };
-use bombay::durable::{Decision, Entities, EntityError, EntityRef};
+use bombay::durable::{
+    Decision, Entities, EntityError, EntityRef, OrdinaryCommandId, ReadOnlyEntities,
+};
 use bombay::prelude::{ActorRef, Answer, CallReply, MailAddr, ReplyHandle, StopOnShutdown};
 use keri::KeyStateSnapshot;
 use mnesis_store::inbox::PolicyInbox;
 use selo_bombay::{
-    BadaRevisionReceipt, DeviceDirectoryPublication, HandleClaim, HandleClaimReceipt,
-    HandleResolution, NormalizedHandle, RegistrarRefusal, VerifiedHandleRecord,
+    BadaRevisionReceipt, DeviceDirectoryPublication, DeviceStanding, DeviceStandingQuery,
+    HandleClaim, HandleClaimReceipt, HandleResolution, NormalizedHandle, RegistrarRefusal,
+    VerifiedHandleRecord,
 };
 use selo_core::{ControllerAid, DeviceNodeAid, SenderAid, SequenceNo};
 use selo_verify::{EndpointRoleStanding, VerificationPolicy, Verifier};
@@ -56,6 +59,9 @@ pub type HandleResolutionAnswer = Result<HandleResolution, RegistrarRefusal>;
 
 /// Answer to [`RegistrarIngress::resolve_trusted_senders`].
 pub type TrustedSendersAnswer = Result<Vec<SenderAid>, RegistrarRefusal>;
+
+/// Answer to [`RegistrarIngress::device_standing`].
+pub type DeviceStandingAnswer = Result<DeviceStanding, RegistrarRefusal>;
 
 /// Verified controller key state paired with its witness-pool tail status (`R3-H2`).
 #[derive(Clone, Debug)]
@@ -136,7 +142,7 @@ pub struct HostedDirectoryAllowlists<Store>
 where
     Store: PolicyInbox + 'static,
 {
-    directories: Entities<BadaDirectoryEntity, Store, KelCborCodec>,
+    directories: ReadOnlyEntities<BadaDirectoryEntity, Store, KelCborCodec>,
 }
 
 impl<Store: PolicyInbox + 'static> Clone for HostedDirectoryAllowlists<Store> {
@@ -153,7 +159,9 @@ where
 {
     /// Read allowlists from `directories`.
     #[must_use]
-    pub const fn new(directories: Entities<BadaDirectoryEntity, Store, KelCborCodec>) -> Self {
+    pub const fn new(
+        directories: ReadOnlyEntities<BadaDirectoryEntity, Store, KelCborCodec>,
+    ) -> Self {
         Self { directories }
     }
 }
@@ -213,6 +221,8 @@ pub enum RegistrarOperationKind {
     ResolveHandle(NormalizedHandle),
     /// Read a controller's currently allowlisted trusted mailbox senders.
     ResolveTrustedSenders(ControllerAid),
+    /// Read a delegated device's current BADA directory standing under its root controller.
+    DeviceStanding(DeviceStandingQuery),
 }
 
 /// One ticketed registrar operation.
@@ -235,6 +245,8 @@ pub enum RegistrarOutcome {
     HandleResolved(HandleResolutionAnswer),
     /// Outcome of [`RegistrarOperationKind::ResolveTrustedSenders`].
     TrustedSendersResolved(TrustedSendersAnswer),
+    /// Outcome of [`RegistrarOperationKind::DeviceStanding`].
+    DeviceStandingResolved(DeviceStandingAnswer),
 }
 
 /// Settled [`RegistrarOperation`] paired with its caller ticket.
@@ -356,6 +368,9 @@ where
                     backend.resolve_trusted_senders(controller).await,
                 )
             }
+            RegistrarOperationKind::DeviceStanding(query) => {
+                RegistrarOutcome::DeviceStandingResolved(backend.device_standing(query).await)
+            }
         };
         Outcome::Completed(RegistrarSettlement { ticket, outcome })
     }
@@ -444,8 +459,9 @@ where
         match entity.handle(command).await {
             Ok(Decision::Changed(_) | Decision::NoOp(_)) => Ok(receipt),
             Ok(Decision::Rejected(rejection)) => Err(handle_rejection_to_wire(rejection)),
-            Err(EntityError::Uncertain { .. }) => {
-                self.recover_handle_claim(&entity, &claim, receipt).await
+            Err(EntityError::Uncertain { command, .. }) => {
+                self.recover_handle_claim(&entity, command, &claim, receipt)
+                    .await
             }
             Err(_) => Err(RegistrarRefusal::Unavailable),
         }
@@ -454,9 +470,13 @@ where
     async fn recover_handle_claim(
         &mut self,
         entity: &EntityRef<HandleEntity, Store, KelCborCodec>,
+        command: OrdinaryCommandId,
         claim: &HandleClaim,
         receipt: HandleClaimReceipt,
     ) -> HandleClaimAnswer {
+        if let Ok(Some(_recorded)) = entity.recover(command, &[]).await {
+            return Ok(receipt);
+        }
         match entity.state().await {
             Ok(HandleStanding::Claimed(held))
                 if held.controller == claim.controller
@@ -502,8 +522,8 @@ where
         let committed_state = match entity.handle(command).await {
             Ok(Decision::Changed(state) | Decision::NoOp(state)) => state,
             Ok(Decision::Rejected(rejection)) => return Err(bada_rejection_to_wire(&rejection)),
-            Err(EntityError::Uncertain { .. }) => {
-                self.recover_directory_publish(&entity, &publication)
+            Err(EntityError::Uncertain { command, .. }) => {
+                self.recover_directory_publish(&entity, command, &publication)
                     .await?
             }
             Err(_) => return Err(RegistrarRefusal::Unavailable),
@@ -518,8 +538,14 @@ where
     async fn recover_directory_publish(
         &mut self,
         entity: &EntityRef<BadaDirectoryEntity, Store, KelCborCodec>,
+        command: OrdinaryCommandId,
         publication: &DeviceDirectoryPublication,
     ) -> Result<BadaDirectoryState, RegistrarRefusal> {
+        if let Ok(Some(_recorded)) = entity.recover(command, &[]).await
+            && let Ok(state) = entity.state().await
+        {
+            return Ok(state);
+        }
         match entity.state().await {
             Ok(state)
                 if state
@@ -588,6 +614,22 @@ where
             Err(_) => Err(RegistrarRefusal::Unavailable),
         }
     }
+
+    async fn device_standing(&mut self, query: DeviceStandingQuery) -> DeviceStandingAnswer {
+        let entity = self
+            .directories
+            .get(BadaDirectoryId::from(query.controller));
+        match entity.state().await {
+            Ok(state) => match state.record_of(&DirectoryGrant::Device(query.device)) {
+                Some(record) => Ok(match record.standing {
+                    DirectoryStanding::Listed => DeviceStanding::Listed,
+                    DirectoryStanding::Withdrawn => DeviceStanding::Withdrawn,
+                }),
+                None => Ok(DeviceStanding::Unlisted),
+            },
+            Err(_) => Err(RegistrarRefusal::Unavailable),
+        }
+    }
 }
 
 /// Validated registrar call forwarded from [`RegistrarIngress`] to [`RegistrarWorker`].
@@ -621,6 +663,13 @@ pub enum RegistrarCommand {
         /// Answers the resolver.
         reply: CallReply<TrustedSendersAnswer>,
     },
+    /// Query a delegated device's current BADA directory standing.
+    DeviceStanding {
+        /// Root controller and device to check.
+        query: DeviceStandingQuery,
+        /// Answers the caller.
+        reply: CallReply<DeviceStandingAnswer>,
+    },
 }
 
 #[derive(Debug)]
@@ -629,6 +678,7 @@ enum PendingRegistrarReply {
     PublishDirectory(CallReply<DirectoryPublishAnswer>),
     ResolveHandle(CallReply<HandleResolutionAnswer>),
     ResolveTrustedSenders(CallReply<TrustedSendersAnswer>),
+    DeviceStanding(CallReply<DeviceStandingAnswer>),
 }
 
 impl PendingRegistrarReply {
@@ -638,6 +688,7 @@ impl PendingRegistrarReply {
             Self::PublishDirectory(reply) => reply.respond(Err(RegistrarRefusal::Unavailable)),
             Self::ResolveHandle(reply) => reply.respond(Err(RegistrarRefusal::Unavailable)),
             Self::ResolveTrustedSenders(reply) => reply.respond(Err(RegistrarRefusal::Unavailable)),
+            Self::DeviceStanding(reply) => reply.respond(Err(RegistrarRefusal::Unavailable)),
         }
     }
 
@@ -656,6 +707,9 @@ impl PendingRegistrarReply {
                 Self::ResolveTrustedSenders(reply),
                 RegistrarOutcome::TrustedSendersResolved(answer),
             ) => reply.respond(answer),
+            (Self::DeviceStanding(reply), RegistrarOutcome::DeviceStandingResolved(answer)) => {
+                reply.respond(answer)
+            }
             (pending, _) => pending.refuse_unavailable(),
         }
     }
@@ -719,6 +773,10 @@ impl RegistrarWorker {
             RegistrarCommand::ResolveTrustedSenders { controller, reply } => (
                 RegistrarOperationKind::ResolveTrustedSenders(controller),
                 PendingRegistrarReply::ResolveTrustedSenders(reply),
+            ),
+            RegistrarCommand::DeviceStanding { query, reply } => (
+                RegistrarOperationKind::DeviceStanding(query),
+                PendingRegistrarReply::DeviceStanding(reply),
             ),
         };
         let ticket = (self.awaiting.len() < self.in_flight.get())
@@ -843,6 +901,17 @@ impl RegistrarIngress {
     ) -> Answer {
         ActorRef::local(&self.worker).deliver_with_reply(reply, move |reply| {
             RegistrarCommand::ResolveTrustedSenders { controller, reply }
+        })
+    }
+
+    /// Read-only lookup of a delegated device's current BADA directory standing (`OperationMutability::ReadOnly`).
+    pub fn device_standing(
+        &self,
+        query: DeviceStandingQuery,
+        reply: ReplyHandle<DeviceStandingAnswer>,
+    ) -> Answer {
+        ActorRef::local(&self.worker).deliver_with_reply(reply, move |reply| {
+            RegistrarCommand::DeviceStanding { query, reply }
         })
     }
 }

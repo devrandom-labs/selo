@@ -61,9 +61,9 @@ pub use handle_entity::{
     HandleEvent, HandleRejection, HandleStanding, canonical_handle_claim_payload,
 };
 pub use kel_commit_gate::{
-    CommitKelEvent, CommittedKelProof, HostedKelLogs, KelCommitGate, KelCommitRefusal,
-    KelCommitUncertainty, KelDecision, KelDecisionFault, KelProofRefusal, KelReadFault,
-    KelReadHandle, ProveCommittedEvent, ReadKelLog, WitnessCommitTerms,
+    CommitKelEvent, CommittedKelProof, HostedKelLogReads, HostedKelLogs, KelCommitGate,
+    KelCommitRefusal, KelCommitUncertainty, KelDecision, KelDecisionFault, KelProofRefusal,
+    KelReadFault, KelReadHandle, ProveCommittedEvent, ReadKelLog, WitnessCommitTerms,
 };
 pub use kel_entity::{
     CommittedKelRecord, DelegationAnchor, KelAggregateId, KelAggregateState, KelEntity,
@@ -81,11 +81,11 @@ pub use receipt_store::{
     RecordedReceipt, SupersedeReceipt,
 };
 pub use registrar::{
-    DirectoryPublishAnswer, HandleClaimAnswer, HandleResolutionAnswer, HostedDirectoryAllowlists,
-    NoOpRevocationSink, RecordDeviceWithdrawal, RegistrarBackend, RegistrarCommand,
-    RegistrarIngress, RegistrarOperation, RegistrarOperationKind, RegistrarOutcome,
-    RegistrarSettlement, RegistrarTicket, RegistrarWorker, ResolveControllerKeyState,
-    ResolvedControllerState, TrustedSendersAnswer,
+    DeviceStandingAnswer, DirectoryPublishAnswer, HandleClaimAnswer, HandleResolutionAnswer,
+    HostedDirectoryAllowlists, NoOpRevocationSink, RecordDeviceWithdrawal, RegistrarBackend,
+    RegistrarCommand, RegistrarIngress, RegistrarOperation, RegistrarOperationKind,
+    RegistrarOutcome, RegistrarSettlement, RegistrarTicket, RegistrarWorker,
+    ResolveControllerKeyState, ResolvedControllerState, TrustedSendersAnswer,
 };
 pub use relay_queue::{
     AckEnvelopes, EnqueueEnvelope, FetchEnvelopes, InMemoryRelayQueue, InMemoryRelayTable,
@@ -95,10 +95,10 @@ pub use relay_queue::{
 pub use store_fault::StoreFault;
 pub use store_instant::{ClockFault, StoreInstant, system_clock};
 pub use watcher::{
-    CompareServedFrames, DuplicityStandingAnswer, EvictController, FrameComparisonVerdict,
-    MeshPrincipalEvictor, QueryDuplicityStanding, WatcherBackend, WatcherIngress,
-    WatcherQueryCommand, WatcherSettlement, WatcherTicket, WatcherWorker, WitnessFault,
-    WitnessSyncCoordinator,
+    CompareServedFrames, DuplicityStandingAnswer, EvictController, EvictionOutcome,
+    FrameComparisonVerdict, MeshPrincipalEvictor, QueryDuplicityStanding, VerifiedDeviceEvictor,
+    WatcherBackend, WatcherIngress, WatcherQueryCommand, WatcherSettlement, WatcherTicket,
+    WatcherWorker, WitnessFault, WitnessSyncCoordinator,
 };
 pub use witness_actor::{WitnessActor, WitnessAnswer, WitnessSubmission};
 pub use witness_escrow::{

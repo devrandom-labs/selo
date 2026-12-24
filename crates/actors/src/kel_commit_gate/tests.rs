@@ -14,6 +14,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use bombay::actors::external::{Outcome, Service};
 use bombay::behavior::OwnedItem;
 use bombay::durable::Decision;
+use bombay::ports::outbox::OutboxDraft;
 use keri_codec::SerializedEvent;
 use mnesis::{AggregateState, Handle};
 use selo_core::{CesrFrame, ControllerAid, EventSaid, SequenceNo};
@@ -24,9 +25,9 @@ use self::kel_fixtures::{
 };
 use super::hosted_logs::sealed::Sealed;
 use super::{
-    CommitKelEvent, CommittedKelProof, HostedKelLogs, KelCommitGate, KelCommitRefusal,
-    KelCommitUncertainty, KelDecision, KelDecisionFault, KelProofRefusal, KelReadFault,
-    KelReadHandle, ProveCommittedEvent, ReadKelLog, WitnessCommitTerms,
+    CommitKelEvent, CommittedKelProof, HostedKelLogReads, HostedKelLogs, KelCommitGate,
+    KelCommitRefusal, KelCommitUncertainty, KelDecision, KelDecisionFault, KelProofRefusal,
+    KelReadFault, KelReadHandle, ProveCommittedEvent, ReadKelLog, WitnessCommitTerms,
 };
 use crate::kel_entity::{
     KelAggregateState, KelEntity, KelEventLimit, KelLedgerEvent, KelLogHealth, KelRejection,
@@ -139,7 +140,7 @@ impl ScriptedLogs {
 
 impl Sealed for ScriptedLogs {}
 
-impl HostedKelLogs for ScriptedLogs {
+impl HostedKelLogReads for ScriptedLogs {
     fn log_of(
         &self,
         subject: ControllerAid,
@@ -154,7 +155,9 @@ impl HostedKelLogs for ScriptedLogs {
             }
         })
     }
+}
 
+impl HostedKelLogs for ScriptedLogs {
     fn decide(
         &self,
         submission: SubmitKelEvent,
@@ -173,6 +176,14 @@ impl HostedKelLogs for ScriptedLogs {
                 Ok(Decision::Changed(KelAggregateState::initial()))
             }
         })
+    }
+
+    fn decide_with_outbox(
+        &self,
+        submission: SubmitKelEvent,
+        _drafts: &[OutboxDraft],
+    ) -> impl Future<Output = Result<KelDecision, KelDecisionFault>> + Send {
+        self.decide(submission)
     }
 }
 

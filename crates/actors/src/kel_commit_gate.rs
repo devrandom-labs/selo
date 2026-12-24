@@ -23,11 +23,14 @@ use keri_events::KeriEvent;
 use selo_bombay::EscrowCause;
 use selo_core::{CesrFrame, ControllerAid, InfraNodeAid, PreVerifiedEvent};
 
-pub use self::hosted_logs::{HostedKelLogs, KelDecision, KelDecisionFault, KelReadFault};
+pub use self::hosted_logs::{
+    HostedKelLogReads, HostedKelLogs, KelDecision, KelDecisionFault, KelReadFault,
+};
 pub use self::proof::CommittedKelProof;
 pub use self::read_handle::{KelProofRefusal, KelReadHandle, ProveCommittedEvent, ReadKelLog};
 use crate::kel_entity::{
-    DelegationAnchor, KelEventLimit, KelRejection, SubmitKelEvent, WitnessAdmissionPolicy,
+    DelegationAnchor, KelAggregateState, KelEventLimit, KelRejection, SubmitKelEvent,
+    WitnessAdmissionPolicy, parse_key_event,
 };
 use crate::receipt_store::ReceiptCoordinate;
 use crate::store_fault::StoreFault;
@@ -204,7 +207,7 @@ impl<Logs: HostedKelLogs> KelCommitGate<Logs> {
             witness: self.reader.witness().clone(),
             admission: self.admission,
             event_limit: self.event_limit,
-            delegation_anchor: self.delegation_anchor(&event).await?,
+            delegation_anchor: self.delegation_anchor(&log, &event).await?,
         };
         match logs.decide(submission).await? {
             Decision::Changed(decided) | Decision::NoOp(decided) => {
@@ -224,16 +227,23 @@ impl<Logs: HostedKelLogs> KelCommitGate<Logs> {
     )]
     async fn delegation_anchor(
         &self,
+        subject_log: &KelAggregateState,
         event: &PreVerifiedEvent,
     ) -> Result<Option<DelegationAnchor>, Unsettled> {
         let Some(delegator) = event.delegator().filter(|_named| awaits_delegator(event)) else {
             return Ok(None);
         };
+        let incumbent = subject_log
+            .record_at(event.sn())
+            .and_then(|recorded| parse_key_event(&recorded.frame).ok());
         self.reader
             .logs()
             .log_of(delegator.clone())
             .await?
-            .anchor_for(event)
+            .anchor_for_contest(
+                event,
+                incumbent.as_ref().map(keri_codec::ParsedCesrFrame::event),
+            )
             .map_err(|unreadable| Unsettled::Refused(KelCommitRefusal::DelegatorLog(unreadable)))
     }
 }

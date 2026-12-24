@@ -18,40 +18,55 @@ use bombay::behavior::{
     Actions, ActiveTurn, Behavior, BehaviorActed, BehaviorBase, EventLayer, InitializationTurn,
     InterpreterRequests, MessageProtocol, Never, NoBirths, OwnedItem, SendLayer, User,
 };
-use bombay::durable::{Decision, Entities};
+use bombay::durable::{Decision, Entities, ReadOnlyEntities};
 use bombay::prelude::{ActorRef, Answer, CallReply, MailAddr, ReplyHandle, StopOnShutdown};
-use bombay::remote::{MeshControl, MeshIdentity};
+use bombay::remote::{MeshControl, MeshIdentity, RevocationFloorState};
 use keri::KeyStateSnapshot;
 use mnesis_store::inbox::PolicyInbox;
 use selo_bombay::{
     DuplicityEvidence, DuplicityStanding, WatcherRefusal, controller_mesh_principal,
+    device_principal,
 };
 use selo_core::{CesrFrame, ControllerAid, InfraNodeAid, SequenceNo};
 use selo_verify::ServedFrameSlot;
 
 use crate::backend_call::asked;
 use crate::cbor::KelCborCodec;
+use crate::device_mailbox::ResolveDeviceController;
 use crate::duplicity_entity::{
     DuplicityAggregateId, DuplicityEntity, DuplicityRejection, RecordVerifiedDuplicity,
 };
+use crate::mailbox_delivery::MailboxOwnerRefusal;
+use crate::registrar::RecordDeviceWithdrawal;
 use crate::store_fault::StoreFault;
 
 /// Answer to [`WatcherIngress::query_standing`].
 pub type DuplicityStandingAnswer = Result<DuplicityStanding, WatcherRefusal>;
 
-/// Evict an equivocating controller's sessions and cached routes from the mesh.
+/// Permanently evict an equivocating controller's sessions and cached routes from the mesh
+/// via Bombay's [`MeshControl::evict_principal_permanently`] (`AuthorityFloor::Revoked`).
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct EvictController {
     /// Controller proven duplicitous.
     pub controller: ControllerAid,
-    /// Minimum authority revision fenced on eviction.
-    pub min_authority_revision: u64,
 }
 
 impl OwnedItem for EvictController {
-    type Accepted = ();
+    type Accepted = RevocationFloorState;
     type Rejection = StoreFault;
     type Prerequisite = Never;
+}
+
+/// Typed outcome of permanent mesh principal eviction after duplicity conviction.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum EvictionOutcome {
+    /// Eviction executed cleanly; `floor_state` reports whether the revocation table saturated.
+    Confirmed {
+        /// Saturation state of Bombay's revocation floor table after this permanent eviction.
+        floor_state: RevocationFloorState,
+    },
+    /// Eviction failed or was uncertain and must be retried or escalated.
+    Failed,
 }
 
 /// Evicts duplicitous controllers through Bombay's runtime [`MeshControl`].
@@ -96,10 +111,93 @@ impl<Id: MeshIdentity + 'static> Service<EvictController, StoreFault> for MeshPr
                 };
             }
         };
-        let _report = evictor
-            .control
-            .evict_principal(principal, operation.min_authority_revision)
-            .await;
+        let report = evictor.control.evict_principal_permanently(principal).await;
+        Outcome::Completed(report.floor_state)
+    }
+}
+
+/// Delegator-verified device eviction sink for meshed registrars (`B1`).
+///
+/// Resolves `operation.device`'s true controlling root via `controllers` and invokes
+/// [`MeshControl::evict_principal_permanently`] **only** when the resolved owner equals
+/// `operation.controller`. Cross-controller `/end/role/cut` attempts targeting another
+/// controller's device (or an unknown device) are ignored without eviction, failing closed
+/// against cross-controller permanent-revocation denial of service.
+pub struct VerifiedDeviceEvictor<Id: MeshIdentity, Controllers> {
+    control: MeshControl<Id>,
+    controllers: Controllers,
+}
+
+impl<Id: MeshIdentity, Controllers: Clone> Clone for VerifiedDeviceEvictor<Id, Controllers> {
+    fn clone(&self) -> Self {
+        Self {
+            control: self.control.clone(),
+            controllers: self.controllers.clone(),
+        }
+    }
+}
+
+impl<Id: MeshIdentity, Controllers> VerifiedDeviceEvictor<Id, Controllers> {
+    /// Construct a delegator-verified device evictor backed by `control` and `controllers`.
+    #[must_use]
+    pub const fn new(control: MeshControl<Id>, controllers: Controllers) -> Self {
+        Self {
+            control,
+            controllers,
+        }
+    }
+}
+
+impl<Id, Controllers> Service<RecordDeviceWithdrawal, StoreFault>
+    for VerifiedDeviceEvictor<Id, Controllers>
+where
+    Id: MeshIdentity + 'static,
+    Controllers: Service<ResolveDeviceController, StoreFault> + Clone + 'static,
+{
+    type Runner = Self;
+
+    fn prepare(&mut self) -> Self {
+        self.clone()
+    }
+
+    async fn run(
+        mut evictor: Self,
+        operation: RecordDeviceWithdrawal,
+    ) -> Outcome<RecordDeviceWithdrawal, StoreFault> {
+        let lookup = ResolveDeviceController {
+            device: operation.device.clone(),
+        };
+        let owner = match asked(&mut evictor.controllers, lookup).await {
+            Outcome::Completed(owner) => owner,
+            Outcome::Rejected {
+                reason: MailboxOwnerRefusal::UnknownDevice,
+                ..
+            } => return Outcome::Completed(()),
+            Outcome::Rejected {
+                reason: MailboxOwnerRefusal::Unavailable(fault),
+                ..
+            }
+            | Outcome::Uncertain { reason: fault, .. } => {
+                return Outcome::Rejected {
+                    operation,
+                    reason: fault,
+                };
+            }
+        };
+        if owner != operation.controller {
+            // Cross-controller cut attempt: never evict another controller's device.
+            return Outcome::Completed(());
+        }
+        let principal = match device_principal(&operation.device) {
+            Ok(principal) => principal,
+            Err(err) => {
+                return Outcome::Rejected {
+                    operation,
+                    reason: StoreFault::new(err),
+                };
+            }
+        };
+        let _report = evictor.control.evict_principal_permanently(principal).await;
         Outcome::Completed(())
     }
 }
@@ -161,12 +259,12 @@ pub enum FrameComparisonVerdict {
     /// One or both witnesses served a forged/corrupt frame; controller is NOT evicted.
     WitnessFaulted(WitnessFault),
     /// Both frames are controller-signed and conflicting; committed to [`DuplicityEntity`] and
-    /// evicted via [`EvictController`].
+    /// permanently evicted via [`EvictController`].
     ControllerDuplicitous {
         /// Durable duplicity evidence recorded.
         evidence: Box<DuplicityEvidence>,
-        /// Whether mesh principal eviction completed cleanly.
-        eviction_confirmed: bool,
+        /// Typed outcome of permanent mesh eviction (`AuthorityFloor::Revoked`).
+        eviction: EvictionOutcome,
     },
     /// A delegated rotation contest needs delegator chain evidence before adjudicating.
     DelegationEvidenceRequired,
@@ -247,29 +345,20 @@ where
                         )),
                     };
                 };
-                let Some(min_authority_revision) = u64::try_from(evidence.sn.value())
-                    .ok()
-                    .and_then(|sn| sn.checked_add(1))
-                else {
-                    return Outcome::Rejected {
-                        operation,
-                        reason: StoreFault::new(std::io::Error::other(
-                            "duplicity sequence number exceeds eviction authority revision range",
-                        )),
-                    };
-                };
-                let eviction = asked(
+                let eviction = match asked(
                     &mut coordinator.evictor,
                     EvictController {
                         controller: operation.subject,
-                        min_authority_revision,
                     },
                 )
-                .await;
-                let eviction_confirmed = matches!(eviction, Outcome::Completed(()));
+                .await
+                {
+                    Outcome::Completed(floor_state) => EvictionOutcome::Confirmed { floor_state },
+                    Outcome::Rejected { .. } | Outcome::Uncertain { .. } => EvictionOutcome::Failed,
+                };
                 Outcome::Completed(FrameComparisonVerdict::ControllerDuplicitous {
                     evidence,
-                    eviction_confirmed,
+                    eviction,
                 })
             }
             Ok(Decision::Rejected(rejection)) => classify_rejection(operation, next_sn, rejection),
@@ -382,7 +471,7 @@ pub struct WatcherBackend<Store>
 where
     Store: PolicyInbox + 'static,
 {
-    duplicity: Entities<DuplicityEntity, Store, KelCborCodec>,
+    duplicity: ReadOnlyEntities<DuplicityEntity, Store, KelCborCodec>,
 }
 
 impl<Store: PolicyInbox + 'static> Clone for WatcherBackend<Store> {
@@ -394,9 +483,9 @@ impl<Store: PolicyInbox + 'static> Clone for WatcherBackend<Store> {
 }
 
 impl<Store: PolicyInbox + 'static> WatcherBackend<Store> {
-    /// Serve watcher queries from `duplicity`.
+    /// Serve watcher queries from read-only `duplicity` entities.
     #[must_use]
-    pub const fn new(duplicity: Entities<DuplicityEntity, Store, KelCborCodec>) -> Self {
+    pub const fn new(duplicity: ReadOnlyEntities<DuplicityEntity, Store, KelCborCodec>) -> Self {
         Self { duplicity }
     }
 }

@@ -304,6 +304,7 @@ fn keripy_keri20_rotation_declaring_an_inception_only_trait_is_rejected() {
 }
 
 #[test]
+#[cfg_attr(miri, ignore)]
 fn post_quantum_controllers_verify_under_both_protocol_versions() -> TestOutcome {
     for algorithm in POST_QUANTUM_ALGORITHMS {
         for revision in [&KERI_1_0, &KERI_2_00] {
@@ -317,6 +318,7 @@ fn post_quantum_controllers_verify_under_both_protocol_versions() -> TestOutcome
 }
 
 #[test]
+#[cfg_attr(miri, ignore)]
 fn post_quantum_event_signed_by_an_impostor_key_is_rejected() -> TestOutcome {
     for algorithm in POST_QUANTUM_ALGORITHMS {
         let honest = four_event_kel(algorithm, &KERI_2_00, sign_frame)?;
@@ -352,6 +354,7 @@ fn post_quantum_event_signed_by_an_impostor_key_is_rejected() -> TestOutcome {
 }
 
 #[test]
+#[cfg_attr(miri, ignore)]
 fn largest_slh_dsa_signature_fits_one_inception_frame() -> TestOutcome {
     let algorithm = SignatureAlgorithm::SlhDsa(SlhDsaParameterSet::Shake256s);
     let current = controller_key(algorithm, 0x11)?;
@@ -374,6 +377,7 @@ fn largest_slh_dsa_signature_fits_one_inception_frame() -> TestOutcome {
 }
 
 #[test]
+#[cfg_attr(miri, ignore)]
 fn multi_event_logs_in_genus_2_frames_verify_under_the_genus_2_policy() -> TestOutcome {
     let algorithms = [SignatureAlgorithm::Ed25519]
         .into_iter()
@@ -389,6 +393,7 @@ fn multi_event_logs_in_genus_2_frames_verify_under_the_genus_2_policy() -> TestO
 }
 
 #[test]
+#[cfg_attr(miri, ignore)]
 fn post_quantum_genus_2_frames_fail_closed_under_the_genus_1_policy() -> TestOutcome {
     for algorithm in POST_QUANTUM_ALGORITHMS {
         let kel = four_event_kel(algorithm, &KERI_2_00, sign_genus_2)?;
@@ -415,6 +420,7 @@ fn post_quantum_genus_2_frames_fail_closed_under_the_genus_1_policy() -> TestOut
 }
 
 #[test]
+#[cfg_attr(miri, ignore)]
 fn post_quantum_signature_with_one_flipped_bit_is_rejected() -> TestOutcome {
     for algorithm in POST_QUANTUM_ALGORITHMS {
         for framing in [GENUS_1_FRAMING, GENUS_2_FRAMING] {
@@ -439,6 +445,7 @@ fn post_quantum_signature_with_one_flipped_bit_is_rejected() -> TestOutcome {
 }
 
 #[test]
+#[cfg_attr(miri, ignore)]
 fn post_quantum_rotation_exposing_an_uncommitted_key_is_rejected() -> TestOutcome {
     for algorithm in POST_QUANTUM_ALGORITHMS {
         for framing in [GENUS_1_FRAMING, GENUS_2_FRAMING] {

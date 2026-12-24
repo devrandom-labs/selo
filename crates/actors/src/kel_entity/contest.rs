@@ -1,6 +1,6 @@
 //! The decision on an event that contests a sequence number the log already holds.
 
-use keri::{DelegationError, KeyStateSnapshot, SameSnVerdict, StructuralError};
+use keri::{DelegationContest, DelegationError, KeyStateSnapshot, SameSnVerdict, StructuralError};
 use keri_events::KeriEvent;
 use selo_bombay::EscrowCause;
 use selo_core::PreVerifiedEvent;
@@ -8,8 +8,46 @@ use selo_verify::{VerificationPolicy, Verifier};
 
 use super::SubmitKelEvent;
 use super::decision::{LogStanding, admit_after};
+use super::delegation::DelegationAnchor;
 use super::log_state::{KelAggregateState, recorded_event};
 use super::rejection::KelRejection;
+
+/// Build verified [`DelegationContest`] evidence when a delegated rotation contests a
+/// committed delegated rotation and the delegator's log anchors both events.
+fn delegation_contest<'a>(
+    event: &PreVerifiedEvent,
+    committed: &KeriEvent<'_>,
+    anchor: Option<&'a DelegationAnchor>,
+) -> Option<DelegationContest<'a>> {
+    if !matches!(
+        (event.frame().event(), committed),
+        (
+            KeriEvent::DelegatedRotation(_),
+            KeriEvent::DelegatedRotation(_)
+        )
+    ) {
+        return None;
+    }
+    let anchor = anchor?;
+    let named_delegator = event.delegator()?;
+    let delegator_view = anchor.delegator.view();
+    if delegator_view.prefix() != named_delegator.as_identifier() {
+        return None;
+    }
+    let challenger_seal = anchor.delegating_event.event();
+    let incumbent_seal = anchor.incumbent_delegating_event.as_ref()?.event();
+    if challenger_seal
+        .anchor_position(event.frame().event())
+        .is_none()
+        || incumbent_seal.anchor_position(committed).is_none()
+    {
+        return None;
+    }
+    Some(DelegationContest {
+        incumbent: incumbent_seal,
+        challenger: challenger_seal,
+    })
+}
 
 /// Decide `event`, whose sequence number the log already holds an event at.
 ///
@@ -31,9 +69,15 @@ pub(super) fn decide_contest(
         return Ok(LogStanding::AlreadyCommitted);
     }
     let committed = recorded_event(recorded)?;
+    let contest = delegation_contest(
+        event,
+        committed.event(),
+        submission.delegation_anchor.as_ref(),
+    );
+    let contests = contest.as_slice();
     let verdict = current
         .view()
-        .judge_same_sn(event.frame().event(), committed.event(), &[])
+        .judge_same_sn(event.frame().event(), committed.event(), contests)
         .map_err(KelRejection::Contest)?;
     match verdict {
         SameSnVerdict::Duplicate => Ok(LogStanding::AlreadyCommitted),

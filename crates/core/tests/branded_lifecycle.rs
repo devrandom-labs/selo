@@ -222,10 +222,10 @@ fn a_finalized_rotation_reports_the_coordinate_the_log_committed() -> TestOutcom
 #[test]
 fn an_interaction_reports_the_coordinate_of_the_event_it_signed() -> TestOutcome {
     let custody = SoftwareCustody::from_seed(KeyAlgorithm::Ed25519, seed_from_byte(65)?)?;
-    let incepted = incept(&custody, &InceptionConfig::from_custody(&custody)?)?;
+    let mut incepted = incept(&custody, &InceptionConfig::from_custody(&custody)?)?;
     let kel = verifier().verify_kel_stream(incepted.inception_frame.as_bytes())?;
 
-    let anchored = interact(&incepted.controller, &custody, &kel, Vec::new())?;
+    let anchored = interact(&mut incepted.controller, &custody, &kel, Vec::new())?;
 
     let (message, rest) = EventMessage::parse_with_genus(
         anchored.interaction_frame.as_bytes(),

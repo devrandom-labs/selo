@@ -61,7 +61,7 @@ fn observe_kel_enforces_monotonic_non_establishment_advances_and_rejects_stale_o
     assert_eq!(ctrl.committed_sn(), SequenceNo::new(0));
 
     // Advance by one interaction.
-    let ixn1 = interact(&ctrl, &custody, &kel0, Vec::new())?;
+    let ixn1 = interact(&mut ctrl, &custody, &kel0, Vec::new())?;
     stream.extend_from_slice(ixn1.interaction_frame.as_bytes());
     let kel1 = verifier().verify_kel_stream(&stream)?;
     ctrl.observe_kel(&kel1)?;
@@ -213,7 +213,7 @@ fn finalize_rejects_superseded_or_stale_kel_and_rehydrate_validates_last_promote
     ));
 
     // Rehydrate rejects LastPromotedRotation pointing to an ixn/non-rotation sn.
-    let ixn3 = interact(&ctrl, &custody, &kel2, Vec::new())?;
+    let ixn3 = interact(&mut ctrl, &custody, &kel2, Vec::new())?;
     stream.extend_from_slice(ixn3.interaction_frame.as_bytes());
     let kel3 = verifier().verify_kel_stream(&stream)?;
     let bogus_lp = LastPromotedRotation::new(
@@ -277,16 +277,16 @@ fn interact_and_prepare_validate_active_signer_key_and_kel_head() -> TestOutcome
 
     // Wrong signer key rejected by interact.
     assert!(matches!(
-        interact(&ctrl, &other_signer, &kel0, Vec::new()),
+        interact(&mut ctrl, &other_signer, &kel0, Vec::new()),
         Err(ControllerError::SignerKeyNotActive)
     ));
 
     // Advance KEL to sn=1 without observing on ctrl -> interact and prepare reject stale head.
-    let ixn1 = interact(&ctrl, &custody, &kel0, Vec::new())?;
+    let ixn1 = interact(&mut ctrl, &custody, &kel0, Vec::new())?;
     stream.extend_from_slice(ixn1.interaction_frame.as_bytes());
     let kel1 = verifier().verify_kel_stream(&stream)?;
     assert!(matches!(
-        interact(&ctrl, &custody, &kel1, Vec::new()),
+        interact(&mut ctrl, &custody, &kel1, Vec::new()),
         Err(ControllerError::StaleKelHead {
             expected_sn,
             actual_sn
@@ -673,6 +673,9 @@ fn sign_staged_promote_and_abandon_enforce_commitments_and_aid_binding() -> Test
             command_id: cmd,
             aid: &other_icp.aid,
             promotion_ticket: staged.promotion_ticket(),
+            justification: selo_core::AbandonJustification::SupersededInKel {
+                committed_event_said: other_icp.inception_said.clone(),
+            },
         }),
         Err(CustodyError::AidMismatch)
     ));
@@ -1195,14 +1198,40 @@ fn prepare_rotation_invalid_plan_and_mismatch_never_wedge_custody() -> TestOutco
 }
 
 #[test]
-fn abandon_orphaned_rotation_recovers_staged_custody_and_refuses_committed_kel() -> TestOutcome {
+fn abandon_orphaned_rotation_recovers_unsigned_staged_custody() -> TestOutcome {
     let mut custody = SoftwareCustody::from_seed(KeyAlgorithm::Ed25519, seed_from_byte(85)?)?;
     let icp = incept(&custody, &InceptionConfig::from_custody(&custody)?)?;
     let stream = icp.inception_frame.as_bytes().to_vec();
     let ctrl = icp.controller;
     let kel0 = verifier().verify_kel_stream(&stream)?;
 
-    // Simulate pre-persist crash: prepare into a transient controller that gets dropped.
+    let unsigned_cmd = cmd_from_byte(84)?;
+    let _staged = custody.stage_rotation(&StageRotationOrder {
+        command_id: unsigned_cmd,
+        aid: ctrl.aid(),
+        prior_said: ctrl.latest_said(),
+        next_sn: SequenceNo::new(1),
+        next_key_algorithm: KeyAlgorithm::Ed25519,
+    })?;
+    let unsigned_target = custody
+        .staged_abandon_target()
+        .ok_or("expected unsigned staged target")?;
+    assert_eq!(unsigned_target.command_id(), unsigned_cmd);
+    let receipt = abandon_orphaned_rotation(&ctrl, &mut custody, &kel0, &unsigned_target)?;
+    assert_eq!(receipt, AbandonReceipt::Abandoned);
+    assert_eq!(custody.phase(), CustodyPhase::Idle);
+    assert_eq!(custody.staged_abandon_target(), None);
+    Ok(())
+}
+
+#[test]
+fn abandon_orphaned_rotation_refuses_signed_or_committed_kel() -> TestOutcome {
+    let mut custody = SoftwareCustody::from_seed(KeyAlgorithm::Ed25519, seed_from_byte(85)?)?;
+    let icp = incept(&custody, &InceptionConfig::from_custody(&custody)?)?;
+    let stream = icp.inception_frame.as_bytes().to_vec();
+    let ctrl = icp.controller;
+    let kel0 = verifier().verify_kel_stream(&stream)?;
+
     let mut transient_ctrl = ctrl.clone();
     let cmd = cmd_from_byte(86)?;
     let pending = prepare_rotation(
@@ -1218,16 +1247,6 @@ fn abandon_orphaned_rotation_recovers_staged_custody_and_refuses_committed_kel()
     assert_eq!(target.aid(), ctrl.aid());
     assert_eq!(target.next_sn(), SequenceNo::new(1));
 
-    // Refuses when KEL already committed sn=1.
-    let mut committed_stream = stream;
-    committed_stream.extend_from_slice(pending.rotation_frame().as_bytes());
-    let kel1 = verifier().verify_kel_stream(&committed_stream)?;
-    let committed_ab = abandon_orphaned_rotation(&ctrl, &mut custody, &kel1, &target);
-    assert!(matches!(
-        committed_ab,
-        Err(ControllerError::RotationAlreadyCommitted)
-    ));
-
     // Refuses when controller actually has a PendingRotation (must use `abandon_rotation`).
     let pending_ab = abandon_orphaned_rotation(&transient_ctrl, &mut custody, &kel0, &target);
     assert!(matches!(
@@ -1237,32 +1256,69 @@ fn abandon_orphaned_rotation_recovers_staged_custody_and_refuses_committed_kel()
         })
     ));
 
-    // Succeeds cleanly against fresh non-committed KEL.
-    let receipt = abandon_orphaned_rotation(&ctrl, &mut custody, &kel0, &target)?;
-    assert_eq!(receipt, AbandonReceipt::Abandoned);
-    assert_eq!(custody.phase(), CustodyPhase::Idle);
-    assert_eq!(custody.staged_abandon_target(), None);
+    // Refuses abandoning a signed slot when KEL ends at sn=0 (prevents self-equivocation).
+    assert!(matches!(
+        abandon_orphaned_rotation(&ctrl, &mut custody, &kel0, &target),
+        Err(ControllerError::Custody {
+            source: CustodyError::SignedRotationCannotBeAbandoned
+        })
+    ));
 
-    // Also verify `StagedAbandonTarget::next_sn()` reports `2` at `sn = 2` (non-1 boundary).
-    let ixn1 = interact(&ctrl, &custody, &kel0, Vec::new())?;
-    let mut ixn_stream = icp.inception_frame.as_bytes().to_vec();
+    // F2: Refuses abandoning an orphaned signed slot when KEL already committed that exact
+    // rotation (must NOT wipe active g + 1 key from custody; caller finalizes instead).
+    let mut committed_stream = stream;
+    committed_stream.extend_from_slice(pending.rotation_frame().as_bytes());
+    let kel1 = verifier().verify_kel_stream(&committed_stream)?;
+    assert_eq!(target.signed_rotation_said(), Some(pending.rotation_said()));
+    assert!(matches!(
+        abandon_orphaned_rotation(&ctrl, &mut custody, &kel1, &target),
+        Err(ControllerError::RotationAlreadyCommitted)
+    ));
+    let self_committed_order = selo_core::AbandonOrder {
+        command_id: cmd,
+        aid: ctrl.aid(),
+        promotion_ticket: target.promotion_ticket(),
+        justification: selo_core::AbandonJustification::SupersededInKel {
+            committed_event_said: pending.rotation_said().clone(),
+        },
+    };
+    assert!(matches!(
+        custody.abandon_rotation(&self_committed_order),
+        Err(CustodyError::SignedRotationCannotBeAbandoned)
+    ));
+
+    // Confirm signed slot still recovers cleanly via finalize_rotation!
+    let fin = finalize_rotation(&mut transient_ctrl, &mut custody, &kel1, cmd)?;
+    assert_eq!(fin.active_generation, 1);
+    let _ = ctrl.latest_said();
+    Ok(())
+}
+
+#[test]
+fn abandon_orphaned_rotation_unsigned_stage_tracks_sn2_after_interaction() -> TestOutcome {
+    let mut custody2 = SoftwareCustody::from_seed(KeyAlgorithm::Ed25519, seed_from_byte(88)?)?;
+    let icp2 = incept(&custody2, &InceptionConfig::from_custody(&custody2)?)?;
+    let mut ctrl2 = icp2.controller;
+    let kel2_0 = verifier().verify_kel_stream(icp2.inception_frame.as_bytes())?;
+    let ixn1 = interact(&mut ctrl2, &custody2, &kel2_0, Vec::new())?;
+    let mut ixn_stream = icp2.inception_frame.as_bytes().to_vec();
     ixn_stream.extend_from_slice(ixn1.interaction_frame.as_bytes());
     let kel_ixn = verifier().verify_kel_stream(&ixn_stream)?;
-    let mut ctrl_sn1 = ctrl;
-    ctrl_sn1.observe_kel(&kel_ixn)?;
-    let mut transient_sn1 = ctrl_sn1.clone();
+    ctrl2.observe_kel(&kel_ixn)?;
     let cmd_sn2 = cmd_from_byte(87)?;
-    let _ = prepare_rotation(
-        &mut transient_sn1,
-        &mut custody,
-        &kel_ixn,
-        &RotationPlan::new(cmd_sn2, KeyAlgorithm::Ed25519),
-    )?;
-    let target_sn2 = custody
+    let _staged_sn2 = custody2.stage_rotation(&StageRotationOrder {
+        command_id: cmd_sn2,
+        aid: ctrl2.aid(),
+        prior_said: ctrl2.latest_said(),
+        next_sn: SequenceNo::new(2),
+        next_key_algorithm: KeyAlgorithm::Ed25519,
+    })?;
+    let target_sn2 = custody2
         .staged_abandon_target()
         .ok_or("expected sn=2 staged target")?;
     assert_eq!(target_sn2.next_sn(), SequenceNo::new(2));
-    let _ = abandon_orphaned_rotation(&ctrl_sn1, &mut custody, &kel_ixn, &target_sn2)?;
+    let receipt = abandon_orphaned_rotation(&ctrl2, &mut custody2, &kel_ixn, &target_sn2)?;
+    assert_eq!(receipt, AbandonReceipt::Abandoned);
     Ok(())
 }
 
@@ -1274,7 +1330,8 @@ fn checkpoint_resume_validates_promoted_abandoned_and_cross_field_invariants() -
     let mut ctrl = icp.controller.clone();
     let kel0 = verifier().verify_kel_stream(&stream)?;
 
-    // Complete one rotation so `last_promoted` is populated, then abandon one so `last_abandoned` is populated.
+    // Complete one rotation so `last_promoted` is populated, then abandon an unsigned staged
+    // slot so `last_abandoned` is populated.
     let cmd1 = cmd_from_byte(91)?;
     let p1 = prepare_rotation(
         &mut ctrl,
@@ -1287,13 +1344,19 @@ fn checkpoint_resume_validates_promoted_abandoned_and_cross_field_invariants() -
     finalize_rotation(&mut ctrl, &mut custody, &kel1, cmd1)?;
 
     let cmd2 = cmd_from_byte(92)?;
-    let _p2 = prepare_rotation(
-        &mut ctrl,
-        &mut custody,
-        &kel1,
-        &RotationPlan::new(cmd2, KeyAlgorithm::Ed25519),
-    )?;
-    let _ = selo_core::abandon_rotation(&mut ctrl, &mut custody, &kel1, cmd2)?;
+    let staged2 = custody.stage_rotation(&StageRotationOrder {
+        command_id: cmd2,
+        aid: ctrl.aid(),
+        prior_said: ctrl.latest_said(),
+        next_sn: SequenceNo::new(2),
+        next_key_algorithm: KeyAlgorithm::Ed25519,
+    })?;
+    let _ = custody.abandon_rotation(&AbandonOrder {
+        command_id: cmd2,
+        aid: ctrl.aid(),
+        promotion_ticket: staged2.promotion_ticket(),
+        justification: selo_core::AbandonJustification::UnsignedStagedSlot,
+    })?;
 
     let valid_cp = custody.checkpoint();
     assert!(SoftwareCustody::resume(seed_from_byte(90)?, &valid_cp).is_ok());
@@ -1342,19 +1405,24 @@ fn assert_tampered_tickets_fail_closed(valid_cp_val: &serde_json::Value) -> Test
 
 fn assert_cross_gen_and_command_collisions_fail_closed(
     genesis_ctrl: &ControllerLedger,
-    kel0: &selo_verify::VerifiedKel,
+    _kel0: &selo_verify::VerifiedKel,
     cmd1: RotationCommandId,
     valid_cp_val: &serde_json::Value,
 ) -> TestOutcome {
     let mut alt_custody = SoftwareCustody::from_seed(KeyAlgorithm::Ed25519, seed_from_byte(90)?)?;
-    let mut alt_ctrl = genesis_ctrl.clone();
-    let _ = prepare_rotation(
-        &mut alt_ctrl,
-        &mut alt_custody,
-        kel0,
-        &RotationPlan::new(cmd1, KeyAlgorithm::Ed25519),
-    )?;
-    let _ = selo_core::abandon_rotation(&mut alt_ctrl, &mut alt_custody, kel0, cmd1)?;
+    let staged1 = alt_custody.stage_rotation(&StageRotationOrder {
+        command_id: cmd1,
+        aid: genesis_ctrl.aid(),
+        prior_said: genesis_ctrl.latest_said(),
+        next_sn: SequenceNo::new(1),
+        next_key_algorithm: KeyAlgorithm::Ed25519,
+    })?;
+    let _ = alt_custody.abandon_rotation(&AbandonOrder {
+        command_id: cmd1,
+        aid: genesis_ctrl.aid(),
+        promotion_ticket: staged1.promotion_ticket(),
+        justification: selo_core::AbandonJustification::UnsignedStagedSlot,
+    })?;
     let alt_cp_val = serde_json::to_value(alt_custody.checkpoint())?;
 
     let mut collide_prom_ab = valid_cp_val.clone();
@@ -1366,15 +1434,20 @@ fn assert_cross_gen_and_command_collisions_fail_closed(
     ));
 
     let mut alt_custody2 = SoftwareCustody::from_seed(KeyAlgorithm::Ed25519, seed_from_byte(90)?)?;
-    let mut alt_ctrl2 = genesis_ctrl.clone();
     let cmd_ab0 = cmd_from_byte(93)?;
-    let _ = prepare_rotation(
-        &mut alt_ctrl2,
-        &mut alt_custody2,
-        kel0,
-        &RotationPlan::new(cmd_ab0, KeyAlgorithm::Ed25519),
-    )?;
-    let _ = selo_core::abandon_rotation(&mut alt_ctrl2, &mut alt_custody2, kel0, cmd_ab0)?;
+    let staged_ab0 = alt_custody2.stage_rotation(&StageRotationOrder {
+        command_id: cmd_ab0,
+        aid: genesis_ctrl.aid(),
+        prior_said: genesis_ctrl.latest_said(),
+        next_sn: SequenceNo::new(1),
+        next_key_algorithm: KeyAlgorithm::Ed25519,
+    })?;
+    let _ = alt_custody2.abandon_rotation(&AbandonOrder {
+        command_id: cmd_ab0,
+        aid: genesis_ctrl.aid(),
+        promotion_ticket: staged_ab0.promotion_ticket(),
+        justification: selo_core::AbandonJustification::UnsignedStagedSlot,
+    })?;
     let ab0_val = serde_json::to_value(alt_custody2.checkpoint())?;
     let mut carry_ab0 = valid_cp_val.clone();
     carry_ab0["last_abandoned"] = ab0_val["last_abandoned"].clone();
@@ -1508,9 +1581,9 @@ fn interact_rejects_unsatisfied_multisig_threshold() -> TestOutcome {
     let sig_group = ControllerIdxSigs::from_indexed_signatures(&[first_sig, second_sig])?;
     let frame = icp_ser.frame_v1(&sig_group, None)?;
     let kel = verifier().verify_kel_stream(&frame)?;
-    let ctrl = ControllerLedger::rehydrate(&kel, None, None)?;
+    let mut ctrl = ControllerLedger::rehydrate(&kel, None, None)?;
 
-    let res = interact(&ctrl, &kp1, &kel, Vec::new());
+    let res = interact(&mut ctrl, &kp1, &kel, Vec::new());
     assert!(matches!(
         res,
         Err(ControllerError::SigningThresholdUnsatisfied)

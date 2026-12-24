@@ -282,18 +282,20 @@ fn delegation_lifecycle_dip_ixn_anchor_drt_and_establishment_only_anchor() -> Te
 
     // Anchor `dip` in Root KEL via `interact`.
     let anchor_ixn1 = interact(
-        &root_ctrl,
+        &mut root_ctrl,
         &root_custody,
         &root_kel0,
         vec![del_incept.anchor_seal.clone()],
     )?;
-    // `interact` is read-only: controller has NOT optimistically mutated before KEL commit.
+    // `interact` latches `PendingInteraction` without advancing `committed_sn` before KEL commit.
     assert_eq!(root_ctrl.committed_sn(), SequenceNo::ZERO);
+    assert!(root_ctrl.pending_interaction().is_some());
     root_stream.extend_from_slice(anchor_ixn1.interaction_frame.as_bytes());
     let root_kel1 = verifier().verify_kel_stream(&root_stream)?;
     root_ctrl.observe_kel(&root_kel1)?;
     assert_eq!(root_ctrl.committed_sn(), SequenceNo::new(1));
     assert_eq!(root_ctrl.latest_said(), &anchor_ixn1.interaction_said);
+    assert_eq!(root_ctrl.pending_interaction(), None);
 
     let mut del_stream = del_incept.inception_frame.as_bytes().to_vec();
     let mut del_ctrl = del_incept.controller;
@@ -306,7 +308,7 @@ fn delegation_lifecycle_dip_ixn_anchor_drt_and_establishment_only_anchor() -> Te
     assert_eq!(del_pending.kind(), RotationKind::Delegated);
 
     let anchor_ixn2 = interact(
-        &root_ctrl,
+        &mut root_ctrl,
         &root_custody,
         &root_kel1,
         vec![del_pending.anchor_seal()],
@@ -337,7 +339,7 @@ fn delegation_lifecycle_dip_ixn_anchor_drt_and_establishment_only_anchor() -> Te
     )?;
 
     let ixn_res = interact(
-        &eo_ctrl,
+        &mut eo_ctrl,
         &eo_custody,
         &eo_kel0,
         vec![child_incept.anchor_seal.clone()],
@@ -608,11 +610,12 @@ fn custody_refuses_arbitrary_payload_signing_and_unsigned_promotion() -> TestOut
     });
     assert!(matches!(prom_res, Err(CustodyError::RotationNotSigned)));
 
-    // Clean abandon returns custody to Idle.
+    // Clean abandon of an unsigned staged slot returns custody to Idle.
     let ab = custody.abandon_rotation(&AbandonOrder {
         command_id: cmd,
         aid: &icp.aid,
         promotion_ticket: staged.promotion_ticket(),
+        justification: selo_core::AbandonJustification::UnsignedStagedSlot,
     })?;
     assert_eq!(ab, AbandonReceipt::Abandoned);
     assert_eq!(custody.phase(), CustodyPhase::Idle);

@@ -70,9 +70,12 @@ impl Argon2Params {
         let mem_ok = (MIN_ARGON2_MEMORY_KIB..=MAX_ARGON2_MEMORY_KIB).contains(&memory_kib);
         let iter_ok = (MIN_ARGON2_ITERATIONS..=MAX_ARGON2_ITERATIONS).contains(&iterations);
         let par_ok = (MIN_ARGON2_PARALLELISM..=MAX_ARGON2_PARALLELISM).contains(&parallelism);
-        let lanes_ok = memory_kib >= parallelism.saturating_mul(8);
-        let work_ok = u64::from(memory_kib).saturating_mul(u64::from(iterations))
-            <= MAX_ARGON2_WORK_FACTOR_KIB_ITERS;
+        let lanes_ok = parallelism
+            .checked_mul(8)
+            .is_some_and(|min_mem| memory_kib >= min_mem);
+        let work_ok = u64::from(memory_kib)
+            .checked_mul(u64::from(iterations))
+            .is_some_and(|work| work <= MAX_ARGON2_WORK_FACTOR_KIB_ITERS);
 
         if !mem_ok || !iter_ok || !par_ok || !lanes_ok || !work_ok {
             return Err(RecoveryError::InvalidArgon2Params);

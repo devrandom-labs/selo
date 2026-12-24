@@ -1,47 +1,58 @@
-//! CLI entry point for `selo-node --role witness|registrar|relay|watcher|router|all`.
+//! CLI entry point for `selo-node` (`HLD §8.4`).
 
-use std::env;
-use std::path::PathBuf;
 use std::process::ExitCode;
 
-use selo_node::{NodeStorageLayout, parse_roles};
+use selo_node::{
+    CliAction, action_from_matches, build_cli_command, run_daemon, validate_daemon_config,
+};
 
 fn main() -> ExitCode {
-    let mut args = env::args().skip(1);
-    let mut role_spec: Option<String> = None;
-    let mut data_dir: Option<PathBuf> = None;
-    while let Some(arg) = args.next() {
-        match arg.as_str() {
-            "--role" => role_spec = args.next(),
-            "--data-dir" => data_dir = args.next().map(PathBuf::from),
-            _ => {}
-        }
-    }
-
-    let Some(spec) = role_spec else {
-        eprintln!(
-            "usage: selo-node --role witness|registrar|relay|watcher|router|all [--data-dir <path>]"
-        );
-        return ExitCode::from(2);
-    };
-
-    match parse_roles(&spec) {
-        Ok(roles) => {
-            if let Some(root) = data_dir {
-                let layout = NodeStorageLayout::under(root);
-                println!(
-                    "selo-node configured roles={roles:?} events={} side_tables={}",
-                    layout.events_dir().display(),
-                    layout.side_tables_dir().display()
-                );
-            } else {
-                println!("selo-node configured roles={roles:?}");
-            }
-            ExitCode::SUCCESS
-        }
+    let matches = build_cli_command().get_matches();
+    let action = match action_from_matches(&matches) {
+        Ok(action) => action,
         Err(error) => {
             eprintln!("selo-node configuration error: {error}");
-            ExitCode::from(2)
+            return ExitCode::from(2);
+        }
+    };
+
+    match action {
+        CliAction::CheckConfig(config) => match validate_daemon_config(&config) {
+            Ok(summary) => {
+                println!(
+                    "selo-node config ok aid={} roles={} trusted_roots={}",
+                    summary.aid.to_qb64(),
+                    summary.profile.label(),
+                    summary.trusted_root_count
+                );
+                ExitCode::SUCCESS
+            }
+            Err(error) => {
+                eprintln!("selo-node config check failed: {error}");
+                ExitCode::from(2)
+            }
+        },
+        CliAction::RunDaemon(config) => run_runtime(*config),
+    }
+}
+
+fn run_runtime(config: selo_node::DaemonCliConfig) -> ExitCode {
+    let runtime = match tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .build()
+    {
+        Ok(rt) => rt,
+        Err(error) => {
+            eprintln!("selo-node runtime startup failed: {error}");
+            return ExitCode::FAILURE;
+        }
+    };
+
+    match runtime.block_on(run_daemon(config)) {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(error) => {
+            eprintln!("selo-node daemon exited with error: {error}");
+            ExitCode::FAILURE
         }
     }
 }

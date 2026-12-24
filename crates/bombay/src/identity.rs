@@ -11,8 +11,8 @@ use bombay::ports::identity::{
     DelegationGrant, DelegationLimits, DeploymentId, DiscoveryEpoch, EvidenceClaims,
     ForwardingLimits, ForwardingRefusal, GrantRefusal, IdentityAssurance, IdentityPort,
     InvalidEvidence, NodeAid, PrincipalAid, ProofEvidence, ProofSubject, ProtectionInput,
-    RequestBinding, TenantId, TopicAuthorityRequest, TopicName, TopicPublicationBinding,
-    VerificationEpoch, VerificationFailure, VerificationInput,
+    ProtocolName, RequestBinding, TenantId, TopicAuthorityRequest, TopicName,
+    TopicPublicationBinding, VerificationEpoch, VerificationFailure, VerificationInput,
 };
 use bombay::remote::{MeshIdentity, Network, OwnedResponderAuthority, json};
 use cesr::crypto::verify;
@@ -276,6 +276,7 @@ where
             })?;
             let sig_slice = [siger.clone()];
             let _verified = verifier.verify(transcript, &sig_slice).map_err(|source| {
+                self.directory.on_signature_mismatch(aid);
                 invalid_proof(SeloIdentityError::ThresholdVerification { source })
             })?;
             Ok(())
@@ -606,17 +607,17 @@ where
         &self.node_aid
     }
 
-    fn grant_issuer(&self, target: &NodeAid) -> PrincipalAid {
+    fn grant_issuer(&self, target: &NodeAid, protocol: &ProtocolName) -> PrincipalAid {
         self.provider
             .delegations
-            .grant_issuer(target)
+            .grant_issuer(target, protocol)
             .unwrap_or_else(|| self.principal())
     }
 
-    fn authority_revision(&self, target: &NodeAid) -> u64 {
+    fn authority_revision(&self, target: &NodeAid, protocol: &ProtocolName) -> u64 {
         self.provider
             .delegations
-            .authority_revision(target)
+            .authority_revision(target, protocol)
             .unwrap_or(0)
     }
 

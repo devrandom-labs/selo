@@ -463,6 +463,14 @@ impl<T> GapFreeTopicCatchUp<T> {
                 };
                 Some(resume_after_sequence)
             }
+            TopicReplayCompleteness::OversizedFrame { sequence } => {
+                let watermark = self.watermark();
+                self.phase = TopicCatchUpPhase::CatchingUpGap {
+                    watermark,
+                    resume_after_sequence: sequence,
+                };
+                Some(sequence)
+            }
         }
     }
 

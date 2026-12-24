@@ -104,6 +104,56 @@ dependencies = [
 ]
 
 [[package]]
+name = "anstream"
+version = "1.0.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "85c097ce94629611e0a15ef1078a2fe2ce3b4a0f4b44708e85eeb09dd5f188eb"
+dependencies = [
+ "anstyle",
+ "anstyle-parse",
+ "anstyle-query",
+ "anstyle-wincon",
+ "colorchoice",
+ "is_terminal_polyfill",
+ "utf8parse",
+]
+
+[[package]]
+name = "anstyle"
+version = "1.0.15"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "6c7a9e344b352bef7873e51ff425c2f90d5aa2a252db2b84289c93ff30beb3d7"
+
+[[package]]
+name = "anstyle-parse"
+version = "1.0.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "a0571a23d2188b4aae7adc1df454cc81d6232cf37674fa717ac119f6c74d0dc1"
+dependencies = [
+ "utf8parse",
+]
+
+[[package]]
+name = "anstyle-query"
+version = "1.1.6"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "76a5cf9d05ffa9c878c447b33b069605e890ebcd36d2761f86367873c2ecaa7f"
+dependencies = [
+ "windows-sys 0.61.2",
+]
+
+[[package]]
+name = "anstyle-wincon"
+version = "3.0.12"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "2c2d00c1b2d84cef823d89d4da02ad8ff1e76c969e029da990b40f16dc834221"
+dependencies = [
+ "anstyle",
+ "once_cell_polyfill",
+ "windows-sys 0.61.2",
+]
+
+[[package]]
 name = "anyhow"
 version = "1.0.105"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -478,9 +528,9 @@ dependencies = [
 
 [[package]]
 name = "bombay-macros"
-version = "0.7.0"
+version = "0.8.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "778772f97f9443ede20ecc37a448518ee6ae30a0bfe393e30c48e165f0bf3f4c"
+checksum = "03f31d2c42ba136b28ee7b25b821a2f9018c2c9d2d2fe5828647665cc06459c4"
 dependencies = [
  "proc-macro-crate",
  "proc-macro2",
@@ -490,9 +540,9 @@ dependencies = [
 
 [[package]]
 name = "bombay-rs"
-version = "0.20.0"
+version = "0.22.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "b0440156e9b21128fa5ccb905fbbd7822b3aaee68d1ddf789302190a56251397"
+checksum = "bdafbbd796df42ee37e239bd9346fc7cd9f699a515ae8ce178351aba605ad4e3"
 dependencies = [
  "axum",
  "bombay-address",
@@ -505,12 +555,13 @@ dependencies = [
  "bombay-zenoh",
  "bombay-zenoh-config",
  "bytes",
- "cesr-rs 0.12.0",
+ "cesr-rs",
  "ciborium",
  "futures-util",
  "getrandom 0.4.3",
+ "http-body",
  "json-event-parser",
- "keri-events 0.6.0",
+ "keri-events",
  "libc",
  "loom",
  "mnesis",
@@ -562,9 +613,9 @@ dependencies = [
 
 [[package]]
 name = "bombay-zenoh"
-version = "1.12.0"
+version = "1.13.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "08f0e4b6a4442af70bcbb84b6496725714a42a085922f666a6b9cc86c6f3ab9b"
+checksum = "a05c8ad781b282a45ef3c781eacf2dffb5e0eb7bacf057437c40e84c1c56b945"
 dependencies = [
  "ahash",
  "arc-swap",
@@ -613,9 +664,9 @@ dependencies = [
 
 [[package]]
 name = "bombay-zenoh-config"
-version = "1.10.5"
+version = "1.10.6"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "d9df03cd5cbc5ca73e4edd890cff9c266039f6b7eff009c85b31c75107725008"
+checksum = "cee6e798b0ffde4e27e449dae6e1f1c7bf201652265a181d635562e3f49005c2"
 dependencies = [
  "bombay-validated-struct",
  "json5",
@@ -640,9 +691,9 @@ dependencies = [
 
 [[package]]
 name = "bombay-zenoh-link"
-version = "1.11.0"
+version = "1.11.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "74390d4a3a075a732984b532086d016d6a5b47c7a2662fe88ef8a5d33a8c9460"
+checksum = "cbc977e50c43a99dd25535135cfb185d54aef949cba5f96099c837a5870169bf"
 dependencies = [
  "bombay-zenoh-config",
  "bombay-zenoh-link-commons",
@@ -679,9 +730,9 @@ dependencies = [
 
 [[package]]
 name = "bombay-zenoh-link-tls"
-version = "1.11.0"
+version = "1.11.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "df86032f8f884847decc00b9d778669755e82aee9ba721d6a576c7ef43b1dd64"
+checksum = "7bbbe5f445f559a1157b785d35905c24a1960a957efa0fbf0eadec196a4b07f5"
 dependencies = [
  "async-trait",
  "base64 0.22.1",
@@ -707,9 +758,9 @@ dependencies = [
 
 [[package]]
 name = "bombay-zenoh-plugin-trait"
-version = "1.10.5"
+version = "1.10.6"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "95271caa6b3def7d3899eae21156d6187517c8bfa60e3b1a910afa3bb8a92f5d"
+checksum = "e7b94a83d82fb980fe46e391e5bd9643cb1782d963795b22f34179214b35940a"
 dependencies = [
  "bombay-zenoh-config",
  "git-version",
@@ -725,9 +776,9 @@ dependencies = [
 
 [[package]]
 name = "bombay-zenoh-transport"
-version = "1.10.10"
+version = "1.10.11"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "40b60186d27ae0cdd434b96e66848c13a31e8cd91c469dc8763720c357399138"
+checksum = "c37095e0aa3d0bd2b8d575d75f7ff3d99cd4686205d00f9a97b87586c27207f5"
 dependencies = [
  "async-trait",
  "bombay-zenoh-config",
@@ -846,23 +897,6 @@ dependencies = [
 
 [[package]]
 name = "cesr-rs"
-version = "0.12.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "fe23b17a9ec71fac4308376fb579f9eebb632111b71c3710f2c106a97dee3237"
-dependencies = [
- "base64 0.22.1",
- "ed25519-dalek",
- "k256",
- "num-traits",
- "p256",
- "rand_core 0.6.4",
- "strum",
- "thiserror",
- "zeroize",
-]
-
-[[package]]
-name = "cesr-rs"
 version = "0.13.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "6018de1a568134f7aa2c829add63b0c814a837ec9bc8fdcd16d671f9737f061f"
@@ -896,7 +930,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "3e916c91bae490de75d02b55acf5327af89a278823b680cb911ff5828c3b5a9a"
 dependencies = [
  "bytes",
- "cesr-rs 0.13.0",
+ "cesr-rs",
  "thiserror",
 ]
 
@@ -1004,10 +1038,43 @@ dependencies = [
 ]
 
 [[package]]
+name = "clap"
+version = "4.6.7"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "aa8876b300ab35ba921adea3dfd70157a46249b33f95c9084ae5709785478946"
+dependencies = [
+ "clap_builder",
+]
+
+[[package]]
+name = "clap_builder"
+version = "4.6.7"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "ec0797fb7aeb1406c84efac526901f7ec3ead2124f946b494e72879d4b54704d"
+dependencies = [
+ "anstream",
+ "anstyle",
+ "clap_lex",
+ "strsim",
+]
+
+[[package]]
+name = "clap_lex"
+version = "1.1.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "e0921b3876b3a1df8a1c9f912e7f94342458022c2e84288015893d83c4d62a79"
+
+[[package]]
 name = "cmov"
 version = "0.5.4"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "0c9ea0ac24bc397ab3c98583a3c9ba74fa56b09a4449bbe172b9b1ddb016027a"
+
+[[package]]
+name = "colorchoice"
+version = "1.0.6"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "8f7f11958434c85b6efac08f8299dc08bd263184ce080232e2168940cda4368e"
 
 [[package]]
 name = "compare"
@@ -2468,6 +2535,12 @@ dependencies = [
 ]
 
 [[package]]
+name = "is_terminal_polyfill"
+version = "1.70.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "a6cb138bb79a146c1bd460005623e142ef0181e3d0219cb493e02f7d08a35695"
+
+[[package]]
 name = "itertools"
 version = "0.14.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -2760,22 +2833,12 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "502563c7efc35e859c5b3ee3f1ec0646b2bb3dd2771385c3488a9d67eeae6609"
 dependencies = [
  "bytes",
- "cesr-rs 0.13.0",
+ "cesr-rs",
  "cesr-stream",
  "jsonschema",
- "keri-events 0.7.0",
+ "keri-events",
  "serde_json",
  "smallvec",
- "thiserror",
-]
-
-[[package]]
-name = "keri-events"
-version = "0.6.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "67282be57e8e33f8d8424159ab031d5e2964556af1c1e287ce67ac822d6e6929"
-dependencies = [
- "cesr-rs 0.12.0",
  "thiserror",
 ]
 
@@ -2785,7 +2848,7 @@ version = "0.7.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "036b7f34b25f59bcfa3ba99177cb9323318f87ba24d60932d586beac607941df"
 dependencies = [
- "cesr-rs 0.13.0",
+ "cesr-rs",
  "thiserror",
 ]
 
@@ -2795,9 +2858,9 @@ version = "0.2.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "10df91fe32e9a262539216f1845a85570875a635293b2077087153d53807e3cd"
 dependencies = [
- "cesr-rs 0.13.0",
+ "cesr-rs",
  "keri-codec",
- "keri-events 0.7.0",
+ "keri-events",
  "thiserror",
 ]
 
@@ -3400,6 +3463,12 @@ name = "once_cell"
 version = "1.21.4"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "9f7c3e4beb33f85d45ae3e3a1792185706c8e16d043238c593331cc7cd313b50"
+
+[[package]]
+name = "once_cell_polyfill"
+version = "1.70.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "384b8ab6d37215f3c5301a95a4accb5d64aa607f1fcb26a11b5303878451b4fe"
 
 [[package]]
 name = "openssl-probe"
@@ -4241,11 +4310,11 @@ version = "0.1.0"
 dependencies = [
  "bombay-rs",
  "bytes",
- "cesr-rs 0.13.0",
+ "cesr-rs",
  "cesr-stream",
  "ciborium",
  "keri-codec",
- "keri-events 0.7.0",
+ "keri-events",
  "keri-rs",
  "mnesis",
  "mnesis-inmemory",
@@ -4266,9 +4335,9 @@ version = "0.1.0"
 dependencies = [
  "bombay-rs",
  "bytes",
- "cesr-rs 0.13.0",
+ "cesr-rs",
  "ciborium",
- "keri-events 0.7.0",
+ "keri-events",
  "keri-rs",
  "p256",
  "selo-core",
@@ -4289,7 +4358,7 @@ dependencies = [
  "bech32",
  "blake3",
  "bytes",
- "cesr-rs 0.13.0",
+ "cesr-rs",
  "cesr-stream",
  "ciborium",
  "ed25519-dalek",
@@ -4297,7 +4366,7 @@ dependencies = [
  "hmac 0.13.0",
  "hpke",
  "keri-codec",
- "keri-events 0.7.0",
+ "keri-events",
  "keri-rs",
  "p256",
  "proptest",
@@ -4321,11 +4390,12 @@ dependencies = [
  "base64 0.22.1",
  "bombay-rs",
  "bytes",
- "cesr-rs 0.13.0",
+ "cesr-rs",
  "cesr-stream",
  "getrandom 0.4.3",
+ "hmac 0.12.1",
  "keri-codec",
- "keri-events 0.7.0",
+ "keri-events",
  "keri-rs",
  "p256",
  "selo-actors",
@@ -4336,23 +4406,31 @@ dependencies = [
  "selo-verify",
  "serde",
  "serde_json",
+ "sha2 0.10.9",
  "subtle",
  "tempfile",
  "thiserror",
  "tokio",
+ "tower",
  "tower-service",
+ "zeroize",
 ]
 
 [[package]]
 name = "selo-node"
 version = "0.1.0"
 dependencies = [
+ "base64 0.22.1",
  "bombay-rs",
  "bytes",
- "cesr-rs 0.13.0",
+ "cesr-rs",
  "cesr-stream",
+ "ciborium",
+ "clap",
  "fjall",
- "keri-events 0.7.0",
+ "futures-util",
+ "hex",
+ "keri-events",
  "keri-rs",
  "mnesis",
  "mnesis-fjall",
@@ -4365,10 +4443,12 @@ dependencies = [
  "selo-store-conformance",
  "selo-verify",
  "serde",
+ "serde_json",
  "sqlx",
  "tempfile",
  "thiserror",
  "tokio",
+ "zeroize",
 ]
 
 [[package]]
@@ -4377,8 +4457,8 @@ version = "0.1.0"
 dependencies = [
  "bombay-rs",
  "bytes",
- "cesr-rs 0.13.0",
- "keri-events 0.7.0",
+ "cesr-rs",
+ "keri-events",
  "keri-rs",
  "p256",
  "selo-actors",
@@ -4410,10 +4490,10 @@ name = "selo-verify"
 version = "0.1.0"
 dependencies = [
  "bytes",
- "cesr-rs 0.13.0",
+ "cesr-rs",
  "cesr-stream",
  "keri-codec",
- "keri-events 0.7.0",
+ "keri-events",
  "keri-rs",
  "proptest",
  "serde_json",
@@ -5318,6 +5398,7 @@ dependencies = [
  "pin-project-lite",
  "sync_wrapper",
  "tokio",
+ "tokio-util",
  "tower-layer",
  "tower-service",
  "tracing",
@@ -5557,6 +5638,12 @@ checksum = "af3bd9d3e571c26fcce9d033b87ea5ab061b8d2ffe9b7a5675d810d68f03edf0"
 dependencies = [
  "utf_types",
 ]
+
+[[package]]
+name = "utf8parse"
+version = "0.2.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "06abde3611657adf66d383f00b093d7faecc7fa57071cce2578660c9f1010821"
 
 [[package]]
 name = "utf_types"

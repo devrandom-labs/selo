@@ -5,8 +5,6 @@
 use std::collections::VecDeque;
 use std::future::Future;
 use std::num::NonZeroUsize;
-use std::pin::Pin;
-use std::sync::Arc;
 use std::time::Duration;
 
 use bombay::MailboxCapacity;
@@ -15,12 +13,12 @@ use bombay::ports::identity::{
 };
 use bombay::ports::topic::TopicSubscriberConfig;
 use bombay::prelude::{
-    ActorExt, ActorRef, App, LocalCallError, ShutdownError, StartupError, StopHandle,
+    ActorExt, ActorRef, App, AppLifecycle, LocalCallError, ShutdownError, StartupError, StopHandle,
     StopOnShutdown, VirtualActorPolicy, VirtualActors, VirtualActorsSpec,
 };
 use bombay::remote::{
-    MeshIdentity, TopicRecv, TopicReplayCompleteness, TopicSequenceProvenance, TopicSubscriber,
-    TopicSubscriptionAdmission,
+    ConfiguredIdentity, MeshIdentity, TopicRecv, TopicReplayCompleteness, TopicSequenceProvenance,
+    TopicSubscriber, TopicSubscriptionAdmission,
 };
 use selo_actors::system_clock;
 use selo_bombay::{RelayWakeSignal, SeloTopic};
@@ -55,6 +53,10 @@ pub const DEFAULT_PACER_IDLE_PASSIVATION: Duration = Duration::from_mins(61);
 /// Maximum number of bounded replay pages drained during startup or gap catch-up.
 const MAX_REPLAY_PAGES: usize = 64;
 
+/// Maximum buffered wakes held in `replayed` before refusing further live/replay pushes
+/// to guarantee bounded memory under sustained burst or replay flood.
+const MAX_REPLAY_QUEUE_LEN: usize = 4_096;
+
 /// Local anchor actor required by Bombay's `App::topic_subscriber` registration.
 #[derive(Default)]
 pub struct WakeSubscriberAnchor;
@@ -86,6 +88,18 @@ pub struct PushWorkerMetrics {
     pub provenance_duplicates_skipped: u64,
     /// Number of replayed frames skipped because payload decoding failed.
     pub malformed_replayed_frames: u64,
+    /// Number of buffered replay frames skipped because the publisher reported them as
+    /// exceeding wire limits (`TopicReplayCompleteness::OversizedFrame`).
+    pub oversized_replay_frames: u64,
+    /// Number of live deliveries ignored because `delivery.binding().publisher.node` did not
+    /// match the configured `relay_node`.
+    pub foreign_publisher_frames_skipped: u64,
+    /// Number of live wakes dropped because the local bounded admission queue reached
+    /// capacity (`MAX_REPLAY_QUEUE_LEN`).
+    pub replay_queue_overflow_drops: u64,
+    /// Number of times durable replay paused before completing a page because the local
+    /// bounded queue reached capacity (cursor preserved; zero wakes dropped; `N9`).
+    pub replay_queue_pauses: u64,
 }
 
 /// Configuration for a stateless [`PushWorkerNode`].
@@ -171,36 +185,6 @@ pub enum PushReceiveError {
     /// could not be reached.
     #[error("local push actor call failed: {0}")]
     ActorCall(#[from] LocalCallError),
-}
-
-/// Sealed static lifecycle capability implemented for a started push worker's Bombay app.
-pub trait PushLifecycle: Send {
-    /// Obtain a [`StopHandle`] requesting graceful worker stop.
-    fn stop_handle(&self) -> StopHandle;
-    /// Cancel-safe wait until stop is requested or an actor terminates.
-    fn wait_stopped(&mut self) -> impl Future<Output = ()> + Send;
-    /// Issue a runtime topic replay query against `relay_node` after `after_sequence`.
-    fn request_replay(
-        &self,
-        relay_node: &NodeAid,
-        topic: &TopicName,
-        after_sequence: Option<u64>,
-        timeout: Duration,
-    ) -> impl Future<Output = Result<TopicSubscriptionAdmission, String>> + Send;
-    /// Drain and retire every actor and mesh session.
-    fn shutdown_app(self) -> impl Future<Output = Result<(), ShutdownError>> + Send;
-}
-
-enum StopWatch<Stopped> {
-    Running(Pin<Box<Stopped>>),
-    Stopped,
-}
-
-struct RunningPushApp<Stopped, Replay, Shut> {
-    stop_handle: StopHandle,
-    stopped: StopWatch<Stopped>,
-    replay: Replay,
-    shutdown: Shut,
 }
 
 /// Whether Bombay's per-`(publisher, epoch, runtime)` sequence provenance permits
@@ -329,7 +313,7 @@ impl RuntimeReplayState {
         Fetch: FnOnce(Option<u64>) -> FetchFut,
         FetchFut: Future<Output = Result<TopicSubscriptionAdmission, String>>,
     {
-        if !self.ready_now() {
+        if !self.ready_now() || replayed.len() >= MAX_REPLAY_QUEUE_LEN {
             return;
         }
         let cursor = self.pending.cursor();
@@ -338,9 +322,18 @@ impl RuntimeReplayState {
                 if !admission.replayed.is_empty() {
                     self.recovered_any_in_cycle = true;
                 }
-                decode_replay_page(&admission, replayed, next_admission_seq, metrics);
+                let decoded = decode_replay_page(&admission, replayed, next_admission_seq, metrics);
                 self.consecutive_failures = 0;
                 self.retry_not_before = None;
+                // M7: If queue hit `MAX_REPLAY_QUEUE_LEN` mid-page, NEVER advance the cursor
+                // past unqueued frames or clear `self.pending`; resume from the last queued
+                // sequence as soon as the queue drains.
+                if decoded.saturated {
+                    if let Some(last_seq) = decoded.last_consumed_sequence {
+                        self.pending = PendingReplay::AfterSequence(last_seq);
+                    }
+                    return;
+                }
                 match admission.completeness {
                     TopicReplayCompleteness::Complete => {
                         if self.recovered_any_in_cycle
@@ -354,9 +347,13 @@ impl RuntimeReplayState {
                     TopicReplayCompleteness::Page {
                         resume_after_sequence,
                     } => {
-                        // Advance cursor synchronously right after decoding this page so
-                        // cancelling after this step never re-fetches already-queued frames!
                         self.pending = PendingReplay::AfterSequence(resume_after_sequence);
+                    }
+                    TopicReplayCompleteness::OversizedFrame { sequence } => {
+                        if let Some(next) = metrics.oversized_replay_frames.checked_add(1) {
+                            metrics.oversized_replay_frames = next;
+                        }
+                        self.pending = PendingReplay::AfterSequence(sequence);
                     }
                 }
             }
@@ -379,11 +376,12 @@ impl RuntimeReplayState {
     }
 }
 
-/// Running stateless `selo-push` worker subscribed to `selo/relay/wake`.
-pub struct PushWorkerNode<S, Id: MeshIdentity + 'static> {
-    app: S,
+/// Running stateless `selo-push` worker subscribed to `selo/relay/wake`, owning Bombay
+/// Wave 4's concrete [`AppLifecycle`] and [`TopicSubscriber`] directly (zero `Arc<RunningApp>`
+/// or wrapper traits).
+pub struct PushWorkerNode<Id: MeshIdentity + 'static> {
+    lifecycle: AppLifecycle<ConfiguredIdentity<Id>>,
     relay_node: NodeAid,
-    wake_topic: TopicName,
     admission_timeout: Duration,
     pacers: VirtualActors<DevicePushPacer, DeviceNodeAid>,
     admitter: ActorRef<PushAdmissionActor>,
@@ -400,16 +398,16 @@ pub struct PushWorkerNode<S, Id: MeshIdentity + 'static> {
     metrics: PushWorkerMetrics,
 }
 
-impl<S: PushLifecycle, Id: MeshIdentity + 'static> PushWorkerNode<S, Id> {
+impl<Id: MeshIdentity + 'static> PushWorkerNode<Id> {
     /// Handle requesting graceful stop.
     #[must_use]
     pub fn stop_handle(&self) -> StopHandle {
-        self.app.stop_handle()
+        self.lifecycle.stop_handle()
     }
 
     /// Cancel-safe wait until stop is requested or a worker actor terminates.
     pub async fn wait_stopped(&mut self) {
-        self.app.wait_stopped().await;
+        self.lifecycle.stopped().await;
     }
 
     /// Keyed per-device [`DevicePushPacer`] virtual actors.
@@ -425,14 +423,18 @@ impl<S: PushLifecycle, Id: MeshIdentity + 'static> PushWorkerNode<S, Id> {
     }
 
     async fn step_pending_replay_and_admit(&mut self) -> Result<(), PushReceiveError> {
-        if self.runtime_replay.ready_now() {
-            let app = &self.app;
+        if self.runtime_replay.ready_now() && self.replayed.len() < MAX_REPLAY_QUEUE_LEN {
+            let subscriber = &self.wake_subscriber;
             let relay = &self.relay_node;
-            let topic = &self.wake_topic;
             let timeout = self.admission_timeout;
             self.runtime_replay
                 .step_one_page(
-                    |cursor| app.request_replay(relay, topic, cursor, timeout),
+                    |cursor| async move {
+                        subscriber
+                            .request_replay(relay, cursor, timeout)
+                            .await
+                            .map_err(|err| err.to_string())
+                    },
                     &mut self.replayed,
                     &mut self.next_admission_seq,
                     &mut self.metrics,
@@ -535,6 +537,13 @@ impl<S: PushLifecycle, Id: MeshIdentity + 'static> PushWorkerNode<S, Id> {
     fn buffer_topic_recv(&mut self, recv: TopicRecv<RelayWakeSignal>) {
         match recv {
             TopicRecv::Delivered(delivery) => {
+                if delivery.binding().publisher.node != self.relay_node {
+                    if let Some(next) = self.metrics.foreign_publisher_frames_skipped.checked_add(1)
+                    {
+                        self.metrics.foreign_publisher_frames_skipped = next;
+                    }
+                    return;
+                }
                 let had_overflow = delivery.overflow().is_some();
                 if had_overflow && let Some(next) = self.metrics.subscriber_overflows.checked_add(1)
                 {
@@ -555,6 +564,12 @@ impl<S: PushLifecycle, Id: MeshIdentity + 'static> PushWorkerNode<S, Id> {
                 }
                 self.last_observed_sequence = Some(seq);
                 self.runtime_replay.arm(replay_needed);
+                if self.replayed.len() >= MAX_REPLAY_QUEUE_LEN {
+                    if let Some(next) = self.metrics.replay_queue_overflow_drops.checked_add(1) {
+                        self.metrics.replay_queue_overflow_drops = next;
+                    }
+                    return;
+                }
                 let seq_id = self.next_admission_seq;
                 if let Some(next) = self.next_admission_seq.checked_add(1) {
                     self.next_admission_seq = next;
@@ -584,7 +599,7 @@ impl<S: PushLifecycle, Id: MeshIdentity + 'static> PushWorkerNode<S, Id> {
     /// Returns [`PushShutdownError`] if actor or mesh retirement fails.
     pub async fn shutdown(self) -> Result<(), PushShutdownError> {
         let Self {
-            app,
+            lifecycle,
             pacers,
             admitter,
             collector,
@@ -597,9 +612,14 @@ impl<S: PushLifecycle, Id: MeshIdentity + 'static> PushWorkerNode<S, Id> {
         drop(collector);
         drop(admitter);
         drop(pacers);
-        app.shutdown_app().await?;
+        lifecycle.shutdown().await?;
         Ok(())
     }
+}
+
+struct DecodedReplayPage {
+    saturated: bool,
+    last_consumed_sequence: Option<u64>,
 }
 
 fn decode_replay_page(
@@ -607,8 +627,19 @@ fn decode_replay_page(
     replayed: &mut VecDeque<QueuedWake>,
     next_admission_seq: &mut u64,
     metrics: &mut PushWorkerMetrics,
-) {
+) -> DecodedReplayPage {
+    let mut last_consumed_sequence = None;
     for frame in &admission.replayed {
+        if replayed.len() >= MAX_REPLAY_QUEUE_LEN {
+            if let Some(next) = metrics.replay_queue_pauses.checked_add(1) {
+                metrics.replay_queue_pauses = next;
+            }
+            return DecodedReplayPage {
+                saturated: true,
+                last_consumed_sequence,
+            };
+        }
+        last_consumed_sequence = Some(frame.sequence);
         match frame.decode::<RelayWakeSignal>() {
             Ok(signal) => {
                 let admission_seq = *next_admission_seq;
@@ -630,6 +661,10 @@ fn decode_replay_page(
             }
         }
     }
+    DecodedReplayPage {
+        saturated: false,
+        last_consumed_sequence,
+    }
 }
 
 async fn drain_replay_pages<Fetch, FetchFut, Err>(
@@ -638,28 +673,37 @@ async fn drain_replay_pages<Fetch, FetchFut, Err>(
     next_admission_seq: &mut u64,
     metrics: &mut PushWorkerMetrics,
     mut cursor: Option<u64>,
-) -> Result<bool, Err>
+) -> Result<PendingReplay, Err>
 where
     Fetch: FnMut(Option<u64>) -> FetchFut,
     FetchFut: Future<Output = Result<TopicSubscriptionAdmission, Err>>,
 {
-    let mut recovered_any = false;
     for _page in 0..MAX_REPLAY_PAGES {
-        let admission = fetch_page(cursor).await?;
-        if !admission.replayed.is_empty() {
-            recovered_any = true;
+        if replayed.len() >= MAX_REPLAY_QUEUE_LEN {
+            return Ok(cursor.map_or(PendingReplay::FromStart, PendingReplay::AfterSequence));
         }
-        decode_replay_page(&admission, replayed, next_admission_seq, metrics);
+        let admission = fetch_page(cursor).await?;
+        let decoded = decode_replay_page(&admission, replayed, next_admission_seq, metrics);
+        if decoded.saturated {
+            let resume = decoded.last_consumed_sequence.or(cursor);
+            return Ok(resume.map_or(PendingReplay::FromStart, PendingReplay::AfterSequence));
+        }
         match admission.completeness {
-            TopicReplayCompleteness::Complete => break,
+            TopicReplayCompleteness::Complete => return Ok(PendingReplay::Idle),
             TopicReplayCompleteness::Page {
                 resume_after_sequence,
             } => {
                 cursor = Some(resume_after_sequence);
             }
+            TopicReplayCompleteness::OversizedFrame { sequence } => {
+                if let Some(next) = metrics.oversized_replay_frames.checked_add(1) {
+                    metrics.oversized_replay_frames = next;
+                }
+                cursor = Some(sequence);
+            }
         }
     }
-    Ok(recovered_any)
+    Ok(cursor.map_or(PendingReplay::FromStart, PendingReplay::AfterSequence))
 }
 
 fn virtual_pacer_policy(config: &PushWorkerConfig) -> VirtualActorPolicy {
@@ -672,22 +716,28 @@ fn virtual_pacer_policy(config: &PushWorkerConfig) -> VirtualActorPolicy {
 struct StartupReplayState {
     replayed: VecDeque<QueuedWake>,
     next_admission_seq: u64,
+    remaining: PendingReplay,
     metrics: PushWorkerMetrics,
 }
 
-async fn run_startup_replay<L: PushLifecycle>(
-    lifecycle: &L,
+async fn run_startup_replay<Id: MeshIdentity + 'static>(
+    wake_subscriber: &TopicSubscriber<RelayWakeSignal, Id>,
     relay_node: &NodeAid,
-    wake_topic: &TopicName,
     admission_timeout: Duration,
 ) -> Result<StartupReplayState, String> {
     let mut state = StartupReplayState {
         replayed: VecDeque::new(),
         next_admission_seq: 0,
+        remaining: PendingReplay::Idle,
         metrics: PushWorkerMetrics::default(),
     };
-    let _ = drain_replay_pages(
-        |cursor| lifecycle.request_replay(relay_node, wake_topic, cursor, admission_timeout),
+    state.remaining = drain_replay_pages(
+        |cursor| async move {
+            wake_subscriber
+                .request_replay(relay_node, cursor, admission_timeout)
+                .await
+                .map_err(|err| err.to_string())
+        },
         &mut state.replayed,
         &mut state.next_admission_seq,
         &mut state.metrics,
@@ -708,7 +758,7 @@ pub async fn start_push_worker<Id, Transport>(
     identity: Id,
     relay_node: &NodeAid,
     transport: Transport,
-) -> Result<PushWorkerNode<impl PushLifecycle + use<Id, Transport>, Id>, PushStartupError>
+) -> Result<PushWorkerNode<Id>, PushStartupError>
 where
     Id: MeshIdentity + 'static,
     Transport: PushTransport,
@@ -747,7 +797,7 @@ where
 
     let sub_cfg = TopicSubscriberConfig::standard().with_actor_name(subscriber_actor);
     let wake_subscriber = match app
-        .topic_subscriber::<WakeSubscriberAnchor, RelayWakeSignal, _>(wake_topic.clone(), sub_cfg)
+        .topic_subscriber::<WakeSubscriberAnchor, RelayWakeSignal, _>(wake_topic, sub_cfg)
         .await
     {
         Ok(sub) => sub,
@@ -762,45 +812,17 @@ where
     let pacers = app.virtual_actors::<DevicePushPacer, DeviceNodeAid, _>();
     let admitter = app.actor::<PushAdmissionActor, _>();
     let collector = app.actor::<PushOutcomeCollector, _>();
-    let stop_handle = app.stop_handle();
-    let stopped = StopWatch::Running(Box::pin(app.stopped()));
-    let shared_app = Arc::new(app);
-    let replay_app = Arc::clone(&shared_app);
-    let lifecycle = RunningPushApp {
-        stop_handle,
-        stopped,
-        replay: move |peer, topic, after_sequence, timeout| {
-            let app_ref = Arc::clone(&replay_app);
-            async move {
-                app_ref
-                    .request_topic_subscription_admission(&peer, &topic, after_sequence, timeout)
-                    .await
-                    .map_err(|err| err.to_string())
-            }
-        },
-        shutdown: move || async move {
-            match Arc::into_inner(shared_app) {
-                Some(owned) => owned.shutdown().await,
-                None => Ok(()),
-            }
-        },
-    };
+    let lifecycle = app.into_lifecycle();
 
-    let startup = match run_startup_replay(
-        &lifecycle,
-        relay_node,
-        &wake_topic,
-        config.admission_timeout,
-    )
-    .await
-    {
-        Ok(state) => state,
-        Err(reason) => {
-            drop(wake_subscriber);
-            let _ = lifecycle.shutdown_app().await;
-            return Err(PushStartupError::TopicSubscription { reason });
-        }
-    };
+    let startup =
+        match run_startup_replay(&wake_subscriber, relay_node, config.admission_timeout).await {
+            Ok(state) => state,
+            Err(reason) => {
+                drop(wake_subscriber);
+                let _ = lifecycle.shutdown().await;
+                return Err(PushStartupError::TopicSubscription { reason });
+            }
+        };
 
     Ok(assemble_push_node(
         lifecycle,
@@ -811,7 +833,6 @@ where
             wake_subscriber,
         },
         relay_node.clone(),
-        wake_topic,
         &config,
         startup,
     ))
@@ -824,18 +845,16 @@ struct PushNodeActors<Id: MeshIdentity + 'static> {
     wake_subscriber: TopicSubscriber<RelayWakeSignal, Id>,
 }
 
-fn assemble_push_node<S, Id: MeshIdentity + 'static>(
-    app: S,
+fn assemble_push_node<Id: MeshIdentity + 'static>(
+    lifecycle: AppLifecycle<ConfiguredIdentity<Id>>,
     actors: PushNodeActors<Id>,
     relay_node: NodeAid,
-    wake_topic: TopicName,
     config: &PushWorkerConfig,
     startup: StartupReplayState,
-) -> PushWorkerNode<S, Id> {
+) -> PushWorkerNode<Id> {
     PushWorkerNode {
-        app,
+        lifecycle,
         relay_node,
-        wake_topic,
         admission_timeout: config.admission_timeout,
         pacers: actors.pacers,
         admitter: actors.admitter,
@@ -843,52 +862,16 @@ fn assemble_push_node<S, Id: MeshIdentity + 'static>(
         wake_subscriber: actors.wake_subscriber,
         replayed: startup.replayed,
         next_admission_seq: startup.next_admission_seq,
-        runtime_replay: RuntimeReplayState::default(),
+        runtime_replay: RuntimeReplayState {
+            pending: startup.remaining,
+            ..RuntimeReplayState::default()
+        },
         max_in_flight: config.in_flight.get(),
         pending_settlements: 0,
         last_delivered_seq: None,
         subscription_ended: false,
         last_observed_sequence: None,
         metrics: startup.metrics,
-    }
-}
-
-impl<Stopped, Replay, ReplayFut, Shut, ShutFut> PushLifecycle
-    for RunningPushApp<Stopped, Replay, Shut>
-where
-    Stopped: Future<Output = ()> + Send,
-    Replay: Fn(NodeAid, TopicName, Option<u64>, Duration) -> ReplayFut + Send + Sync,
-    ReplayFut: Future<Output = Result<TopicSubscriptionAdmission, String>> + Send,
-    Shut: FnOnce() -> ShutFut + Send,
-    ShutFut: Future<Output = Result<(), ShutdownError>> + Send,
-{
-    fn stop_handle(&self) -> StopHandle {
-        self.stop_handle.clone()
-    }
-
-    async fn wait_stopped(&mut self) {
-        if let StopWatch::Running(stopped) = &mut self.stopped {
-            stopped.as_mut().await;
-            self.stopped = StopWatch::Stopped;
-        }
-    }
-
-    fn request_replay(
-        &self,
-        relay_node: &NodeAid,
-        topic: &TopicName,
-        after_sequence: Option<u64>,
-        timeout: Duration,
-    ) -> impl Future<Output = Result<TopicSubscriptionAdmission, String>> + Send {
-        (self.replay)(relay_node.clone(), topic.clone(), after_sequence, timeout)
-    }
-
-    fn shutdown_app(self) -> impl Future<Output = Result<(), ShutdownError>> + Send {
-        let Self {
-            replay, shutdown, ..
-        } = self;
-        drop(replay);
-        shutdown()
     }
 }
 
@@ -1118,6 +1101,85 @@ mod tests {
         assert_eq!(replay.pending, PendingReplay::Idle);
         assert_eq!(metrics.runtime_replay_recoveries, 1);
         assert_eq!(metrics.replayed_wakes, 2);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn replay_queue_saturation_preserves_cursor_without_dropping_tail_wakes()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let w1 = sample_wake(0x51)?;
+        let w2 = sample_wake(0x52)?;
+        let mut queue = VecDeque::new();
+        // Pre-fill queue to MAX_REPLAY_QUEUE_LEN - 1 so only frame 10 fits on the first page.
+        for seq in 0..(MAX_REPLAY_QUEUE_LEN - 1) {
+            queue.push_back(QueuedWake {
+                admission_seq: seq as u64,
+                signal: w1.clone(),
+            });
+        }
+        let mut next_seq = MAX_REPLAY_QUEUE_LEN as u64;
+        let mut metrics = PushWorkerMetrics::default();
+        let mut replay = RuntimeReplayState::default();
+        replay.arm(PendingReplay::AfterSequence(9));
+
+        let f10 = TopicReplayedFrame {
+            sequence: 10,
+            payload_json: wake_to_json(&w1),
+        };
+        let f11 = TopicReplayedFrame {
+            sequence: 11,
+            payload_json: wake_to_json(&w2),
+        };
+        replay
+            .step_one_page(
+                move |cursor| {
+                    assert_eq!(cursor, Some(9));
+                    let page = vec![f10.clone(), f11.clone()];
+                    async move {
+                        Ok(TopicSubscriptionAdmission {
+                            topic: String::from("selo/relay/wake"),
+                            replayed: page,
+                            completeness: TopicReplayCompleteness::Complete,
+                        })
+                    }
+                },
+                &mut queue,
+                &mut next_seq,
+                &mut metrics,
+            )
+            .await;
+        // Must NOT mark Idle or advance past 10; frame 11 must remain armed!
+        assert_eq!(replay.pending, PendingReplay::AfterSequence(10));
+        assert_eq!(queue.len(), MAX_REPLAY_QUEUE_LEN);
+
+        // Drain 1 slot and step again -> resumes cleanly at cursor 10 and delivers frame 11!
+        let _ = queue.pop_front();
+        let f11_again = TopicReplayedFrame {
+            sequence: 11,
+            payload_json: wake_to_json(&w2),
+        };
+        replay
+            .step_one_page(
+                move |cursor| {
+                    assert_eq!(cursor, Some(10));
+                    let page = vec![f11_again.clone()];
+                    async move {
+                        Ok(TopicSubscriptionAdmission {
+                            topic: String::from("selo/relay/wake"),
+                            replayed: page,
+                            completeness: TopicReplayCompleteness::Complete,
+                        })
+                    }
+                },
+                &mut queue,
+                &mut next_seq,
+                &mut metrics,
+            )
+            .await;
+        assert_eq!(replay.pending, PendingReplay::Idle);
+        assert_eq!(metrics.replayed_wakes, 2);
+        assert_eq!(metrics.replay_queue_pauses, 1);
+        assert_eq!(metrics.replay_queue_overflow_drops, 0);
         Ok(())
     }
 }

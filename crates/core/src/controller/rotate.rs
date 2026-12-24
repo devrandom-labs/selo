@@ -9,8 +9,8 @@ use selo_verify::VerifiedKel;
 use subtle::ConstantTimeEq;
 
 use crate::custody::{
-    AbandonOrder, AbandonReceipt, PromotionOrder, RotationCustody, SignStagedOrder,
-    StageRotationOrder, StagedAbandonTarget, StagedKeyMaterial,
+    AbandonJustification, AbandonOrder, AbandonReceipt, PromotionOrder, RotationCustody,
+    SignStagedOrder, StageRotationOrder, StagedAbandonTarget, StagedKeyMaterial,
 };
 use crate::error::{ControllerError, RotationTransitionError};
 use crate::event_framing::frame_with_single_sig;
@@ -22,9 +22,9 @@ use crate::rotation::{
 use crate::{CommitmentMatch, verify_pre_rotation_commitment};
 
 use super::{
-    ControllerLedger, NextKeyStrategy, RotationPlan, lift_infallible_error, next_sequence,
-    sole_signer_reach, validate_blake3_512_digests, validate_blake3_512_digests_optional,
-    validate_kel_identity, validate_kel_matches_controller,
+    ControllerLedger, NextKeyStrategy, ReservePolicy, RotationPlan, lift_infallible_error,
+    next_sequence, sole_signer_reach, validate_blake3_512_digests,
+    validate_blake3_512_digests_optional, validate_kel_identity, validate_kel_matches_controller,
 };
 
 /// Phase 1 of crash-safe 2-phase rotation (`rot` for Root AIDs, `drt` for Delegated AIDs).
@@ -47,6 +47,9 @@ pub fn prepare_rotation<C: RotationCustody>(
     plan: &RotationPlan,
 ) -> Result<PendingRotation, ControllerError<C::Error>> {
     validate_kel_matches_controller(controller, verified_kel)?;
+    if controller.pending_interaction.is_some() {
+        return Err(ControllerError::ConflictingPendingInteraction);
+    }
     let state = verified_kel.state();
     let next_sn = next_sequence(controller.committed_sn())?;
 
@@ -57,20 +60,23 @@ pub fn prepare_rotation<C: RotationCustody>(
 
     let NextKeyStrategy::CustodyDerived {
         algorithm: next_key_algorithm,
-        reserve_digests,
+        reserve_policy,
         next_threshold,
     } = &plan.next_key_strategy;
-    validate_blake3_512_digests_optional(reserve_digests)?;
+    if let ReservePolicy::Replace(digests) = reserve_policy {
+        validate_blake3_512_digests_optional(digests)?;
+    }
 
     let pre_next_commitment = custody
         .next_key_commitment()
         .map_err(|source| ControllerError::Custody { source })?;
+    let dry_reserves = resolve_preview_reserves(&state, &pre_next_commitment, reserve_policy)?;
     pre_validate_commitment_and_plan(
         controller,
         &state,
         next_sn,
         &pre_next_commitment,
-        reserve_digests,
+        &dry_reserves,
         next_threshold.as_ref(),
         plan,
     )?;
@@ -86,10 +92,12 @@ pub fn prepare_rotation<C: RotationCustody>(
         .stage_rotation(&stage_order)
         .map_err(|source| ControllerError::Custody { source })?;
     let ondex = resolve_pre_rotation_ondex(&state, &staged)?;
+    let reserve_digests = resolve_reserves_for_ondex(&state, ondex, reserve_policy)?;
+    validate_blake3_512_digests_optional(&reserve_digests)?;
 
     let mut next_keys = Vec::with_capacity(1 + reserve_digests.len());
     next_keys.push(staged.next_key_commitment().clone());
-    next_keys.extend(reserve_digests.iter().cloned());
+    next_keys.extend(reserve_digests);
     validate_blake3_512_digests(&next_keys)?;
 
     let serialized = build_rotation_event(
@@ -239,15 +247,34 @@ pub fn abandon_rotation<C: RotationCustody>(
         return Err(ControllerError::RotationAlreadyCommitted);
     }
 
+    // H12 (anti-self-equivocation): a signed PendingRotation may still be in flight on
+    // the network whenever the KEL has not committed a different establishment event at
+    // `>= pending.next_sn()`. Refuse abandonment until a superseding establishment proves
+    // the signed frame is permanently dead; otherwise callers must re-send the stored frame.
+    let superseded_by_other_establishment =
+        state.last_establishment().sn.value() >= pending.next_sn().value();
+    if !superseded_by_other_establishment {
+        return Err(ControllerError::SignedRotationCannotBeAbandoned);
+    }
+
     let mut preview_ledger = controller.rotation_ledger;
     preview_ledger
         .abandon(command_id, KelCommitProof::NotCommitted)
         .map_err(|source| ControllerError::Transition { source })?;
 
+    let superseding_said = verified_kel
+        .event_at(pending.next_sn().value())
+        .map_or_else(
+            || EventSaid::new(state.last_establishment().said.clone().into_static()),
+            |ev| EventSaid::new(ev.coordinate().said().clone().into_static()),
+        );
     let order = AbandonOrder {
         command_id,
         aid: &controller.aid,
         promotion_ticket: pending.promotion_ticket(),
+        justification: AbandonJustification::SupersededInKel {
+            committed_event_said: superseding_said,
+        },
     };
     let receipt = custody
         .abandon_rotation(&order)
@@ -259,18 +286,22 @@ pub fn abandon_rotation<C: RotationCustody>(
 }
 
 /// Abandon an orphaned staged custody slot (where `controller` is `Idle` because a crash or
-/// signing denial occurred before [`PendingRotation`] was persisted) after confirming against
-/// a fresh witness-quorum `verified_kel` that `target.next_sn()` has NOT committed.
+/// signing denial occurred before [`PendingRotation`] was persisted).
 ///
-/// # Trust Scope
-///
-/// Callers MUST supply a fresh, witness-quorum `VerifiedKel` confirming no event has committed
-/// at `target.next_sn()` and that the staged rotation was never transmitted or was rejected.
+/// - If `verified_kel` has NOT committed any event at `target.next_sn()`, abandonment is
+///   authorized ONLY for an **unsigned** staged slot (`AbandonJustification::UnsignedStagedSlot`):
+///   if custody already signed a rotation frame for that slot, custody fails closed with
+///   [`CustodyError::SignedRotationCannotBeAbandoned`](crate::CustodyError::SignedRotationCannotBeAbandoned)
+///   to prevent KERI self-equivocation.
+/// - If `verified_kel` has ALREADY committed a different establishment event at
+///   `>= target.next_sn()`, the staged slot is permanently dead (`AbandonJustification::SupersededInKel`)
+///   and may be safely abandoned.
 ///
 /// # Errors
 /// Returns [`ControllerError`] if `controller` already holds a `PendingRotation` (use
-/// [`abandon_rotation`] instead), `verified_kel` disagrees with `controller`/`target` or has
-/// already committed an event at `target.next_sn()`, or `custody` rejects abandonment.
+/// [`abandon_rotation`] instead), `verified_kel` disagrees with `controller`/`target`,
+/// an event committed at `target.next_sn()` without a superseding establishment, or `custody`
+/// rejects abandonment (including refusing to abandon a signed slot without superseding proof).
 pub fn abandon_orphaned_rotation<C: RotationCustody>(
     controller: &ControllerLedger,
     custody: &mut C,
@@ -295,7 +326,8 @@ pub fn abandon_orphaned_rotation<C: RotationCustody>(
             },
         });
     }
-    let head_sn = SequenceNo::new(verified_kel.state().sn().value());
+    let state = verified_kel.state();
+    let head_sn = SequenceNo::new(state.sn().value());
     if head_sn < controller.committed_sn() {
         return Err(ControllerError::StaleKelHead {
             expected_sn: controller.committed_sn(),
@@ -308,14 +340,31 @@ pub fn abandon_orphaned_rotation<C: RotationCustody>(
     if prior_ev.coordinate().said() != target.prior_said().as_said() {
         return Err(ControllerError::KelHeadMismatch);
     }
-    if verified_kel.event_at(target.next_sn().value()).is_some() {
-        return Err(ControllerError::RotationAlreadyCommitted);
-    }
+    let justification = if let Some(ev) = verified_kel.event_at(target.next_sn().value()) {
+        // F2: If the KEL committed the exact rotation already signed by custody, NEVER
+        // abandon/wipe the active `g + 1` key — caller must rehydrate/finalize instead.
+        if target
+            .signed_rotation_said()
+            .is_some_and(|signed| ev.coordinate().said() == signed.as_said())
+        {
+            return Err(ControllerError::RotationAlreadyCommitted);
+        }
+        if state.last_establishment().sn.value() >= target.next_sn().value() {
+            AbandonJustification::SupersededInKel {
+                committed_event_said: EventSaid::new(ev.coordinate().said().clone().into_static()),
+            }
+        } else {
+            return Err(ControllerError::RotationAlreadyCommitted);
+        }
+    } else {
+        AbandonJustification::UnsignedStagedSlot
+    };
 
     let order = AbandonOrder {
         command_id: target.command_id(),
         aid: &controller.aid,
         promotion_ticket: target.promotion_ticket(),
+        justification,
     };
     custody
         .abandon_rotation(&order)
@@ -359,6 +408,7 @@ fn finalize_prepared_rotation<C: RotationCustody>(
 
     controller.rotation_ledger = preview_ledger;
     controller.pending_rotation = None;
+    controller.pending_interaction = None;
     controller.last_est_said = pending.rotation_said().clone();
     controller.latest_said = pending.rotation_said().clone();
     let committed_sn = pending.next_sn();
@@ -381,6 +431,59 @@ fn finalize_prepared_rotation<C: RotationCustody>(
         active_generation,
         receipt,
     })
+}
+
+fn resolve_preview_reserves<E: core::error::Error>(
+    state: &keri::KeyState<'_>,
+    pre_next_commitment: &Digest<'static>,
+    policy: &ReservePolicy,
+) -> Result<Vec<Digest<'static>>, ControllerError<E>> {
+    match policy {
+        ReservePolicy::Drop => Ok(Vec::new()),
+        ReservePolicy::Replace(digests) => Ok(digests.clone()),
+        ReservePolicy::CarryUnexposed => {
+            let opened_idx = state.next_keys().iter().position(|d| {
+                *d.as_matter().code() == DigestCode::Blake3_512
+                    && bool::from(
+                        d.as_matter()
+                            .raw()
+                            .ct_eq(pre_next_commitment.as_matter().raw()),
+                    )
+            });
+            let carried: Vec<Digest<'static>> = state
+                .next_keys()
+                .iter()
+                .enumerate()
+                .filter(|(idx, _)| Some(*idx) != opened_idx)
+                .map(|(_, d)| d.clone().into_static())
+                .collect();
+            validate_blake3_512_digests_optional(&carried)?;
+            Ok(carried)
+        }
+    }
+}
+
+fn resolve_reserves_for_ondex<E: core::error::Error>(
+    state: &keri::KeyState<'_>,
+    ondex: u32,
+    policy: &ReservePolicy,
+) -> Result<Vec<Digest<'static>>, ControllerError<E>> {
+    match policy {
+        ReservePolicy::Drop => Ok(Vec::new()),
+        ReservePolicy::Replace(digests) => Ok(digests.clone()),
+        ReservePolicy::CarryUnexposed => {
+            let opened_idx = usize::try_from(ondex).ok();
+            let carried: Vec<Digest<'static>> = state
+                .next_keys()
+                .iter()
+                .enumerate()
+                .filter(|(idx, _)| Some(*idx) != opened_idx)
+                .map(|(_, d)| d.clone().into_static())
+                .collect();
+            validate_blake3_512_digests_optional(&carried)?;
+            Ok(carried)
+        }
+    }
 }
 
 fn resolve_pre_rotation_ondex<E: core::error::Error>(

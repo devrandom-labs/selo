@@ -508,7 +508,7 @@ fn register_controller_and_device(
 ) -> Result<RegisteredEdge, Box<dyn std::error::Error>> {
     let verifier = Verifier::new(VerificationPolicy::standard());
     let root_custody = custody(0x61)?;
-    let root = incept(
+    let mut root = incept(
         &root_custody,
         &InceptionConfig::from_custody(&root_custody)?,
     )?;
@@ -521,7 +521,7 @@ fn register_controller_and_device(
         &InceptionConfig::from_custody(&device_custody)?,
     )?;
     let anchor = interact(
-        &root.controller,
+        &mut root.controller,
         &root_custody,
         &root_inception,
         vec![device.anchor_seal.clone()],

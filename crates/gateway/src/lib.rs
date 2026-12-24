@@ -30,14 +30,16 @@ pub use cesr_http::{
 };
 pub use oauth::{
     AccessTokenMintRequest, AuthorizationCodeIssue, DpopProofClaims, DpopVerificationError,
-    GatewayTokenSigner, JwkDocument, JwkEntry, OAuthError, OAuthLedgerActor, OpenIdConfiguration,
-    PkceChallengeMethod, PkceS256Challenge, PkceVerifier, RedeemAuthorizationCode,
-    RegisteredClient, TOKEN_EXCHANGE_GRANT_TYPE, TokenResponse, VerifiedAuthorizationCodeSpec,
-    VerifiedTokenExchangeSpec, VpChallenge, VpSubmission, VpVerificationReceipt,
-    authorize_challenge_transcript, generate_random_token, token_exchange_transcript,
-    verify_dpop_proof, verify_keri_threshold_signatures, vp_challenge_transcript,
+    GatewayTokenSigner, JwkDocument, JwkEntry, OAuthClock, OAuthError, OAuthLedgerActor,
+    OpenIdConfiguration, PkceChallengeMethod, PkceS256Challenge, PkceVerifier,
+    RedeemAuthorizationCode, RegisteredClient, TOKEN_EXCHANGE_GRANT_TYPE, TokenResponse,
+    VerifiedAuthorizationCodeSpec, VerifiedTokenExchangeSpec, VpChallenge, VpSubmission,
+    VpVerificationReceipt, authorize_challenge_transcript, generate_random_token,
+    token_exchange_transcript, verify_dpop_proof, verify_keri_threshold_signatures,
+    vp_challenge_transcript,
 };
 pub use router::{
+    DEFAULT_MAX_BODY_BYTES, DEFAULT_MAX_CONCURRENT_REQUESTS, DEFAULT_REQUEST_TIMEOUT,
     GatewayConfig, GatewayRouterState, GatewayServeError, build_gateway_router, serve_gateway,
 };
 pub use selo_actors::{

@@ -2,7 +2,9 @@
 
 use std::sync::Arc;
 
-use bombay::ports::identity::{AuthorityTime, NodeAid, PrincipalAid, RequestBinding, TopicName};
+use bombay::ports::identity::{
+    AuthorityTime, NodeAid, PrincipalAid, ProtocolName, RequestBinding, TopicName,
+};
 
 use crate::identity_error::SeloIdentityError;
 use crate::proof_wire::SignedDelegationGrant;
@@ -18,13 +20,13 @@ pub trait DelegationSource: Send + Sync + 'static {
         binding: &RequestBinding,
     ) -> Result<Vec<SignedDelegationGrant>, SeloIdentityError>;
 
-    /// Grant issuer advertised in outbound `RequestBinding::grant_issuer`.
-    fn grant_issuer(&self, _target: &NodeAid) -> Option<PrincipalAid> {
+    /// Grant issuer advertised in outbound `RequestBinding::grant_issuer` for `(target, protocol)`.
+    fn grant_issuer(&self, _target: &NodeAid, _protocol: &ProtocolName) -> Option<PrincipalAid> {
         None
     }
 
-    /// Authority revision advertised in outbound `RequestBinding::authority_revision`.
-    fn authority_revision(&self, _target: &NodeAid) -> Option<u64> {
+    /// Authority revision advertised in outbound `RequestBinding::authority_revision` for `(target, protocol)`.
+    fn authority_revision(&self, _target: &NodeAid, _protocol: &ProtocolName) -> Option<u64> {
         None
     }
 
@@ -91,11 +93,11 @@ impl DelegationSource for StaticDelegationSource {
         Ok(self.grants.clone())
     }
 
-    fn grant_issuer(&self, _target: &NodeAid) -> Option<PrincipalAid> {
+    fn grant_issuer(&self, _target: &NodeAid, _protocol: &ProtocolName) -> Option<PrincipalAid> {
         self.grant_issuer.clone()
     }
 
-    fn authority_revision(&self, _target: &NodeAid) -> Option<u64> {
+    fn authority_revision(&self, _target: &NodeAid, _protocol: &ProtocolName) -> Option<u64> {
         self.authority_revision
     }
 }
@@ -108,12 +110,12 @@ impl<G: DelegationSource + ?Sized> DelegationSource for Arc<G> {
         (**self).delegation_for(binding)
     }
 
-    fn grant_issuer(&self, target: &NodeAid) -> Option<PrincipalAid> {
-        (**self).grant_issuer(target)
+    fn grant_issuer(&self, target: &NodeAid, protocol: &ProtocolName) -> Option<PrincipalAid> {
+        (**self).grant_issuer(target, protocol)
     }
 
-    fn authority_revision(&self, target: &NodeAid) -> Option<u64> {
-        (**self).authority_revision(target)
+    fn authority_revision(&self, target: &NodeAid, protocol: &ProtocolName) -> Option<u64> {
+        (**self).authority_revision(target, protocol)
     }
 
     fn topic_grant_issuer(&self, topic: &TopicName) -> Option<PrincipalAid> {

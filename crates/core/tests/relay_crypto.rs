@@ -230,7 +230,7 @@ fn make_keypair(
     purpose: XWingKeyPurpose,
     tag: u8,
 ) -> Result<XWingKeyPair, Box<dyn core::error::Error>> {
-    Ok(XWingKeyPair::from_seed(purpose, test_seed(tag)?))
+    Ok(XWingKeyPair::from_seed(purpose, test_seed(tag)?)?)
 }
 
 /// All 7 RFC 7748 Curve25519 low-order u-coordinates plus a non-canonical high-bit-set `2^255`.
@@ -449,7 +449,7 @@ fn round_trip_large_relay_payload_and_delegated_aid() -> TestOutcome {
     let mut rng = DeterministicTestRng::from_tag(b"large-delegated");
     let root_custody = SoftwareCustody::from_seed(KeyAlgorithm::Ed25519, test_seed(41)?)?;
     let root_config = InceptionConfig::from_custody(&root_custody)?;
-    let root_icp = incept(&root_custody, &root_config)?;
+    let mut root_icp = incept(&root_custody, &root_config)?;
     let verifier = Verifier::new(VerificationPolicy::standard());
     let root_kel = verifier.verify_kel_stream(root_icp.inception_frame.as_bytes())?;
 
@@ -457,7 +457,7 @@ fn round_trip_large_relay_payload_and_delegated_aid() -> TestOutcome {
     let agent_config = InceptionConfig::from_custody(&agent_custody)?;
     let delegated = delegate_incept(root_icp.aid.clone(), &agent_custody, &agent_config)?;
     let anchor = interact(
-        &root_icp.controller,
+        &mut root_icp.controller,
         &root_custody,
         &root_kel,
         vec![delegated.anchor_seal.clone()],
@@ -1477,11 +1477,11 @@ fn keyring_persistence_round_trip_via_secret_box() -> TestOutcome {
     let reloaded = XWingEncryptionKeyring::from_slots(
         XWingKeySlot::new(
             keyring.active_version(),
-            XWingKeyPair::from_xwing_seed(XWingKeyPurpose::RelayEnvelope, active_seed),
+            XWingKeyPair::from_xwing_seed(XWingKeyPurpose::RelayEnvelope, active_seed)?,
         )?,
         Some(XWingKeySlot::new(
             prev_slot.version(),
-            XWingKeyPair::from_xwing_seed(XWingKeyPurpose::RelayEnvelope, prev_seed),
+            XWingKeyPair::from_xwing_seed(XWingKeyPurpose::RelayEnvelope, prev_seed)?,
         )?),
     )?;
     assert_eq!(
@@ -2336,7 +2336,7 @@ fn miri_exercised_xwing_relay_push_and_secret_box_smoke() -> TestOutcome {
     let reloaded = XWingEncryptionKeyring::new(XWingKeyPair::from_xwing_seed(
         XWingKeyPurpose::PushTeaser,
         seed,
-    ));
+    )?);
     let sealed = seal_push_teaser(
         &teaser_context(&ctx)?,
         reloaded.active_public_key(),

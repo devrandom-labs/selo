@@ -1,6 +1,6 @@
 //! Loopback mTLS deployment fixtures for `selo-node` integration campaigns.
 
-mod tls;
+pub(crate) mod tls;
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::error::Error;
@@ -12,8 +12,8 @@ use bombay::ports::identity::{
     AuthorityTime, AuthorizationDenial, AuthorizationRefusal, CallerSession, DelegationDepth,
     DelegationGrant, DelegationRoot, DeploymentId, DiscoveryEpoch, EvidenceClaims,
     ForwardingRefusal, GrantParent, HostedActor, HostingGrant, IdentityNameError, IssuerAuthority,
-    NodeAid, Operation, OperationPermission, PrincipalAid, RequestBinding, RequestScope,
-    TopicAuthorityRequest, TopicName, TopicPublicationBinding, VerificationEpoch,
+    NodeAid, Operation, OperationPermission, PrincipalAid, ProtocolName, RequestBinding,
+    RequestScope, TopicAuthorityRequest, TopicName, TopicPublicationBinding, VerificationEpoch,
 };
 use bombay::remote::{Network, OwnedResponderAuthority};
 use selo_bombay::{
@@ -46,7 +46,7 @@ pub(crate) const GATEWAY_SEED: u8 = 0xE2;
 pub(crate) const PUSH_SEED: u8 = 0xE3;
 pub(crate) const WITNESS_2_SEED: u8 = 0xE4;
 pub(crate) const WITNESS_3_SEED: u8 = 0xE5;
-const CONTROLLER_SEED: u8 = 0x71;
+pub(crate) const CONTROLLER_SEED: u8 = 0x71;
 pub(crate) const PHONE_SEED: u8 = 0x72;
 pub(crate) const LAPTOP_SEED: u8 = 0x73;
 const TLS_SEED: u8 = 0x51;
@@ -80,6 +80,7 @@ const DELEGATED_OPERATIONS: [(&str, &[&str]); 4] = [
             "publish_directory",
             "resolve_handle",
             "resolve_trusted_senders",
+            "device_standing",
         ],
     ),
     (
@@ -259,11 +260,11 @@ impl DelegationSource for HubGrants {
         Ok(vec![SignedDelegationGrant::sign(grant, host_key, None)?])
     }
 
-    fn grant_issuer(&self, target: &NodeAid) -> Option<PrincipalAid> {
+    fn grant_issuer(&self, target: &NodeAid, _protocol: &ProtocolName) -> Option<PrincipalAid> {
         Some(PrincipalAid::from(target.clone()))
     }
 
-    fn authority_revision(&self, _target: &NodeAid) -> Option<u64> {
+    fn authority_revision(&self, _target: &NodeAid, _protocol: &ProtocolName) -> Option<u64> {
         Some(HOST_REVISION)
     }
 
@@ -276,9 +277,14 @@ impl DelegationSource for HubGrants {
     }
 }
 
+#[allow(
+    dead_code,
+    reason = "shared across single-hub and multi-witness integration test binaries"
+)]
 #[derive(Clone, Copy)]
 pub(crate) enum MeshPlacement {
     Listening,
+    Peer,
     Connecting,
 }
 
@@ -294,7 +300,7 @@ pub(crate) struct MeshHousehold {
 fn establish_household() -> Fallible<(MeshHousehold, Vec<u8>, [Vec<u8>; 2])> {
     let verifier = Verifier::new(VerificationPolicy::standard());
     let controller_custody = custody(CONTROLLER_SEED)?;
-    let controller = incept(
+    let mut controller = incept(
         &controller_custody,
         &InceptionConfig::from_custody(&controller_custody)?,
     )?;
@@ -313,7 +319,7 @@ fn establish_household() -> Fallible<(MeshHousehold, Vec<u8>, [Vec<u8>; 2])> {
         &InceptionConfig::from_custody(&laptop_custody)?,
     )?;
     let anchor = interact(
-        &controller.controller,
+        &mut controller.controller,
         &controller_custody,
         &inception,
         vec![phone.anchor_seal.clone(), laptop.anchor_seal.clone()],
@@ -410,6 +416,7 @@ impl LoopbackDeployment {
     fn network(&self, placement: MeshPlacement) -> Network {
         match placement {
             MeshPlacement::Listening => self.tls.listening(self.port),
+            MeshPlacement::Peer => self.tls.peer(self.port),
             MeshPlacement::Connecting => self.tls.connecting(self.port),
         }
     }

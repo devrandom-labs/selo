@@ -23,7 +23,7 @@ use bombay::ports::identity::{
     ActorName, PrincipalAid, RuntimeSessionId, ScopedActorId, TopicPublisherId,
 };
 use bombay::prelude::*;
-use bombay::remote::OperationMutability;
+use bombay::remote::{OperationMutability, RevocationFloorState};
 use bytes::Bytes;
 use kel_fixtures::{
     RotationSpec, WitnessSet, controller_key, digest_seal, inception, interaction, rotation,
@@ -33,8 +33,8 @@ use keri::KeyStateSnapshot;
 use mnesis_inmemory::InMemoryStore;
 use mnesis_store::Store;
 use selo_actors::{
-    CompareServedFrames, DuplicityEntity, EvictController, FrameComparisonVerdict, KelCborCodec,
-    StoreFault, WatcherBackend, WatcherIngress, WatcherWorker, WitnessFault,
+    CompareServedFrames, DuplicityEntity, EvictController, EvictionOutcome, FrameComparisonVerdict,
+    KelCborCodec, StoreFault, WatcherBackend, WatcherIngress, WatcherWorker, WitnessFault,
     WitnessSyncCoordinator,
 };
 use selo_bombay::{
@@ -54,16 +54,16 @@ async fn within<Work: Future>(work: Work) -> Result<Work::Output, Box<dyn Error>
 
 #[derive(Default)]
 struct RecordedEvictions {
-    evicted: Vec<(ControllerAid, u64)>,
+    evicted: Vec<ControllerAid>,
 }
 
 #[bombay::actor]
 impl RecordedEvictions {
-    fn record(&mut self, controller: ControllerAid, revision: u64) {
-        self.evicted.push((controller, revision));
+    fn record(&mut self, controller: ControllerAid) {
+        self.evicted.push(controller);
     }
 
-    fn all(&self) -> Vec<(ControllerAid, u64)> {
+    fn all(&self) -> Vec<ControllerAid> {
         self.evicted.clone()
     }
 }
@@ -84,15 +84,8 @@ impl Service<EvictController, StoreFault> for RecordingEvictor {
         evictor: Self,
         operation: EvictController,
     ) -> Outcome<EvictController, StoreFault> {
-        match evictor
-            .log
-            .record(
-                operation.controller.clone(),
-                operation.min_authority_revision,
-            )
-            .await
-        {
-            Ok(()) => Outcome::Completed(()),
+        match evictor.log.record(operation.controller.clone()).await {
+            Ok(()) => Outcome::Completed(RevocationFloorState::Exact),
             Err(err) => Outcome::Uncertain {
                 operation,
                 reason: StoreFault::new(err),
@@ -170,7 +163,8 @@ impl RunningWatcher {
                 .actor(DuplicityEntity)
                 .actor(RecordedEvictions::default())
                 .actor_with(move |ctx| {
-                    let backend = WatcherBackend::new(ctx.entities::<DuplicityEntity, _>());
+                    let backend =
+                        WatcherBackend::new(ctx.entities_read_only::<DuplicityEntity, _>());
                     WatcherWorker::new(capacity)
                         .stop_on_shutdown()
                         .with_interpreter(move || backend.clone())
@@ -327,9 +321,14 @@ async fn equivocating_controller_is_convicted_idempotently_and_evicted() -> Test
     let first_evidence = match convicted {
         Outcome::Completed(FrameComparisonVerdict::ControllerDuplicitous {
             evidence,
-            eviction_confirmed,
+            eviction,
         }) => {
-            assert!(eviction_confirmed);
+            assert_eq!(
+                eviction,
+                EvictionOutcome::Confirmed {
+                    floor_state: RevocationFloorState::Exact,
+                }
+            );
             evidence
         }
         Outcome::Completed(_) | Outcome::Rejected { .. } | Outcome::Uncertain { .. } => {
@@ -367,7 +366,7 @@ async fn equivocating_controller_is_convicted_idempotently_and_evicted() -> Test
     );
     assert_eq!(
         within(watcher.evictions.all()).await??.first(),
-        Some(&(fx.subject, 2))
+        Some(&fx.subject)
     );
     watcher.shutdown().await
 }

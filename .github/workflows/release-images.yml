@@ -1,0 +1,235 @@
+# Multi-arch (`linux/amd64` + `linux/arm64`) Nix OCI release pipeline for `selo-node`.
+# Publishes to GHCR (`ghcr.io/devrandom-labs/selo-node`) and Docker Hub (when secrets are
+# configured), signs with keyless `cosign`, and attaches GitHub SLSA Build Level 2 provenance.
+# Strictly OSS: contains zero cloud-provider IaC or deployment infrastructure.
+name: Release Multi-Arch OCI Images
+
+on:
+  push:
+    tags:
+      - 'v*.*.*'
+  pull_request:
+    paths:
+      - 'flake.nix'
+      - 'flake.lock'
+      - '.github/workflows/build-oci-reusable.yml'
+      - '.github/workflows/release-images.yml'
+  workflow_dispatch:
+    inputs:
+      publish:
+        description: Publish multi-arch manifest to registries (false = dry-run build only)
+        required: false
+        default: false
+        type: boolean
+
+concurrency:
+  group: release-images-${{ github.ref }}
+  cancel-in-progress: ${{ !startsWith(github.ref, 'refs/tags/') }}
+
+permissions:
+  contents: read
+
+jobs:
+  build_amd64:
+    name: Build linux/amd64 OCI
+    permissions:
+      actions: write
+      contents: read
+    uses: ./.github/workflows/build-oci-reusable.yml
+    with:
+      arch: amd64
+      runner: ubuntu-latest
+      image-name: selo-node
+
+  build_arm64:
+    name: Build linux/arm64 OCI
+    permissions:
+      actions: write
+      contents: read
+    uses: ./.github/workflows/build-oci-reusable.yml
+    with:
+      arch: arm64
+      runner: ubuntu-24.04-arm
+      image-name: selo-node
+
+  publish_manifest:
+    name: Publish, Sign & Attest Multi-Arch Manifest
+    needs:
+      - build_amd64
+      - build_arm64
+    if: >-
+      github.repository == 'devrandom-labs/selo' &&
+      (startsWith(github.ref, 'refs/tags/v') ||
+       (github.event_name == 'workflow_dispatch' && inputs.publish == true))
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    permissions:
+      contents: read
+      packages: write
+      id-token: write
+      attestations: write
+    env:
+      GHCR_IMAGE: ghcr.io/devrandom-labs/selo-node
+      DOCKERHUB_IMAGE: devrandomlabs/selo-node
+    steps:
+      - name: Download amd64 OCI artifact
+        uses: actions/download-artifact@95815c38cf2ff2164869cbab79da8d1f422bc89e # v4.2.1
+        with:
+          name: oci-selo-node-amd64
+          path: dist
+
+      - name: Download arm64 OCI artifact
+        uses: actions/download-artifact@95815c38cf2ff2164869cbab79da8d1f422bc89e # v4.2.1
+        with:
+          name: oci-selo-node-arm64
+          path: dist
+
+      - name: Extract OCI metadata and tags (GHCR)
+        id: meta_ghcr
+        uses: docker/metadata-action@902fa8ec7d6ecbf8d84d538b9b233a880e428804 # v5.7.0
+        with:
+          images: ${{ env.GHCR_IMAGE }}
+          tags: |
+            type=semver,pattern={{version}}
+            type=semver,pattern={{major}}.{{minor}}
+            type=sha,prefix=sha-
+
+      - name: Log in to GitHub Container Registry
+        uses: docker/login-action@74a5d142397b4f367a81961eba4e8cd7edddf772 # v3.4.0
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Check Docker Hub credentials availability
+        id: dockerhub_check
+        shell: bash
+        env:
+          DH_USER: ${{ secrets.DOCKERHUB_USERNAME }}
+          DH_TOKEN: ${{ secrets.DOCKERHUB_TOKEN }}
+        run: |
+          if [[ -n "${DH_USER}" && -n "${DH_TOKEN}" ]]; then
+            echo "enabled=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "enabled=false" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Log in to Docker Hub (when configured)
+        if: steps.dockerhub_check.outputs.enabled == 'true'
+        uses: docker/login-action@74a5d142397b4f367a81961eba4e8cd7edddf772 # v3.4.0
+        with:
+          username: ${{ secrets.DOCKERHUB_USERNAME }}
+          password: ${{ secrets.DOCKERHUB_TOKEN }}
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@b5ca514318bd6ebac0fb2aedd5d36ec1b5c232a2 # v3.10.0
+
+      - name: Install cosign
+        uses: sigstore/cosign-installer@d7d6bc7722e3daa8354c50bcb52f4837da5e9b6a # v3.8.1
+
+      - name: Push per-arch images and assemble multi-arch OCI manifest (GHCR)
+        id: push_ghcr
+        shell: bash
+        env:
+          TAGS: ${{ steps.meta_ghcr.outputs.tags }}
+        run: |
+          set -euo pipefail
+          load_and_push() {
+            local tar_path="$1"
+            local arch="$2"
+            local out
+            out="$(docker load -i "$tar_path")"
+            printf '%s\n' "$out" >&2
+            local loaded_ref
+            loaded_ref="$(printf '%s\n' "$out" | awk '/Loaded image:/ {print $3; exit}')"
+            test -n "$loaded_ref"
+            local arch_ref="${GHCR_IMAGE}:arch-${arch}-${GITHUB_SHA}"
+            docker tag "$loaded_ref" "$arch_ref" >&2
+            docker push "$arch_ref" >&2
+            local digest_ref
+            digest_ref="$(docker inspect --format '{{range .RepoDigests}}{{println .}}{{end}}' "$arch_ref" | grep "^${GHCR_IMAGE}@" | head -n 1)"
+            test -n "$digest_ref"
+            printf '%s\n' "$digest_ref"
+          }
+
+          amd64_digest="$(load_and_push dist/selo-node-amd64.tar.gz amd64)"
+          arm64_digest="$(load_and_push dist/selo-node-arm64.tar.gz arm64)"
+
+          primary_tag=""
+          while IFS= read -r tag; do
+            [[ -z "$tag" ]] && continue
+            docker buildx imagetools create -t "$tag" "$amd64_digest" "$arm64_digest"
+            if [[ -z "$primary_tag" ]]; then
+              primary_tag="$tag"
+            fi
+          done <<< "$TAGS"
+
+          manifest_digest="$(docker buildx imagetools inspect "$primary_tag" --format '{{json .Manifest.Digest}}' | tr -d '"')"
+          echo "digest=${manifest_digest}" >> "$GITHUB_OUTPUT"
+          echo "primary_tag=${primary_tag}" >> "$GITHUB_OUTPUT"
+          echo "amd64_digest=${amd64_digest}" >> "$GITHUB_OUTPUT"
+          echo "arm64_digest=${arm64_digest}" >> "$GITHUB_OUTPUT"
+
+      - name: Sign GHCR multi-arch manifest with keyless cosign
+        shell: bash
+        run: |
+          set -euo pipefail
+          cosign sign --yes "${GHCR_IMAGE}@${{ steps.push_ghcr.outputs.digest }}"
+
+      - name: Attest SLSA Build Level 2 provenance (GHCR)
+        uses: actions/attest-build-provenance@c074443f1aee8d4aeeae555aebba3282517141b2 # v2.2.3
+        with:
+          subject-name: ${{ env.GHCR_IMAGE }}
+          subject-digest: ${{ steps.push_ghcr.outputs.digest }}
+          push-to-registry: true
+
+      - name: Push per-arch images and assemble multi-arch OCI manifest (Docker Hub, when configured)
+        if: steps.dockerhub_check.outputs.enabled == 'true'
+        id: push_dockerhub
+        shell: bash
+        env:
+          TAGS: ${{ steps.meta_ghcr.outputs.tags }}
+        run: |
+          set -euo pipefail
+          load_and_push_dh() {
+            local tar_path="$1"
+            local arch="$2"
+            local out
+            out="$(docker load -i "$tar_path")"
+            printf '%s\n' "$out" >&2
+            local loaded_ref
+            loaded_ref="$(printf '%s\n' "$out" | awk '/Loaded image:/ {print $3; exit}')"
+            test -n "$loaded_ref"
+            local arch_ref="${DOCKERHUB_IMAGE}:arch-${arch}-${GITHUB_SHA}"
+            docker tag "$loaded_ref" "$arch_ref" >&2
+            docker push "$arch_ref" >&2
+            local digest_ref
+            digest_ref="$(docker inspect --format '{{range .RepoDigests}}{{println .}}{{end}}' "$arch_ref" | grep "^${DOCKERHUB_IMAGE}@" | head -n 1)"
+            test -n "$digest_ref"
+            printf '%s\n' "$digest_ref"
+          }
+
+          dh_amd64_digest="$(load_and_push_dh dist/selo-node-amd64.tar.gz amd64)"
+          dh_arm64_digest="$(load_and_push_dh dist/selo-node-arm64.tar.gz arm64)"
+
+          primary_dh=""
+          while IFS= read -r ghcr_tag; do
+            [[ -z "$ghcr_tag" ]] && continue
+            suffix="${ghcr_tag#*:}"
+            dh_tag="${DOCKERHUB_IMAGE}:${suffix}"
+            docker buildx imagetools create -t "$dh_tag" "$dh_amd64_digest" "$dh_arm64_digest"
+            if [[ -z "$primary_dh" ]]; then
+              primary_dh="$dh_tag"
+            fi
+          done <<< "$TAGS"
+          dh_digest="$(docker buildx imagetools inspect "$primary_dh" --format '{{json .Manifest.Digest}}' | tr -d '"')"
+          cosign sign --yes "${DOCKERHUB_IMAGE}@${dh_digest}"
+          echo "digest=${dh_digest}" >> "$GITHUB_OUTPUT"
+
+      - name: Attest SLSA Build Level 2 provenance (Docker Hub, when configured)
+        if: steps.dockerhub_check.outputs.enabled == 'true'
+        uses: actions/attest-build-provenance@c074443f1aee8d4aeeae555aebba3282517141b2 # v2.2.3
+        with:
+          subject-name: index.docker.io/${{ env.DOCKERHUB_IMAGE }}
+          subject-digest: ${{ steps.push_dockerhub.outputs.digest }}
+          push-to-registry: true

@@ -288,6 +288,27 @@ pub enum HandleResolution {
     Unclaimed,
 }
 
+/// Query a delegated device's current BADA directory standing under its root controller.
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct DeviceStandingQuery {
+    /// Root controller whose directory is queried.
+    pub controller: ControllerAid,
+    /// Delegated device whose standing is checked.
+    pub device: DeviceNodeAid,
+}
+
+/// Whether a delegated device is currently listed in its root controller's BADA directory.
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub enum DeviceStanding {
+    /// The device is actively listed (`/end/role/add` is the latest BADA record).
+    Listed,
+    /// The device was explicitly withdrawn (`/end/role/cut` is the latest BADA record).
+    Withdrawn,
+    /// The controller has no directory record for this device.
+    Unlisted,
+}
+
 /// Why the registrar refused a call.
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize, thiserror::Error)]
 pub enum RegistrarRefusal {

@@ -11,19 +11,10 @@ pub const MAX_FRAME_BATCH_ITEMS: usize = 64;
 
 /// Most frame bytes one batch may carry: one maximum-size frame and half of another.
 ///
-/// The bound is what the mesh delivers promptly, not what its wire limit admits. Under
-/// `Network::with_high_assurance_buffers` a link batch holds 65,535 bytes and
-/// `bombay-rs 0.20.0` queues five of them per link (devrandom-labs/bombay#1009). Measured
-/// over loopback mTLS:
-///
-/// - a message that fits four batches (262,140 bytes) is delivered and its query completes;
-/// - a reply that needs the fifth is delivered, but a read-only query for it completes only
-///   when the caller's timeout expires (259,750 frame bytes answered in 8 ms, 260,000 took
-///   the whole timeout);
-/// - a message that needs a sixth is dropped (320,072 frame bytes arrived, 330,072 never did).
-///
-/// Three quarters of the four prompt batches go to frames. The remaining 65,532 bytes carry
-/// the per-item metadata, the envelope header, and the proof.
+/// Sized conservatively so a full batch plus per-item metadata, envelope header, and proof
+/// stays well within [`HIGH_ASSURANCE_MESH_WIRE_LIMITS`](bombay::remote::HIGH_ASSURANCE_MESH_WIRE_LIMITS)
+/// and delivers promptly over [`WireProfile::HighAssurance`](bombay::remote::WireProfile::HighAssurance)
+/// (64 KiB − 1 link batches, 32 queued data batches, 1 MiB reassembly, flushed TLS writes).
 pub const MAX_FRAME_BATCH_BYTES: usize = 196_608;
 
 /// Most key events one KEL range query may ask for.

@@ -77,6 +77,9 @@ pub struct ResolvedWitnessKel {
     pub tip_said: EventSaid,
     /// Whether an authenticated under-`toad` tail was observed past the accepted prefix.
     pub tail_status: WitnessTailStatus,
+    /// Worst tail status across every ancestor delegator in the chain (`Clean` for root AIDs,
+    /// `PendingTail` if any ancestor has an unwitnessed tail; `N5`).
+    pub ancestor_tail_status: WitnessTailStatus,
 }
 
 /// Failure resolving a KEL across a witness pool.
@@ -207,12 +210,15 @@ impl<Id: MeshIdentity + 'static> WitnessPoolClient<Id> {
         T: Send + 'static,
         F: FnOnce() -> T + Send + 'static,
     {
-        let _permit = Arc::clone(&self.verification_gate)
+        let permit = Arc::clone(&self.verification_gate)
             .try_acquire_owned()
             .map_err(|_closed_or_busy| KelResolutionError::Overloaded)?;
-        spawn_blocking(work)
-            .await
-            .map_err(|_join| KelResolutionError::BackendUnavailable)
+        spawn_blocking(move || {
+            let _permit = permit;
+            work()
+        })
+        .await
+        .map_err(|_join| KelResolutionError::BackendUnavailable)
     }
 
     fn start_gatherer(
@@ -309,6 +315,11 @@ impl<Id: MeshIdentity + 'static> WitnessPoolClient<Id> {
                 .await?;
             if let Some(prev) = layers.last() {
                 delegator_chain_frames.push(prev.frames.clone());
+                if !matches!(prev.tail_status, WitnessTailStatus::Clean) {
+                    resolved.ancestor_tail_status = prev.tail_status;
+                } else if !matches!(prev.ancestor_tail_status, WitnessTailStatus::Clean) {
+                    resolved.ancestor_tail_status = prev.ancestor_tail_status;
+                }
             }
             resolved
                 .delegator_chain_frames
@@ -710,9 +721,9 @@ mod tests {
         incepted.controller.observe_kel(&icp_kel)?;
 
         // Thief gets two interaction events (sn=1, sn=2) fully receipted!
-        let thief_at_icp = incepted.controller.clone();
+        let mut thief_at_icp = incepted.controller.clone();
         let mut thief_ledger = thief_at_icp.clone();
-        let ixn1 = interact(&thief_ledger, &thief_custody, &icp_kel, vec![])?;
+        let ixn1 = interact(&mut thief_ledger, &thief_custody, &icp_kel, vec![])?;
         let r1_1 = sign_receipt_frame(&w1_k, 0, &ixn1.interaction_frame)?;
         let r1_2 = sign_receipt_frame(&w2_k, 1, &ixn1.interaction_frame)?;
         let s01 = [
@@ -725,7 +736,7 @@ mod tests {
         let kel_01 = Verifier::new(VerificationPolicy::standard()).verify_kel_stream(&s01)?;
         thief_ledger.observe_kel(&kel_01)?;
 
-        let ixn2 = interact(&thief_ledger, &thief_custody, &kel_01, vec![])?;
+        let ixn2 = interact(&mut thief_ledger, &thief_custody, &kel_01, vec![])?;
         let r2_1 = sign_receipt_frame(&w1_k, 0, &ixn2.interaction_frame)?;
         let r2_2 = sign_receipt_frame(&w2_k, 1, &ixn2.interaction_frame)?;
         let s02 = [
@@ -813,7 +824,7 @@ mod tests {
 
         // Conflicting interaction at sn=1 (NOT a superseding rotation) MUST be Conflict!
         let conflicting_ixn = interact(
-            &thief_at_icp,
+            &mut thief_at_icp,
             &thief_custody,
             &icp_kel,
             vec![keri_events::Seal::Digest {
@@ -909,6 +920,114 @@ mod tests {
         })
         .await;
         assert!(matches!(err, Err(KelResolutionError::Conflict)));
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn lagging_witness_behind_superseding_recovery_resolves_winning_quorum() -> TestResult {
+        let (w1_k, w1_aid) = make_witness(0xD1)?;
+        let (w2_k, w2_aid) = make_witness(0xD2)?;
+        let (w3_k, w3_aid) = make_witness(0xD3)?;
+        let witnesses = vec![
+            w1_aid.as_basic_prefix().clone(),
+            w2_aid.as_basic_prefix().clone(),
+            w3_aid.as_basic_prefix().clone(),
+        ];
+
+        let mut seed = [0x51u8; 32];
+        let mut custody =
+            SoftwareCustody::from_seed(KeyAlgorithm::Ed25519, SecretSeed::from_bytes(&mut seed)?)?;
+        let mut incepted = incept(
+            &custody,
+            &InceptionConfig::from_custody(&custody)?.with_witnesses(witnesses, Some(2)),
+        )?;
+        let r0_1 = sign_receipt_frame(&w1_k, 0, &incepted.inception_frame)?;
+        let r0_2 = sign_receipt_frame(&w2_k, 1, &incepted.inception_frame)?;
+        let r0_3 = sign_receipt_frame(&w3_k, 2, &incepted.inception_frame)?;
+        let icp_stream = [
+            incepted.inception_frame.as_bytes(),
+            r0_1.as_bytes(),
+            r0_2.as_bytes(),
+        ]
+        .concat();
+        let icp_kel =
+            Verifier::new(VerificationPolicy::standard()).verify_kel_stream(&icp_stream)?;
+        incepted.controller.observe_kel(&icp_kel)?;
+
+        let mut ixn_ledger = incepted.controller.clone();
+        let ixn1 = interact(&mut ixn_ledger, &custody, &icp_kel, vec![])?;
+        let r1_ixn_1 = sign_receipt_frame(&w1_k, 0, &ixn1.interaction_frame)?;
+        let r1_ixn_3 = sign_receipt_frame(&w3_k, 2, &ixn1.interaction_frame)?;
+
+        let cmd = RotationCommandId::new([0x55; 16])?;
+        let pending = prepare_rotation(
+            &mut incepted.controller,
+            &mut custody,
+            &icp_kel,
+            &RotationPlan::new(cmd, KeyAlgorithm::Ed25519).with_witness_changes(
+                Vec::new(),
+                Vec::new(),
+                Some(2),
+            ),
+        )?;
+        let rot = pending.rotation_frame().clone();
+        let r1_rot_1 = sign_receipt_frame(&w1_k, 0, &rot)?;
+        let r1_rot_2 = sign_receipt_frame(&w2_k, 1, &rot)?;
+        let quorum = NonZeroUsize::new(2).ok_or("nonzero")?;
+
+        // W1 + W2 hold the superseding recovery rotation; lagging W3 still serves the superseded ixn.
+        let gathered = GatheredSubjectCandidates::from_outcomes(
+            &incepted.aid,
+            vec![
+                WitnessFetchOutcome::Complete {
+                    kel_frames: vec![incepted.inception_frame.clone(), rot.clone()],
+                    receipts: vec![r0_1.clone(), r1_rot_1.clone()],
+                },
+                WitnessFetchOutcome::Complete {
+                    kel_frames: vec![incepted.inception_frame.clone(), rot.clone()],
+                    receipts: vec![r0_2.clone(), r1_rot_2.clone()],
+                },
+                WitnessFetchOutcome::Complete {
+                    kel_frames: vec![
+                        incepted.inception_frame.clone(),
+                        ixn1.interaction_frame.clone(),
+                    ],
+                    receipts: vec![r0_3.clone(), r1_ixn_1.clone(), r1_ixn_3.clone()],
+                },
+            ],
+            &[],
+        );
+        let resolved = select_quorum_verified_kel(&gathered, None, quorum)?;
+        assert_eq!(resolved.verified.state().sn().value(), 1);
+        assert_eq!(
+            resolved.verified.events()[1].coordinate().said().to_qb64(),
+            Verifier::new(VerificationPolicy::standard())
+                .parse_event_frame(rot.shared().clone())?
+                .event()
+                .said()
+                .to_qb64()
+        );
+
+        // Only 1 recovered witness + 1 lagging witness -> BackendUnavailable (not Conflict),
+        // so resumable gathering waits for the 3rd witness!
+        let partial = GatheredSubjectCandidates::from_outcomes(
+            &incepted.aid,
+            vec![
+                WitnessFetchOutcome::Complete {
+                    kel_frames: vec![incepted.inception_frame.clone(), rot],
+                    receipts: vec![r0_1, r1_rot_1, r0_2, r1_rot_2],
+                },
+                WitnessFetchOutcome::Complete {
+                    kel_frames: vec![incepted.inception_frame, ixn1.interaction_frame],
+                    receipts: vec![r0_3, r1_ixn_1, r1_ixn_3],
+                },
+            ],
+            &[],
+        );
+        assert!(matches!(
+            select_quorum_verified_kel(&partial, None, quorum),
+            Err(KelResolutionError::BackendUnavailable)
+        ));
         Ok(())
     }
 }

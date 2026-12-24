@@ -31,7 +31,7 @@ pub use transport::{
 };
 pub use worker::{
     DEFAULT_ADMISSION_TIMEOUT, DEFAULT_DISPATCH_TIMEOUT, DEFAULT_PACER_CAPACITY,
-    DEFAULT_PACER_IDLE_PASSIVATION, DEFAULT_PUSH_IN_FLIGHT, PushLifecycle, PushReceiveError,
-    PushShutdownError, PushStartupError, PushWorkerConfig, PushWorkerMetrics, PushWorkerNode,
-    WakeSubscriberAnchor, should_admit_provenance, start_push_worker,
+    DEFAULT_PACER_IDLE_PASSIVATION, DEFAULT_PUSH_IN_FLIGHT, PushReceiveError, PushShutdownError,
+    PushStartupError, PushWorkerConfig, PushWorkerMetrics, PushWorkerNode, WakeSubscriberAnchor,
+    should_admit_provenance, start_push_worker,
 };

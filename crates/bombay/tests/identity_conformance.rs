@@ -46,7 +46,7 @@ use selo_bombay::{
 use selo_core::{
     ControllerAid, InceptionConfig, InfraNodeAid, KeyAlgorithm, KeyTransferability,
     RoleIdentifierError, RotationCommandId, RotationPlan, SecretSeed, Signer, SoftwareCustody,
-    SoftwareKeyPair, incept, prepare_rotation,
+    SoftwareKeyPair, finalize_rotation, incept, prepare_rotation,
 };
 use selo_verify::{VerificationPolicy, Verifier};
 
@@ -2141,11 +2141,11 @@ fn selo_mesh_identity_fail_closed_clock_freshness_limits_and_static_source() -> 
 
     let static_src = StaticDelegationSource::new(grants.clone());
     assert_eq!(
-        static_src.grant_issuer(&binding.target.node),
+        static_src.grant_issuer(&binding.target.node, &binding.scope.protocol),
         Some(binding.grant_issuer.clone())
     );
     assert_eq!(
-        static_src.authority_revision(&binding.target.node),
+        static_src.authority_revision(&binding.target.node, &binding.scope.protocol),
         Some(binding.authority_revision)
     );
 
@@ -2460,5 +2460,283 @@ async fn a_fresh_envelope_over_an_expired_grant_is_stale() -> TestOutcome {
         caller.protect(request).await,
         Err(SeloIdentityError::ProofStale)
     ));
+    Ok(())
+}
+
+fn simple_request_binding(
+    caller_principal: &PrincipalAid,
+    host_infra: &InfraNodeAid,
+    deployment: &str,
+    runtime: &str,
+) -> Result<RequestBinding, Box<dyn std::error::Error>> {
+    Ok(RequestBinding {
+        caller: CallerSession {
+            principal: caller_principal.clone(),
+            runtime: name(runtime)?,
+        },
+        deployment: name(deployment)?,
+        scope: RequestScope {
+            tenant: name("selo-tenant")?,
+            actor: ScopedActorId {
+                controller: caller_principal.clone(),
+                name: name("witness")?,
+            },
+            protocol: name("witness-v1")?,
+            operation: Operation {
+                name: name("submit_event")?,
+                permission: OperationPermission::Send,
+            },
+        },
+        target: ActorHost {
+            node: infra_mesh_node(host_infra)?,
+            runtime: name("selo-test-host")?,
+            generation: 1,
+        },
+        sequence: 1,
+        grant_issuer: caller_principal.clone(),
+        authority_revision: 1,
+        forwarding: None,
+    })
+}
+
+#[tokio::test]
+async fn pq_mldsa65_transferable_controller_proof_and_delegation_roundtrip() -> TestOutcome {
+    let mut caller_seed = [0x91u8; 32];
+    let caller_custody = SoftwareCustody::from_seed(
+        KeyAlgorithm::MlDsa65,
+        SecretSeed::from_bytes(&mut caller_seed)?,
+    )?;
+    let icp = incept(
+        &caller_custody,
+        &InceptionConfig::from_custody(&caller_custody)?,
+    )?;
+
+    let host_key = make_keypair(
+        KeyAlgorithm::Ed25519,
+        KeyTransferability::NonTransferable,
+        0x92,
+    )?;
+    let host_infra = bootstrap_infra_node_aid(&host_key)?;
+    let mut dir = VerifiedKelDirectory::new(
+        Verifier::new(VerificationPolicy::standard()),
+        BTreeSet::from([host_infra.clone()]),
+        VerificationEpoch(1),
+        AuthorityTime(10),
+    );
+    let caller_principal = dir.register_kel(icp.inception_frame.as_bytes())?;
+    let dir = Arc::new(dir);
+
+    let binding = simple_request_binding(&caller_principal, &host_infra, "selo-pq", "selo-pq-rt")?;
+    let host_principal = PrincipalAid::from(infra_mesh_node(&host_infra)?);
+    let binding = RequestBinding {
+        grant_issuer: host_principal.clone(),
+        ..binding
+    };
+    let grant = DelegationGrant {
+        id: "EGZpeHR1cmUtcHFncmFudAAAAAAAAAAAAAAAAAAAAAAA".parse()?,
+        deployment: binding.deployment.clone(),
+        parent: GrantParent::Root,
+        issuer: host_principal.clone(),
+        subject: caller_principal.clone(),
+        issuer_revision: 1,
+        expires_at: AuthorityTime(100),
+        scopes: BTreeSet::from([binding.scope.clone()]),
+    };
+    let signed_grant = SignedDelegationGrant::sign(grant, &host_key, None)?;
+    let caller = SeloIdentityProvider::new(
+        caller_principal,
+        caller_custody,
+        Some(0),
+        Arc::clone(&dir),
+        StaticDelegationSource::new(vec![signed_grant]),
+        PROOF_TTL,
+    )?;
+    let host = SeloIdentityProvider::new(
+        host_principal,
+        host_key,
+        None,
+        dir,
+        StaticDelegationSource::empty(),
+        PROOF_TTL,
+    )?;
+
+    let payload = b"pq-protected-request";
+    let proof = caller
+        .protect(ProtectionInput {
+            protected: payload,
+            subject: ProofSubject::Request(&binding),
+        })
+        .await?;
+    let claims = host
+        .verify(VerificationInput {
+            protected: payload,
+            proof: &proof,
+            context: VerificationContext::InboundRequest {
+                deployment: &binding.deployment,
+            },
+        })
+        .await
+        .map_err(|err| format!("ML-DSA-65 proof verification failed: {err:?}"))?;
+    let ProofEvidence::Request {
+        binding: verified_binding,
+        delegation,
+    } = &claims.proof
+    else {
+        return Err(format!("expected Request proof, got {:?}", claims.proof).into());
+    };
+    assert_eq!(verified_binding.caller, binding.caller);
+    assert_eq!(delegation.grants().len(), 1);
+    Ok(())
+}
+
+struct MismatchTrackingDirectory {
+    inner: VerifiedKelDirectory,
+    mismatches: Arc<Mutex<Vec<PrincipalAid>>>,
+}
+
+impl KeyDirectory for MismatchTrackingDirectory {
+    fn current_epoch(&self) -> Result<VerificationEpoch, KeyLookupError> {
+        self.inner.current_epoch()
+    }
+
+    fn current_time(&self) -> Result<AuthorityTime, KeyLookupError> {
+        self.inner.current_time()
+    }
+
+    fn infra_trust(&self, aid: &InfraNodeAid) -> Result<InfraTrustStatus, KeyLookupError> {
+        self.inner.infra_trust(aid)
+    }
+
+    fn lookup_key_authority(
+        &self,
+        aid: &PrincipalAid,
+    ) -> Result<ResolvedKeyAuthority, KeyLookupError> {
+        self.inner.lookup_key_authority(aid)
+    }
+
+    fn on_signature_mismatch(&self, aid: &PrincipalAid) {
+        if let Ok(mut list) = self.mismatches.lock() {
+            list.push(aid.clone());
+        }
+    }
+}
+
+fn prepare_rotated_caller_custody() -> Result<(SoftwareCustody, Vec<u8>), Box<dyn std::error::Error>>
+{
+    let mut caller_seed = [0xA1u8; 32];
+    let mut caller_custody = SoftwareCustody::from_seed(
+        KeyAlgorithm::Ed25519,
+        SecretSeed::from_bytes(&mut caller_seed)?,
+    )?;
+    let mut icp = incept(
+        &caller_custody,
+        &InceptionConfig::from_custody(&caller_custody)?,
+    )?;
+    let verifier = Verifier::new(VerificationPolicy::standard());
+    let kel_v0 = verifier.verify_kel_stream(icp.inception_frame.as_bytes())?;
+    let cmd_id = RotationCommandId::new([0xA3u8; 16])?;
+    let pending = prepare_rotation(
+        &mut icp.controller,
+        &mut caller_custody,
+        &kel_v0,
+        &RotationPlan::new(cmd_id, KeyAlgorithm::Ed25519),
+    )?;
+    let rotated_stream = [
+        icp.inception_frame.as_bytes(),
+        pending.rotation_frame().as_bytes(),
+    ]
+    .concat();
+    let rotated_kel =
+        Verifier::new(VerificationPolicy::standard()).verify_kel_stream(&rotated_stream)?;
+    let _finalized = finalize_rotation(
+        &mut icp.controller,
+        &mut caller_custody,
+        &rotated_kel,
+        cmd_id,
+    )?;
+    Ok((caller_custody, icp.inception_frame.as_bytes().to_vec()))
+}
+
+#[tokio::test]
+async fn signature_mismatch_triggers_key_directory_refresh_hook() -> TestOutcome {
+    let (caller_custody, icp_bytes) = prepare_rotated_caller_custody()?;
+    let host_key = make_keypair(
+        KeyAlgorithm::Ed25519,
+        KeyTransferability::NonTransferable,
+        0xA2,
+    )?;
+    let host_infra = bootstrap_infra_node_aid(&host_key)?;
+    let mut inner = VerifiedKelDirectory::new(
+        Verifier::new(VerificationPolicy::standard()),
+        BTreeSet::from([host_infra.clone()]),
+        VerificationEpoch(1),
+        AuthorityTime(10),
+    );
+    let caller_principal = inner.register_kel(&icp_bytes)?;
+    let mismatches = Arc::new(Mutex::new(Vec::new()));
+    let tracked = Arc::new(MismatchTrackingDirectory {
+        inner,
+        mismatches: Arc::clone(&mismatches),
+    });
+
+    let host_principal = PrincipalAid::from(infra_mesh_node(&host_infra)?);
+    let binding = RequestBinding {
+        grant_issuer: host_principal.clone(),
+        ..simple_request_binding(
+            &caller_principal,
+            &host_infra,
+            "selo-stale",
+            "selo-stale-caller",
+        )?
+    };
+    let grant = DelegationGrant {
+        id: "EGZpeHR1cmUtc3RhbGVncmFudAAAAAAAAAAAAAAAAAAA".parse()?,
+        deployment: binding.deployment.clone(),
+        parent: GrantParent::Root,
+        issuer: host_principal.clone(),
+        subject: caller_principal.clone(),
+        issuer_revision: 1,
+        expires_at: AuthorityTime(100),
+        scopes: BTreeSet::from([binding.scope.clone()]),
+    };
+    let signed_grant = SignedDelegationGrant::sign(grant, &host_key, None)?;
+    let caller = SeloIdentityProvider::new(
+        caller_principal.clone(),
+        caller_custody,
+        Some(0),
+        Arc::clone(&tracked),
+        StaticDelegationSource::new(vec![signed_grant]),
+        PROOF_TTL,
+    )?;
+    let host = SeloIdentityProvider::new(
+        host_principal,
+        host_key,
+        None,
+        tracked,
+        StaticDelegationSource::empty(),
+        PROOF_TTL,
+    )?;
+
+    let proof = caller
+        .protect(ProtectionInput {
+            protected: b"rotated-key-payload",
+            subject: ProofSubject::Request(&binding),
+        })
+        .await?;
+    let result = host
+        .verify(VerificationInput {
+            protected: b"rotated-key-payload",
+            proof: &proof,
+            context: VerificationContext::InboundRequest {
+                deployment: &binding.deployment,
+            },
+        })
+        .await;
+    assert!(matches!(result, Err(VerificationFailure::Invalid(_))));
+    let recorded = mismatches
+        .lock()
+        .map_err(|_poison| "lock poisoned")?
+        .clone();
+    assert_eq!(recorded, vec![caller_principal]);
     Ok(())
 }

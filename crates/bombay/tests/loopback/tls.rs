@@ -6,7 +6,7 @@
 use std::fmt::Write as _;
 use std::net::TcpListener;
 
-use bombay::remote::{ConnectionEndpoints, CredentialSource, Network};
+use bombay::remote::{ConnectionEndpoints, CredentialSource, Network, WireProfile};
 use p256::ecdsa::signature::Signer as _;
 use p256::ecdsa::{Signature, SigningKey};
 
@@ -223,12 +223,14 @@ impl LoopbackTls {
 
     /// The node every other node connects to, listening on `port`.
     pub(crate) fn listening(&self, port: u16) -> Network {
-        Network::router(self.endpoints(port), None, self.roots()).with_high_assurance_buffers()
+        Network::router(self.endpoints(port), None, self.roots())
+            .with_wire_profile(WireProfile::HighAssurance)
     }
 
     /// A node that connects out to the listener on `port`.
     pub(crate) fn connecting(&self, port: u16) -> Network {
-        Network::client(self.endpoints(port), self.roots()).with_high_assurance_buffers()
+        Network::client(self.endpoints(port), self.roots())
+            .with_wire_profile(WireProfile::HighAssurance)
     }
 }
 

@@ -335,24 +335,135 @@ fn verify_candidate_stream(
     })
 }
 
-fn candidates_diverge(verified_candidates: &[VerifiedCandidate]) -> bool {
-    for (idx, left) in verified_candidates.iter().enumerate() {
-        for right in verified_candidates.iter().skip(idx + 1) {
-            let shared = left
-                .verified
-                .events()
-                .len()
-                .min(right.verified.events().len());
-            for pos in 0..shared {
-                if left.verified.events()[pos].coordinate().said()
-                    != right.verified.events()[pos].coordinate().said()
-                {
-                    return true;
-                }
-            }
+fn candidates_compatible(left: &VerifiedCandidate, right: &VerifiedCandidate) -> bool {
+    let shared = left
+        .verified
+        .events()
+        .len()
+        .min(right.verified.events().len());
+    for pos in 0..shared {
+        if left.verified.events()[pos].coordinate().said()
+            != right.verified.events()[pos].coordinate().said()
+        {
+            return false;
         }
     }
-    false
+    true
+}
+
+/// Prove via `selo-verify` whether `challenger` legally supersedes `incumbent` under KERI
+/// superseding recovery rules (e.g., when a quorum of witnesses has adopted a recovery
+/// rotation while a lagging witness still serves the superseded interactions).
+fn candidate_legally_supersedes(
+    incumbent: &VerifiedCandidate,
+    challenger: &VerifiedCandidate,
+    delegator_kel: Option<&VerifiedKel>,
+) -> bool {
+    let inc_saids: Vec<EventSaid> = incumbent
+        .verified
+        .events()
+        .iter()
+        .map(|ev| EventSaid::new(ev.coordinate().said().clone()))
+        .collect();
+    let chal_saids: Vec<EventSaid> = challenger
+        .verified
+        .events()
+        .iter()
+        .map(|ev| EventSaid::new(ev.coordinate().said().clone()))
+        .collect();
+    let Some(diverge_pos) = inc_saids
+        .iter()
+        .zip(chal_saids.iter())
+        .enumerate()
+        .find_map(|(pos, (left, right))| (left != right).then_some(pos))
+    else {
+        return false;
+    };
+    let persisted = PersistedKelHistory {
+        frames: incumbent.frames.clone(),
+        event_saids: inc_saids,
+    };
+    let Some(tip) = challenger.verified.events().last() else {
+        return false;
+    };
+    let resolved = ResolvedWitnessKel {
+        frames: challenger.frames.clone(),
+        event_frames: challenger.event_frames.clone(),
+        pooled_receipts: challenger.pooled_receipts.clone(),
+        delegator_chain_frames: Vec::new(),
+        verified: challenger.verified.clone(),
+        tip_said: EventSaid::new(tip.coordinate().said().clone()),
+        tail_status: challenger.tail_status,
+        ancestor_tail_status: WitnessTailStatus::Clean,
+    };
+    verify_superseding_recovery(&persisted, &resolved, diverge_pos, delegator_kel)
+        == KelHistoryDecision::AcceptSupersedingRecovery
+}
+
+/// Partition verified witness candidates into prefix-compatible branches.
+///
+/// - If all candidates agree on one branch, returns that branch.
+/// - If multiple branches exist, checks whether a unique branch legally supersedes every
+///   other branch via KERI superseding recovery. If that winning branch has `>= min_quorum`
+///   witnesses, returns it; if it legally supersedes all others but has `< min_quorum`
+///   witnesses so far, returns [`KelResolutionError::BackendUnavailable`] so the resumable
+///   gatherer can wait for remaining witnesses rather than falsely reporting [`KelResolutionError::Conflict`].
+/// - Any irreconcilable divergence returns [`KelResolutionError::Conflict`].
+fn select_winning_branch(
+    verified_candidates: Vec<VerifiedCandidate>,
+    delegator_kel: Option<&VerifiedKel>,
+    min_quorum: NonZeroUsize,
+) -> Result<Vec<VerifiedCandidate>, KelResolutionError> {
+    let mut branches: Vec<Vec<VerifiedCandidate>> = Vec::new();
+    for candidate in verified_candidates {
+        if let Some(branch) = branches.iter_mut().find(|group| {
+            group
+                .iter()
+                .all(|member| candidates_compatible(member, &candidate))
+        }) {
+            branch.push(candidate);
+        } else {
+            branches.push(vec![candidate]);
+        }
+    }
+
+    if branches.len() <= 1 {
+        return branches
+            .into_iter()
+            .next()
+            .ok_or(KelResolutionError::BackendUnavailable);
+    }
+
+    let representatives: Vec<&VerifiedCandidate> = branches
+        .iter()
+        .filter_map(|branch| {
+            branch
+                .iter()
+                .max_by_key(|candidate| candidate.verified.events().len())
+        })
+        .collect();
+    if representatives.len() != branches.len() {
+        return Err(KelResolutionError::Conflict);
+    }
+
+    let winner_idx = (0..branches.len()).find(|&idx| {
+        representatives
+            .iter()
+            .enumerate()
+            .all(|(other_idx, other)| {
+                other_idx == idx
+                    || candidate_legally_supersedes(other, representatives[idx], delegator_kel)
+            })
+    });
+
+    let Some(winner_idx) = winner_idx else {
+        return Err(KelResolutionError::Conflict);
+    };
+    let winning_branch = branches.swap_remove(winner_idx);
+    if winning_branch.len() < min_quorum.get() {
+        return Err(KelResolutionError::BackendUnavailable);
+    }
+    Ok(winning_branch)
 }
 
 fn combine_tail_status(verified_candidates: &[VerifiedCandidate]) -> WitnessTailStatus {
@@ -407,12 +518,9 @@ pub(super) fn select_quorum_verified_kel(
         );
     }
 
-    if candidates_diverge(&verified_candidates) {
-        return Err(KelResolutionError::Conflict);
-    }
-
-    let tail_status = combine_tail_status(&verified_candidates);
-    let best = verified_candidates
+    let winning_branch = select_winning_branch(verified_candidates, delegator_kel, min_quorum)?;
+    let tail_status = combine_tail_status(&winning_branch);
+    let best = winning_branch
         .into_iter()
         .max_by_key(|candidate| candidate.verified.events().len())
         .ok_or(KelResolutionError::NotFound)?;
@@ -430,6 +538,7 @@ pub(super) fn select_quorum_verified_kel(
         verified: best.verified,
         tip_said,
         tail_status,
+        ancestor_tail_status: WitnessTailStatus::Clean,
     })
 }
 

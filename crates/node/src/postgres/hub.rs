@@ -1,10 +1,9 @@
 //! Multi-role `selo-node` hub backed by `mnesis-postgres` and PostgreSQL side tables
-//! (`selo.*`), preserving the exact pure-Bombay actor graph and
+//! (`selo.*`), preserving the exact pure-Bombay actor graph, declarative Wave 4 topic
+//! publishers, `AppLifecycle`, and
 //! [`bombay::durable::StoreFaultEscalation::FailClosedShutdown`] contract as the Fjall hub.
 
 use std::convert::Infallible;
-use std::future::Future;
-use std::pin::Pin;
 use std::sync::Arc;
 
 use bombay::actors::external::Service;
@@ -12,37 +11,36 @@ use bombay::durable::{BackendSnapshots, Entities};
 use bombay::ports::identity::{ActorName, ConcreteSegmentError, IdentityNameError, TopicName};
 use bombay::ports::topic::TopicPublisherConfig;
 use bombay::prelude::{
-    ActorExt, ActorRef, App, LocalCallError, ShutdownError, StartupError, StopHandle,
-    StopOnShutdown, VirtualActors, VirtualActorsSpec,
+    ActorExt, ActorRef, App, AppLifecycle, ShutdownError, StartupError, StopHandle, StopOnShutdown,
+    VirtualActors, VirtualActorsSpec,
 };
 use bombay::remote::{
-    MeshControl, MeshIdentity, RemoteActor, TopicPublisher, TopicReplayCapacity,
-    TopicSubscriberGate,
+    ConfiguredIdentity, MeshControl, MeshIdentity, RemoteActor, TopicPublisher,
+    TopicReplayCapacity, TopicSubscriberGate,
 };
 use mnesis_postgres::PostgresStore;
 use selo_actors::{
     BadaDirectoryEntity, DeviceMailboxActor, DuplicityEntity, FailSafeOwnershipResolver,
     HandleEntity, HostedDirectoryAllowlists, KelCborCodec, KelEntity, KelReadHandle,
-    KelReadKeyStates, MailboxBackend, MailboxWorker, RegistrarBackend, RegistrarIngress,
-    RegistrarWorker, ResolveDeviceController, StoreFault, WatcherBackend, WatcherIngress,
-    WatcherWorker, WitnessActor, WitnessIngress, WitnessKelQuery, WitnessQueryWorker,
-    WitnessReceiptQuery, WitnessReceiptsScope, WitnessSigner,
+    KelReadKeyStates, MailboxBackend, MailboxWorker, MeshPrincipalEvictor, RegistrarBackend,
+    RegistrarIngress, RegistrarWorker, ResolveDeviceController, StoreFault, TopicReceiptAnnouncer,
+    TopicWakeAnnouncer, VerifiedDeviceEvictor, WatcherBackend, WatcherIngress, WatcherWorker,
+    WitnessActor, WitnessIngress, WitnessKelQuery, WitnessQueryWorker, WitnessReceiptQuery,
+    WitnessReceiptsScope, WitnessSigner, WitnessSyncCoordinator,
 };
 use selo_bombay::{RelayWakeSignal, SeloTopic, WitnessReceipted};
 use selo_core::DeviceNodeAid;
 use sqlx::PgPool;
 
 use super::{PostgresNodeDurability, PostgresSideTables, PostgresStorageFault};
-use crate::hub::{HubLifecycle, HubNodeConfig, RoutingMode};
+use crate::hub::{HubNodeConfig, RoutingMode};
+use crate::relay::LocalSilentWakeAnnouncer;
 use crate::storage::{
     NodeStorageFault, bada_directory_hosting, duplicity_hosting, handle_hosting, kel_hosting,
 };
-use crate::topic_slot::{
-    DeferredReceiptAnnouncer, DeferredWakeAnnouncer, LocalSilentReceiptAnnouncer,
-    LocalSilentWakeAnnouncer, ReceiptTopicSlot, TopicPublisherSlot, TopicSlotHandle, WakeTopicSlot,
-};
 use crate::witness::{
-    EscrowSweepActor, EscrowSweeperHandle, PeriodicEscrowSweeper, compose_witness_service,
+    EscrowSweepActor, EscrowSweeperHandle, LocalSilentReceiptAnnouncer, PeriodicEscrowSweeper,
+    compose_witness_service,
 };
 
 /// Failure starting a PostgreSQL-backed `selo-node` hub.
@@ -63,15 +61,6 @@ pub enum PostgresHubStartupError {
     /// A topic publisher actor name failed Bombay validation.
     #[error("invalid topic publisher actor name: {0:?}")]
     ActorName(IdentityNameError),
-    /// Opening one of the node's mesh topic publishers failed.
-    #[error("failed to open mesh topic publisher: {reason}")]
-    TopicPublisher {
-        /// Diagnostic description from the underlying mesh identity error.
-        reason: String,
-    },
-    /// Attaching a live topic publisher to its local actor slot failed.
-    #[error("failed to attach topic publisher to actor slot: {0}")]
-    TopicSlot(#[from] LocalCallError),
 }
 
 /// Failure shutting down a PostgreSQL-backed `selo-node` hub.
@@ -82,43 +71,20 @@ pub enum PostgresHubShutdownError {
     App(#[from] ShutdownError),
 }
 
-enum StopWatch<Stopped> {
-    Running(Pin<Box<Stopped>>),
-    Stopped,
-}
-
-struct PgAppLifecycle<Stopped, Shut> {
-    stop_handle: StopHandle,
-    stopped: StopWatch<Stopped>,
-    shutdown: Shut,
-}
-
-impl<Stopped, Shut, ShutFut> HubLifecycle for PgAppLifecycle<Stopped, Shut>
-where
-    Stopped: Future<Output = ()> + Send,
-    Shut: FnOnce() -> ShutFut + Send,
-    ShutFut: Future<Output = Result<(), ShutdownError>> + Send,
-{
-    fn stop_handle(&self) -> StopHandle {
-        self.stop_handle.clone()
-    }
-
-    async fn wait_stopped(&mut self) {
-        if let StopWatch::Running(stopped) = &mut self.stopped {
-            stopped.as_mut().await;
-            self.stopped = StopWatch::Stopped;
-        }
-    }
-
-    fn shutdown_app(self) -> impl Future<Output = Result<(), ShutdownError>> + Send {
-        (self.shutdown)()
-    }
+fn gated_topic_config(actor_name: &str) -> Result<TopicPublisherConfig, PostgresHubStartupError> {
+    let name = ActorName::try_from(Box::<str>::from(actor_name))
+        .map_err(PostgresHubStartupError::ActorName)?;
+    Ok(TopicPublisherConfig::standard()
+        .with_subscriber_gate(TopicSubscriberGate::verified_with_replay(
+            TopicReplayCapacity::STANDARD,
+        ))
+        .with_actor_name(name))
 }
 
 /// Running local (non-meshed) multi-role `selo-node` hub backed by `mnesis-postgres`
 /// and PostgreSQL side tables (`selo.*`).
-pub struct LocalPostgresHubNode<S> {
-    app: S,
+pub struct LocalPostgresHubNode {
+    lifecycle: AppLifecycle<()>,
     durability: PostgresNodeDurability,
     witness_ingress: ActorRef<WitnessIngress>,
     registrar_ingress: ActorRef<RegistrarIngress>,
@@ -131,17 +97,17 @@ pub struct LocalPostgresHubNode<S> {
     duplicities: Entities<DuplicityEntity, PostgresStore, KelCborCodec>,
 }
 
-impl<S: HubLifecycle> LocalPostgresHubNode<S> {
+impl LocalPostgresHubNode {
     /// Handle requesting hub stop.
     #[must_use]
     pub fn stop_handle(&self) -> StopHandle {
-        self.app.stop_handle()
+        self.lifecycle.stop_handle()
     }
 
     /// Wait until a stop is requested, an actor terminates, or a store fault trips
     /// [`bombay::durable::StoreFaultEscalation::FailClosedShutdown`].
-    pub async fn wait_stopped(&mut self) {
-        self.app.wait_stopped().await;
+    pub async fn wait_stopped(&self) {
+        self.lifecycle.stopped().await;
     }
 
     /// Witness ingress actor (`submit` + read-only `query_kel_range`).
@@ -151,7 +117,7 @@ impl<S: HubLifecycle> LocalPostgresHubNode<S> {
     }
 
     /// Registrar ingress actor (`claim_handle`, `publish_directory`, `resolve_handle`,
-    /// `resolve_trusted_senders`).
+    /// `resolve_trusted_senders`, `device_standing`).
     #[must_use]
     pub const fn registrar_ingress(&self) -> &ActorRef<RegistrarIngress> {
         &self.registrar_ingress
@@ -213,7 +179,7 @@ impl<S: HubLifecycle> LocalPostgresHubNode<S> {
     /// Returns [`PostgresHubShutdownError::App`] if actor retirement fails.
     pub async fn shutdown(self) -> Result<(), PostgresHubShutdownError> {
         let Self {
-            app,
+            lifecycle,
             durability,
             witness_ingress,
             registrar_ingress,
@@ -234,7 +200,7 @@ impl<S: HubLifecycle> LocalPostgresHubNode<S> {
         drop(handles);
         drop(directories);
         drop(duplicities);
-        let app_result = app.shutdown_app().await;
+        let app_result = lifecycle.shutdown().await;
         durability.close().await;
         app_result?;
         Ok(())
@@ -243,34 +209,33 @@ impl<S: HubLifecycle> LocalPostgresHubNode<S> {
 
 /// Running meshed multi-role `selo-node` hub backed by `mnesis-postgres` and PostgreSQL
 /// side tables (`selo.*`).
-pub struct MeshedPostgresHubNode<S, Id: MeshIdentity + 'static> {
-    app: S,
+pub struct MeshedPostgresHubNode<Id: MeshIdentity + 'static> {
+    lifecycle: AppLifecycle<ConfiguredIdentity<Id>>,
     durability: PostgresNodeDurability,
     witness_ingress: ActorRef<WitnessIngress>,
     registrar_ingress: ActorRef<RegistrarIngress>,
     watcher_ingress: ActorRef<WatcherIngress>,
+    witness_sync: WitnessSyncCoordinator<PostgresStore, MeshPrincipalEvictor<Id>>,
     mailboxes: VirtualActors<DeviceMailboxActor, DeviceNodeAid>,
     escrow_sweeper: EscrowSweeperHandle,
     kel_logs: Entities<KelEntity, PostgresStore, KelCborCodec, Infallible, BackendSnapshots>,
     duplicities: Entities<DuplicityEntity, PostgresStore, KelCborCodec>,
     mesh_control: MeshControl<Id>,
-    receipt_slot: TopicSlotHandle<WitnessReceipted, Id>,
-    wake_slot: TopicSlotHandle<RelayWakeSignal, Id>,
     receipt_publisher: Arc<TopicPublisher<WitnessReceipted, Id>>,
     wake_publisher: Arc<TopicPublisher<RelayWakeSignal, Id>>,
 }
 
-impl<S: HubLifecycle, Id: MeshIdentity + 'static> MeshedPostgresHubNode<S, Id> {
+impl<Id: MeshIdentity + 'static> MeshedPostgresHubNode<Id> {
     /// Handle requesting hub stop.
     #[must_use]
     pub fn stop_handle(&self) -> StopHandle {
-        self.app.stop_handle()
+        self.lifecycle.stop_handle()
     }
 
     /// Wait until a stop is requested, an actor terminates, or a store fault trips
     /// [`bombay::durable::StoreFaultEscalation::FailClosedShutdown`].
-    pub async fn wait_stopped(&mut self) {
-        self.app.wait_stopped().await;
+    pub async fn wait_stopped(&self) {
+        self.lifecycle.stopped().await;
     }
 
     /// Local reference to the exposed [`WitnessIngress`] actor.
@@ -285,10 +250,18 @@ impl<S: HubLifecycle, Id: MeshIdentity + 'static> MeshedPostgresHubNode<S, Id> {
         &self.registrar_ingress
     }
 
-    /// Local reference to the exposed [`WatcherIngress`] actor.
+    /// Local reference to the [`WatcherIngress`] actor.
     #[must_use]
     pub const fn watcher_ingress(&self) -> &ActorRef<WatcherIngress> {
         &self.watcher_ingress
+    }
+
+    /// Live verified-signature duplicity comparator + permanent mesh evictor.
+    #[must_use]
+    pub const fn witness_sync(
+        &self,
+    ) -> &WitnessSyncCoordinator<PostgresStore, MeshPrincipalEvictor<Id>> {
+        &self.witness_sync
     }
 
     /// Keyed per-device [`DeviceMailboxActor`] virtual actors exposed on `selo.relay`.
@@ -317,7 +290,7 @@ impl<S: HubLifecycle, Id: MeshIdentity + 'static> MeshedPostgresHubNode<S, Id> {
         &self.duplicities
     }
 
-    /// Runtime mesh control handle for principal eviction.
+    /// Runtime mesh control handle for principal eviction (`MeshPrincipalEvictor`).
     #[must_use]
     pub const fn mesh_control(&self) -> &MeshControl<Id> {
         &self.mesh_control
@@ -347,27 +320,23 @@ impl<S: HubLifecycle, Id: MeshIdentity + 'static> MeshedPostgresHubNode<S, Id> {
     /// Returns [`PostgresHubShutdownError::App`] if actor/mesh retirement fails.
     pub async fn shutdown(self) -> Result<(), PostgresHubShutdownError> {
         let Self {
-            app,
+            lifecycle,
             durability,
             witness_ingress,
             registrar_ingress,
             watcher_ingress,
+            witness_sync,
             mailboxes,
             escrow_sweeper,
             kel_logs,
             duplicities,
             mesh_control,
-            receipt_slot,
-            wake_slot,
             receipt_publisher,
             wake_publisher,
         } = self;
-        let _detached_receipt = receipt_slot.detach().await;
-        let _detached_wake = wake_slot.detach().await;
         drop(receipt_publisher);
         drop(wake_publisher);
-        drop(receipt_slot);
-        drop(wake_slot);
+        drop(witness_sync);
         drop(mesh_control);
         drop(witness_ingress);
         drop(registrar_ingress);
@@ -376,29 +345,29 @@ impl<S: HubLifecycle, Id: MeshIdentity + 'static> MeshedPostgresHubNode<S, Id> {
         drop(escrow_sweeper);
         drop(kel_logs);
         drop(duplicities);
-        let app_result = app.shutdown_app().await;
+        let app_result = lifecycle.shutdown().await;
         durability.close().await;
         app_result?;
         Ok(())
     }
 }
 
-/// Start a local (non-meshed) multi-role `selo-node` hub over an already-migrated
-/// PostgreSQL `pool`.
+/// Start a local (non-meshed) multi-role `selo-node` hub backed by `mnesis-postgres` and
+/// PostgreSQL side tables over an already-migrated `pool`.
 ///
 /// # Errors
 /// Returns [`PostgresHubStartupError`] if storage validation, family configuration, or
 /// Bombay startup fails.
 #[allow(
     clippy::too_many_lines,
-    reason = "single unified static Bombay App builder graph for all four local Postgres hub roles"
+    reason = "single unified static Bombay App builder graph for all four local PostgreSQL hub roles"
 )]
 pub async fn start_local_postgres_hub<Signer, Controllers>(
     pool: PgPool,
     config: HubNodeConfig,
     signer: Signer,
     device_controllers: Controllers,
-) -> Result<LocalPostgresHubNode<impl HubLifecycle>, PostgresHubStartupError>
+) -> Result<LocalPostgresHubNode, PostgresHubStartupError>
 where
     Signer: WitnessSigner + Clone + Sync + 'static,
     Controllers: Service<ResolveDeviceController, StoreFault> + Clone + Sync + 'static,
@@ -448,13 +417,16 @@ where
                 .with_interpreter(move || service.clone())
         })
         .actor_with(move |ctx| {
-            let reader = KelReadHandle::new(ctx.entities::<KelEntity, _>(), witness_aid_for_query);
+            let reader = KelReadHandle::new(
+                ctx.entities_read_only::<KelEntity, _>(),
+                witness_aid_for_query,
+            );
             let query_service = WitnessKelQuery::new(reader);
             WitnessQueryWorker::new(config.witness.in_flight)
                 .stop_on_shutdown()
                 .with_interpreter(move || query_service.clone())
         })
-        .actor_with(move |_ctx| {
+        .actor({
             let receipt_service = WitnessReceiptQuery::new(receipts_for_query);
             WitnessQueryWorker::<WitnessReceiptsScope>::new(config.witness.in_flight)
                 .stop_on_shutdown()
@@ -477,7 +449,7 @@ where
         )
         .actor_with(move |ctx| {
             let key_states = KelReadKeyStates::new(KelReadHandle::new(
-                ctx.entities::<KelEntity, _>(),
+                ctx.entities_read_only::<KelEntity, _>(),
                 witness_aid_for_registrar,
             ));
             let backend = RegistrarBackend::new(
@@ -493,7 +465,7 @@ where
         .actor_with(|ctx| RegistrarIngress::new(ctx.actor::<StopOnShutdown<RegistrarWorker>, _>()))
         .actor_with(move |ctx| {
             let allowlists =
-                HostedDirectoryAllowlists::new(ctx.entities::<BadaDirectoryEntity, _>());
+                HostedDirectoryAllowlists::new(ctx.entities_read_only::<BadaDirectoryEntity, _>());
             let ownership = FailSafeOwnershipResolver {
                 controllers: device_controllers,
                 allowlists,
@@ -515,7 +487,7 @@ where
             )
         })
         .actor_with(move |ctx| {
-            let backend = WatcherBackend::new(ctx.entities::<DuplicityEntity, _>());
+            let backend = WatcherBackend::new(ctx.entities_read_only::<DuplicityEntity, _>());
             WatcherWorker::new(watcher_cfg.in_flight)
                 .stop_on_shutdown()
                 .with_interpreter(move || backend.clone())
@@ -541,15 +513,8 @@ where
     let directories = app.entities::<BadaDirectoryEntity, _>();
     let duplicities = app.entities::<DuplicityEntity, _>();
 
-    let stop_handle = app.stop_handle();
-    let stopped = Box::pin(app.stopped());
-
     Ok(LocalPostgresHubNode {
-        app: PgAppLifecycle {
-            stop_handle,
-            stopped: StopWatch::Running(stopped),
-            shutdown: move || app.shutdown(),
-        },
+        lifecycle: app.into_lifecycle(),
         durability,
         witness_ingress,
         registrar_ingress,
@@ -563,14 +528,15 @@ where
     })
 }
 
-/// Start a meshed multi-role `selo-node` hub over an already-migrated PostgreSQL `pool`.
+/// Start a meshed multi-role `selo-node` hub backed by `mnesis-postgres` and PostgreSQL
+/// side tables over an already-migrated `pool`.
 ///
 /// # Errors
-/// Returns [`PostgresHubStartupError`] if storage validation, mesh startup, actor exposure,
-/// or topic publisher creation fails.
+/// Returns [`PostgresHubStartupError`] if storage validation, mesh session startup, actor
+/// exposure, or topic publisher creation fails.
 #[allow(
     clippy::too_many_lines,
-    reason = "single unified static Bombay App builder graph for all four meshed Postgres hub roles"
+    reason = "single unified static Bombay App builder graph for all four meshed PostgreSQL hub roles"
 )]
 pub async fn start_meshed_postgres_hub<Id, Signer, Controllers>(
     pool: PgPool,
@@ -578,7 +544,7 @@ pub async fn start_meshed_postgres_hub<Id, Signer, Controllers>(
     identity: Id,
     signer: Signer,
     device_controllers: Controllers,
-) -> Result<MeshedPostgresHubNode<impl HubLifecycle, Id>, PostgresHubStartupError>
+) -> Result<MeshedPostgresHubNode<Id>, PostgresHubStartupError>
 where
     Id: MeshIdentity + 'static,
     Signer: WitnessSigner + Clone + Sync + 'static,
@@ -591,6 +557,11 @@ where
     let handle_host = handle_hosting(config.registrar.idle_passivate_after)?;
     let directory_host = bada_directory_hosting(config.registrar.idle_passivate_after)?;
     let duplicity_host = duplicity_hosting(config.watcher.idle_passivate_after)?;
+    let receipt_topic = TopicName::try_from(SeloTopic::WitnessReceipted)?;
+    let wake_topic = TopicName::try_from(SeloTopic::RelayWakeSignal)?;
+    let receipt_cfg = gated_topic_config("selo-witness-receipted")?;
+    let wake_cfg = gated_topic_config("selo-relay-wake")?;
+
     let durability = PostgresNodeDurability::from_pool(pool).await?;
     let store_config = durability.store_config();
 
@@ -603,6 +574,7 @@ where
     let witness_cfg = config.witness.clone();
     let witness_aid_for_query = config.witness.witness_aid.clone();
     let witness_aid_for_registrar = config.witness.witness_aid.clone();
+    let device_controllers_for_revocation = device_controllers.clone();
     let registrar_cfg = config.registrar.clone();
     let relay_cfg = config.relay.clone();
     let watcher_cfg = config.watcher.clone();
@@ -614,17 +586,18 @@ where
         RoutingMode::ForwardingEnabled => base_app.enable_forwarding(),
     };
 
-    let app = base_app
+    let prepared = base_app
         .store(store_config)
+        .topic_publisher::<WitnessReceipted>(receipt_topic, receipt_cfg)
+        .topic_publisher::<RelayWakeSignal>(wake_topic, wake_cfg)
         .actor(kel_host)
         .actor(handle_host)
         .actor(directory_host)
         .actor(duplicity_host)
-        .actor(TopicPublisherSlot::<WitnessReceipted, Id>::default().stop_on_shutdown())
-        .actor(TopicPublisherSlot::<RelayWakeSignal, Id>::default().stop_on_shutdown())
         .actor_with(move |ctx| {
             let logs = ctx.entities::<KelEntity, _>();
-            let announcer = DeferredReceiptAnnouncer::new(ctx.actor::<ReceiptTopicSlot<Id>, _>());
+            let announcer =
+                TopicReceiptAnnouncer::new(ctx.topic_publisher::<WitnessReceipted, _>());
             let service =
                 compose_witness_service(logs, signer, receipts, escrow, announcer, &witness_cfg);
             WitnessActor::new(witness_cfg.in_flight)
@@ -632,13 +605,16 @@ where
                 .with_interpreter(move || service.clone())
         })
         .actor_with(move |ctx| {
-            let reader = KelReadHandle::new(ctx.entities::<KelEntity, _>(), witness_aid_for_query);
+            let reader = KelReadHandle::new(
+                ctx.entities_read_only::<KelEntity, _>(),
+                witness_aid_for_query,
+            );
             let query_service = WitnessKelQuery::new(reader);
             WitnessQueryWorker::new(config.witness.in_flight)
                 .stop_on_shutdown()
                 .with_interpreter(move || query_service.clone())
         })
-        .actor_with(move |_ctx| {
+        .actor({
             let receipt_service = WitnessReceiptQuery::new(receipts_for_query);
             WitnessQueryWorker::<WitnessReceiptsScope>::new(config.witness.in_flight)
                 .stop_on_shutdown()
@@ -662,7 +638,7 @@ where
         )
         .actor_with(move |ctx| {
             let key_states = KelReadKeyStates::new(KelReadHandle::new(
-                ctx.entities::<KelEntity, _>(),
+                ctx.entities_read_only::<KelEntity, _>(),
                 witness_aid_for_registrar,
             ));
             let backend = RegistrarBackend::new(
@@ -670,7 +646,11 @@ where
                 ctx.entities::<BadaDirectoryEntity, _>(),
                 key_states,
                 registrar_cfg.directory_entry_limit,
-            );
+            )
+            .with_revocations(VerifiedDeviceEvictor::new(
+                ctx.mesh_control(),
+                device_controllers_for_revocation,
+            ));
             RegistrarWorker::new(registrar_cfg.in_flight)
                 .stop_on_shutdown()
                 .with_interpreter(move || backend.clone())
@@ -680,12 +660,12 @@ where
         })
         .actor_with(move |ctx| {
             let allowlists =
-                HostedDirectoryAllowlists::new(ctx.entities::<BadaDirectoryEntity, _>());
+                HostedDirectoryAllowlists::new(ctx.entities_read_only::<BadaDirectoryEntity, _>());
             let ownership = FailSafeOwnershipResolver {
                 controllers: device_controllers,
                 allowlists,
             };
-            let announcer = DeferredWakeAnnouncer::new(ctx.actor::<WakeTopicSlot<Id>, _>());
+            let announcer = TopicWakeAnnouncer::new(ctx.topic_publisher::<RelayWakeSignal, _>());
             let backend = MailboxBackend {
                 owners: ownership,
                 queue: relay_queue,
@@ -704,78 +684,26 @@ where
             .expose_keyed()
         })
         .actor_with(move |ctx| {
-            let backend = WatcherBackend::new(ctx.entities::<DuplicityEntity, _>());
+            let backend = WatcherBackend::new(ctx.entities_read_only::<DuplicityEntity, _>());
             WatcherWorker::new(watcher_cfg.in_flight)
                 .stop_on_shutdown()
                 .with_interpreter(move || backend.clone())
         })
-        .actor_with(|ctx| {
-            WatcherIngress::new(ctx.actor::<StopOnShutdown<WatcherWorker>, _>()).expose()
-        })
-        .start()
+        .actor_with(|ctx| WatcherIngress::new(ctx.actor::<StopOnShutdown<WatcherWorker>, _>()))
+        .start_unexposed()
         .await;
-    let app = match app {
-        Ok(app) => app,
+    let prepared = match prepared {
+        Ok(prepared) => prepared,
         Err(err) => {
             durability.close().await;
             return Err(PostgresHubStartupError::App(err));
         }
     };
-
-    let topic_setup = async {
-        let gated = TopicPublisherConfig::standard().with_subscriber_gate(
-            TopicSubscriberGate::verified_with_replay(TopicReplayCapacity::STANDARD),
-        );
-        let receipt_actor = ActorName::try_from(Box::<str>::from("selo-witness-receipted"))
-            .map_err(PostgresHubStartupError::ActorName)?;
-        let wake_actor = ActorName::try_from(Box::<str>::from("selo-relay-wake"))
-            .map_err(PostgresHubStartupError::ActorName)?;
-        let receipt_topic = TopicName::try_from(SeloTopic::WitnessReceipted)?;
-        let wake_topic = TopicName::try_from(SeloTopic::RelayWakeSignal)?;
-
-        let receipt_publisher = Arc::new(
-            app.topic_publisher::<WitnessIngress, WitnessReceipted, _>(
-                receipt_topic,
-                gated.clone().with_actor_name(receipt_actor),
-            )
-            .await
-            .map_err(|err| PostgresHubStartupError::TopicPublisher {
-                reason: err.to_string(),
-            })?,
-        );
-        let wake_publisher = Arc::new(
-            app.topic_publisher::<WakeTopicSlot<Id>, RelayWakeSignal, _>(
-                wake_topic,
-                gated.with_actor_name(wake_actor),
-            )
-            .await
-            .map_err(|err| PostgresHubStartupError::TopicPublisher {
-                reason: err.to_string(),
-            })?,
-        );
-
-        let receipt_slot = TopicSlotHandle::new(app.actor::<ReceiptTopicSlot<Id>, _>());
-        let wake_slot = TopicSlotHandle::new(app.actor::<WakeTopicSlot<Id>, _>());
-        receipt_slot.attach(Arc::clone(&receipt_publisher)).await?;
-        if let Err(err) = wake_slot.attach(Arc::clone(&wake_publisher)).await {
-            let _ = receipt_slot.detach().await;
-            return Err(PostgresHubStartupError::TopicSlot(err));
-        }
-        Ok::<_, PostgresHubStartupError>((
-            receipt_slot,
-            wake_slot,
-            receipt_publisher,
-            wake_publisher,
-        ))
-    }
-    .await;
-
-    let (receipt_slot, wake_slot, receipt_publisher, wake_publisher) = match topic_setup {
-        Ok(handles) => handles,
+    let app = match prepared.expose_mesh().await {
+        Ok(app) => app,
         Err(err) => {
-            let _ = app.shutdown().await;
             durability.close().await;
-            return Err(err);
+            return Err(PostgresHubStartupError::App(err));
         }
     };
 
@@ -787,26 +715,25 @@ where
     let kel_logs = app.entities::<KelEntity, _>();
     let duplicities = app.entities::<DuplicityEntity, _>();
     let mesh_control = app.mesh_control();
-    let stop_handle = app.stop_handle();
-    let stopped = Box::pin(app.stopped());
+    let witness_sync = WitnessSyncCoordinator {
+        duplicity: duplicities.clone(),
+        evictor: MeshPrincipalEvictor::new(mesh_control.clone()),
+    };
+    let receipt_publisher = app.registered_topic_publisher::<WitnessReceipted, _>();
+    let wake_publisher = app.registered_topic_publisher::<RelayWakeSignal, _>();
 
     Ok(MeshedPostgresHubNode {
-        app: PgAppLifecycle {
-            stop_handle,
-            stopped: StopWatch::Running(stopped),
-            shutdown: move || app.shutdown(),
-        },
+        lifecycle: app.into_lifecycle(),
         durability,
         witness_ingress,
         registrar_ingress,
         watcher_ingress,
+        witness_sync,
         mailboxes,
         escrow_sweeper,
         kel_logs,
         duplicities,
         mesh_control,
-        receipt_slot,
-        wake_slot,
         receipt_publisher,
         wake_publisher,
     })

@@ -4,7 +4,10 @@ use std::convert::Infallible;
 use std::error::Error;
 use std::future::Future;
 
-use bombay::durable::{BackendSnapshots, Decision, Entities, EntityError, NoSnapshots};
+use bombay::durable::{
+    Accepted, BackendSnapshots, Decision, Entities, EntityError, NoSnapshots, ReadWrite,
+};
+use bombay::ports::outbox::OutboxDraft;
 use mnesis::Version;
 use mnesis_store::SnapshotStore;
 use mnesis_store::inbox::PolicyInbox;
@@ -47,22 +50,37 @@ pub(super) mod sealed {
     pub trait Sealed {}
 }
 
-/// The key event logs one Bombay application hosts.
+/// Read-only view of the key event logs one Bombay application hosts.
 ///
-/// A [`CommittedKelProof`](super::CommittedKelProof) is made from what these logs answer, so
-/// the trait is sealed: only a Bombay hosting of [`KelEntity`] implements it, and no other
-/// source of log state can stand behind a proof.
-pub trait HostedKelLogs: sealed::Sealed + Clone + Send + Sync + 'static {
+/// Implemented for both [`ReadOnlyEntities`](bombay::durable::ReadOnlyEntities) and
+/// writable [`Entities`], so [`KelReadHandle`](super::KelReadHandle) can hold a
+/// compile-time read-only handle that cannot commit, recover, or retire logs.
+pub trait HostedKelLogReads: sealed::Sealed + Clone + Send + Sync + 'static {
     /// The committed log of `subject`.
     fn log_of(
         &self,
         subject: ControllerAid,
     ) -> impl Future<Output = Result<KelAggregateState, KelReadFault>> + Send;
+}
 
+/// The key event logs one Bombay application hosts with write authority.
+///
+/// A [`CommittedKelProof`](super::CommittedKelProof) is made from what these logs answer, so
+/// the trait is sealed: only a Bombay hosting of [`KelEntity`] implements it, and no other
+/// source of log state can stand behind a proof.
+pub trait HostedKelLogs: HostedKelLogReads {
     /// Decide `submission` against the log of its subject, and commit what it decides.
     fn decide(
         &self,
         submission: SubmitKelEvent,
+    ) -> impl Future<Output = Result<KelDecision, KelDecisionFault>> + Send;
+
+    /// Decide `submission` and atomically persist `drafts` in the same `PolicyInbox` commit,
+    /// automatically resolving [`EntityError::Uncertain`] via `recover_with_outbox`.
+    fn decide_with_outbox(
+        &self,
+        submission: SubmitKelEvent,
+        drafts: &[OutboxDraft],
     ) -> impl Future<Output = Result<KelDecision, KelDecisionFault>> + Send;
 }
 
@@ -112,50 +130,120 @@ where
 }
 
 /// Key event logs hosted without snapshots.
-type ReplayedLogs<Backend> = Entities<KelEntity, Backend, KelCborCodec, Infallible, NoSnapshots>;
+type ReplayedLogs<Backend, Access = ReadWrite> =
+    Entities<KelEntity, Backend, KelCborCodec, Infallible, NoSnapshots, Access>;
 
 /// Key event logs hosted with snapshots in the event store's own backend.
-type SnapshottedLogs<Backend> =
-    Entities<KelEntity, Backend, KelCborCodec, Infallible, BackendSnapshots>;
+type SnapshottedLogs<Backend, Access = ReadWrite> =
+    Entities<KelEntity, Backend, KelCborCodec, Infallible, BackendSnapshots, Access>;
 
-impl<Backend: PolicyInbox + 'static> sealed::Sealed for ReplayedLogs<Backend> {}
+impl<Backend: PolicyInbox + 'static, Access: 'static> sealed::Sealed
+    for ReplayedLogs<Backend, Access>
+{
+}
 
-impl<Backend> HostedKelLogs for ReplayedLogs<Backend>
+impl<Backend, Access> HostedKelLogReads for ReplayedLogs<Backend, Access>
+where
+    Backend: PolicyInbox + Send + Sync + 'static,
+    Access: 'static,
+    HostingStop<Backend>: Error + Send + Sync,
+{
+    async fn log_of(&self, subject: ControllerAid) -> Result<KelAggregateState, KelReadFault> {
+        self.get(subject).state().await.map_err(read_fault)
+    }
+}
+
+impl<Backend> HostedKelLogs for ReplayedLogs<Backend, ReadWrite>
 where
     Backend: PolicyInbox + Send + Sync + 'static,
     HostingStop<Backend>: Error + Send + Sync,
 {
-    async fn log_of(&self, subject: ControllerAid) -> Result<KelAggregateState, KelReadFault> {
-        self.get(subject).state().await.map_err(read_fault)
+    async fn decide(&self, submission: SubmitKelEvent) -> Result<KelDecision, KelDecisionFault> {
+        self.decide_with_outbox(submission, &[]).await
     }
 
-    async fn decide(&self, submission: SubmitKelEvent) -> Result<KelDecision, KelDecisionFault> {
-        self.get(submission.subject.clone())
-            .handle(submission)
-            .await
-            .map_err(decision_fault)
+    async fn decide_with_outbox(
+        &self,
+        submission: SubmitKelEvent,
+        drafts: &[OutboxDraft],
+    ) -> Result<KelDecision, KelDecisionFault> {
+        let entity = self.get(submission.subject.clone());
+        let outcome = if drafts.is_empty() {
+            entity.handle(submission).await
+        } else {
+            entity.handle_with_outbox(submission, drafts).await
+        };
+        match outcome {
+            Ok(decision) => Ok(decision),
+            Err(EntityError::Uncertain { command, cause }) => {
+                if let Ok(Some(recorded)) = entity.recover_with_outbox(command, &[], drafts).await
+                    && let Ok(state) = entity.state().await
+                {
+                    return Ok(match recorded.accepted {
+                        Accepted::Changed(()) => Decision::Changed(state),
+                        Accepted::NoOp(()) => Decision::NoOp(state),
+                    });
+                }
+                Err(decision_fault(EntityError::Uncertain { command, cause }))
+            }
+            Err(stop) => Err(decision_fault(stop)),
+        }
     }
 }
 
-impl<Backend> sealed::Sealed for SnapshottedLogs<Backend> where
-    Backend: PolicyInbox + SnapshotStore<Vec<u8>, Version> + Send + Sync + 'static
+impl<Backend, Access> sealed::Sealed for SnapshottedLogs<Backend, Access>
+where
+    Backend: PolicyInbox + SnapshotStore<Vec<u8>, Version> + Send + Sync + 'static,
+    Access: 'static,
 {
 }
 
-impl<Backend> HostedKelLogs for SnapshottedLogs<Backend>
+impl<Backend, Access> HostedKelLogReads for SnapshottedLogs<Backend, Access>
 where
     Backend: PolicyInbox + SnapshotStore<Vec<u8>, Version> + Send + Sync + 'static,
+    Access: 'static,
     HostingStop<Backend>: Error + Send + Sync,
 {
     async fn log_of(&self, subject: ControllerAid) -> Result<KelAggregateState, KelReadFault> {
         self.get(subject).state().await.map_err(read_fault)
     }
+}
 
+impl<Backend> HostedKelLogs for SnapshottedLogs<Backend, ReadWrite>
+where
+    Backend: PolicyInbox + SnapshotStore<Vec<u8>, Version> + Send + Sync + 'static,
+    HostingStop<Backend>: Error + Send + Sync,
+{
     async fn decide(&self, submission: SubmitKelEvent) -> Result<KelDecision, KelDecisionFault> {
-        self.get(submission.subject.clone())
-            .handle(submission)
-            .await
-            .map_err(decision_fault)
+        self.decide_with_outbox(submission, &[]).await
+    }
+
+    async fn decide_with_outbox(
+        &self,
+        submission: SubmitKelEvent,
+        drafts: &[OutboxDraft],
+    ) -> Result<KelDecision, KelDecisionFault> {
+        let entity = self.get(submission.subject.clone());
+        let outcome = if drafts.is_empty() {
+            entity.handle(submission).await
+        } else {
+            entity.handle_with_outbox(submission, drafts).await
+        };
+        match outcome {
+            Ok(decision) => Ok(decision),
+            Err(EntityError::Uncertain { command, cause }) => {
+                if let Ok(Some(recorded)) = entity.recover_with_outbox(command, &[], drafts).await
+                    && let Ok(state) = entity.state().await
+                {
+                    return Ok(match recorded.accepted {
+                        Accepted::Changed(()) => Decision::Changed(state),
+                        Accepted::NoOp(()) => Decision::NoOp(state),
+                    });
+                }
+                Err(decision_fault(EntityError::Uncertain { command, cause }))
+            }
+            Err(stop) => Err(decision_fault(stop)),
+        }
     }
 }
 

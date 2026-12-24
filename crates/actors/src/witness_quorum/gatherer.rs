@@ -8,7 +8,7 @@ use std::pin::Pin;
 use std::task::{Context, Poll};
 use std::time::Duration;
 
-use bombay::remote::{MeshIdentity, RemoteRef};
+use bombay::remote::{MeshIdentity, RemoteCallError, RemoteRef};
 use selo_bombay::{KelRangeLimit, KelRangeQuery, RangeCompleteness, WitnessRefusal};
 use selo_core::{CesrFrame, ControllerAid, SequenceNo};
 use tokio::time::{Sleep, sleep, timeout};
@@ -377,7 +377,14 @@ async fn fetch_kel_pages<Id: MeshIdentity + 'static>(
             from_sn: cursor,
             limit,
         };
-        match witness.query_kel_range(query).await {
+        // Read-only idempotent query: retry once on `RemoteCallError::Uncertain(_)` so a
+        // stale `RouteCache` entry invalidated after a witness `SIGKILL`+restart immediately
+        // re-discovers the restarted peer's new `RuntimeSessionId`.
+        let response = match witness.query_kel_range(query.clone()).await {
+            Err(RemoteCallError::Uncertain(_)) => witness.query_kel_range(query).await,
+            other => other,
+        };
+        match response {
             Ok(Ok(range)) => {
                 kel_frames.extend(range.frames().frames().iter().cloned());
                 match range.completeness() {
@@ -412,7 +419,11 @@ async fn fetch_receipt_pages<Id: MeshIdentity + 'static>(
             from_sn: cursor,
             limit,
         };
-        let Ok(Ok(range)) = witness.query_receipt_range(query).await else {
+        let response = match witness.query_receipt_range(query.clone()).await {
+            Err(RemoteCallError::Uncertain(_)) => witness.query_receipt_range(query).await,
+            other => other,
+        };
+        let Ok(Ok(range)) = response else {
             return Vec::new();
         };
         receipts.extend(range.frames().frames().iter().cloned());

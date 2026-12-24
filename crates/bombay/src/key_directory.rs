@@ -247,6 +247,11 @@ pub trait KeyDirectory: Send + Sync + 'static {
     ) -> Result<TopicSubscriberStatus, KeyLookupError> {
         Ok(TopicSubscriberStatus::Unauthorized)
     }
+
+    /// Hint emitted when cryptographic signature verification fails against cached keys for a
+    /// transferable `aid`, allowing live directories to schedule an immediate KEL refresh
+    /// without blocking verification (default no-op).
+    fn on_signature_mismatch(&self, _aid: &PrincipalAid) {}
 }
 
 impl<D: KeyDirectory> KeyDirectory for Arc<D> {
@@ -282,6 +287,10 @@ impl<D: KeyDirectory> KeyDirectory for Arc<D> {
         subscriber: &InfraNodeAid,
     ) -> Result<TopicSubscriberStatus, KeyLookupError> {
         (**self).topic_subscriber(topic, subscriber)
+    }
+
+    fn on_signature_mismatch(&self, aid: &PrincipalAid) {
+        (**self).on_signature_mismatch(aid);
     }
 }
 

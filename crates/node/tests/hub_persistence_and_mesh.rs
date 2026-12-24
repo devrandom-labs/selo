@@ -11,6 +11,7 @@ mod mesh_support;
 use std::collections::BTreeMap;
 use std::future::{Future, ready};
 use std::num::{NonZeroU32, NonZeroU64};
+use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, UNIX_EPOCH};
 
@@ -20,7 +21,7 @@ use bombay::ports::identity::{
     TopicName,
 };
 use bombay::ports::topic::TopicSubscriberConfig;
-use bombay::prelude::{ActorExt, App};
+use bombay::prelude::App;
 use bombay::remote::TopicRecv;
 use bytes::{Bytes, BytesMut};
 use cesr::core::counter::CounterCodeV1;
@@ -40,20 +41,26 @@ use selo_actors::{
     WitnessAdmissionPolicy, canonical_handle_claim_payload,
 };
 use selo_bombay::{
-    DeviceDirectoryPublication, DuplicityStanding, EnqueueDisposition, HandleClaim,
-    HandleResolution, KelRangeLimit, KelRangeQuery, MailboxCursor, MailboxEnqueue, MailboxFetch,
-    MailboxFetchLimit, MailboxSeq, NormalizedHandle, RangeCompleteness, RegistrarRefusal,
-    RelayRefusal, RelayWakeSignal, SeloTopic, TRUSTED_MAILBOX_SENDER_ROLE, WitnessAck,
+    DEVICE_DIRECTORY_ROLE, DeviceDirectoryPublication, DuplicityStanding, EnqueueDisposition,
+    HandleClaim, HandleResolution, KelRangeLimit, KelRangeQuery, MailboxCursor, MailboxEnqueue,
+    MailboxFetch, MailboxFetchLimit, MailboxSeq, NormalizedHandle, RangeCompleteness,
+    RegistrarRefusal, RelayRefusal, RelayWakeSignal, SeloTopic, TRUSTED_MAILBOX_SENDER_ROLE,
+    WitnessAck, device_principal,
 };
 use selo_core::{
     CesrFrame, ControllerAid, DeviceNodeAid, EnvelopeSaid, EventSaid, InceptionConfig,
     KeyAlgorithm, RotationCommandId, RotationPlan, SenderAid, SequenceNo, Signer, SoftwareCustody,
-    finalize_rotation, incept, interact, prepare_rotation,
+    delegate_incept, finalize_rotation, incept, interact, prepare_rotation,
 };
-use selo_node::{HubNodeConfig, RoutingMode, WitnessRoleConfig, start_local_hub, start_meshed_hub};
+use selo_node::{
+    HubNodeConfig, MeshDirectorySnapshot, NodeStorageLayout, RoleDirectoryWiring, RoutingMode,
+    SideTables, WitnessRoleConfig, start_local_hub, start_meshed_hub,
+    start_meshed_hub_with_directory,
+};
 use selo_store_conformance::{device, mailbox_envelope_from};
 use selo_verify::{VerificationPolicy, VerifiedKel, Verifier};
 use tempfile::TempDir;
+use tokio::sync::watch;
 use tokio::time::timeout;
 
 static TEST_CLOCK_MS: AtomicU64 = AtomicU64::new(1_700_000_000_000);
@@ -71,6 +78,16 @@ async fn within_step<Work: Future>(label: &str, work: Work) -> Fallible<Work::Ou
     timeout(CALL_TIMEOUT, work)
         .await
         .map_err(|_elapsed| format!("timed out after {CALL_TIMEOUT:?} in {label}").into())
+}
+
+#[derive(Default)]
+struct PushSubscriberAnchor;
+
+#[bombay::actor]
+impl PushSubscriberAnchor {
+    fn active(&self) -> bool {
+        true
+    }
 }
 
 #[derive(Clone)]
@@ -245,9 +262,10 @@ fn build_rotated_controller_fixture() -> Fallible<RotatedControllerFixture> {
             .clone(),
     );
 
-    let ixn_sn1 = interact(&incepted.controller, &active_custody, &icp_kel, vec![])?;
+    let mut fork_controller = incepted.controller.clone();
+    let ixn_sn1 = interact(&mut incepted.controller, &active_custody, &icp_kel, vec![])?;
     let conflicting_sn1 = interact(
-        &incepted.controller,
+        &mut fork_controller,
         &pre_rotation_custody,
         &icp_kel,
         vec![keri_events::Seal::Digest {
@@ -289,11 +307,11 @@ fn build_rotated_controller_fixture() -> Fallible<RotatedControllerFixture> {
         command_id,
     )?;
 
-    let ixn_sn3 = interact(&incepted.controller, &active_custody, &kel_02, vec![])?;
+    let ixn_sn3 = interact(&mut incepted.controller, &active_custody, &kel_02, vec![])?;
     let stream_03 = [stream_02.as_slice(), ixn_sn3.interaction_frame.as_bytes()].concat();
     let kel_03 = verifier.verify_kel_stream(&stream_03)?;
     incepted.controller.observe_kel(&kel_03)?;
-    let ixn_sn4 = interact(&incepted.controller, &active_custody, &kel_03, vec![])?;
+    let ixn_sn4 = interact(&mut incepted.controller, &active_custody, &kel_03, vec![])?;
 
     Ok(RotatedControllerFixture {
         aid: incepted.aid,
@@ -518,11 +536,7 @@ async fn live_mtls_mesh_hub_end_to_end_witness_registrar_keyed_relay_watcher_and
         "start_push_app",
         App::new()
             .identity(deployment.infra_mesh(PUSH_SEED, MeshPlacement::Connecting)?)
-            .actor(
-                selo_node::TopicPublisherSlot::<RelayWakeSignal, mesh_support::InfraMesh>::default(
-                )
-                .stop_on_shutdown(),
-            )
+            .actor(PushSubscriberAnchor)
             .start(),
     )
     .await??;
@@ -531,19 +545,15 @@ async fn live_mtls_mesh_hub_end_to_end_witness_registrar_keyed_relay_watcher_and
         .map_err(|err| format!("actor name refused: {err:?}"))?;
     let mut wake_sub = within_step(
         "topic_subscriber",
-        push_app.topic_subscriber::<
-            selo_node::WakeTopicSlot<mesh_support::InfraMesh>,
-            RelayWakeSignal,
-            _,
-        >(
-            wake_topic.clone(),
+        push_app.topic_subscriber::<PushSubscriberAnchor, RelayWakeSignal, _>(
+            wake_topic,
             TopicSubscriberConfig::standard().with_actor_name(push_actor),
         ),
     )
     .await??;
     let _admitted = within_step(
         "request_topic_subscription_admission",
-        push_app.request_topic_subscription_admission(&hub_node, &wake_topic, None, CALL_TIMEOUT),
+        wake_sub.request_replay(&hub_node, None, CALL_TIMEOUT),
     )
     .await??;
     let matched = within_step(
@@ -642,11 +652,10 @@ async fn live_mtls_mesh_hub_end_to_end_witness_registrar_keyed_relay_watcher_and
     .await???;
     assert!(matches!(resolved, HandleResolution::Claimed { record: _ }));
 
-    // 3. WatcherIngress::query_standing over mTLS!
-    let watcher_ref = gateway.remote::<selo_actors::WatcherIngress>(hub_node.clone());
+    // 3. WatcherIngress::query_standing stays local-only until V0.3 wires a live witness feed!
     let standing = within_step(
         "watcher_query_standing",
-        watcher_ref.query_standing(controller.clone()),
+        hub.watcher_ingress().query_standing(controller.clone()),
     )
     .await???;
     assert_eq!(standing, DuplicityStanding::Unobserved);
@@ -717,7 +726,7 @@ async fn local_hub_wait_stopped_is_cancel_safe_in_select() -> TestOutcome {
     let controllers = StaticDeviceControllers {
         owners: BTreeMap::new(),
     };
-    let mut hub = Box::pin(within(start_local_hub(
+    let hub = Box::pin(within(start_local_hub(
         data_dir.path(),
         HubNodeConfig::standard(witness_aid),
         SoftwareWitnessSigner::new(witness_key)?,
@@ -737,6 +746,282 @@ async fn local_hub_wait_stopped_is_cancel_safe_in_select() -> TestOutcome {
     stop_handle.stop();
     within(hub.wait_stopped()).await?;
 
+    Box::pin(within(hub.shutdown())).await??;
+    Ok(())
+}
+
+async fn seed_withdrawn_device_without_directory_side_table(
+    data_dir: &std::path::Path,
+    cfg: HubNodeConfig,
+    signer: SoftwareWitnessSigner,
+) -> Fallible<(ControllerAid, DeviceNodeAid)> {
+    let alice_custody = custody(0x71)?;
+    let mut alice = incept(
+        &alice_custody,
+        &InceptionConfig::from_custody(&alice_custody)?,
+    )?;
+    let phone_custody = custody(0x72)?;
+    let phone = delegate_incept(
+        alice.aid.clone(),
+        &phone_custody,
+        &InceptionConfig::from_custody(&phone_custody)?,
+    )?;
+    let alice_kel_0 = Verifier::new(VerificationPolicy::standard())
+        .verify_kel_stream(alice.inception_frame.as_bytes())?;
+    let anchor = interact(
+        &mut alice.controller,
+        &alice_custody,
+        &alice_kel_0,
+        vec![phone.anchor_seal.clone()],
+    )?;
+    let local = Box::pin(within(start_local_hub(
+        data_dir,
+        cfg,
+        signer,
+        StaticDeviceControllers {
+            owners: BTreeMap::from([(phone.aid.clone(), alice.aid.clone())]),
+        },
+    )))
+    .await??;
+    let _ = within(
+        local
+            .witness_ingress()
+            .submit(alice.inception_frame.clone()),
+    )
+    .await???;
+    let _ = within(
+        local
+            .witness_ingress()
+            .submit(anchor.interaction_frame.clone()),
+    )
+    .await???;
+    let _ = within(
+        local
+            .witness_ingress()
+            .submit(phone.inception_frame.clone()),
+    )
+    .await???;
+    let cut_payload = format!(
+        r#"{{"cid":"{}","role":"{}","eid":"{}"}}"#,
+        alice.aid.to_qb64(),
+        DEVICE_DIRECTORY_ROLE,
+        phone.aid.to_qb64(),
+    );
+    let cut_body = said_reply("/end/role/cut", &cut_payload, 9)?;
+    let cut_pub = DeviceDirectoryPublication {
+        controller: alice.aid.clone(),
+        root_signed_reply: sign_reply(
+            &ReplySigner {
+                controller: &alice.aid,
+                establishment_sn: 0,
+                establishment_said: &alice.inception_said,
+                custody: &alice_custody,
+            },
+            &cut_body,
+        )?,
+    };
+    let _ = within(local.registrar_ingress().publish_directory(cut_pub)).await???;
+    Box::pin(within(local.shutdown())).await??;
+    Ok((alice.aid, phone.aid))
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn startup_bada_reconciliation_recovers_withdrawal_with_empty_mesh_directory_store()
+-> TestOutcome {
+    let data_dir = TempDir::new()?;
+    let witness_aid = infra_aid(HUB_SEED)?;
+    let witness_node = infra_node(HUB_SEED)?;
+    let signer = SoftwareWitnessSigner::new(infra_key(HUB_SEED)?)?;
+    let mut cfg = HubNodeConfig::standard(witness_aid);
+    cfg.witness.admission = WitnessAdmissionPolicy::AcceptAnyValidEvent;
+
+    let (alice_aid, phone_aid) = seed_withdrawn_device_without_directory_side_table(
+        data_dir.path(),
+        cfg.clone(),
+        signer.clone(),
+    )
+    .await?;
+
+    // Prove FjallMeshDirectoryStore is genuinely empty before restart (`F7`)!
+    let layout = NodeStorageLayout::under(data_dir.path());
+    let loaded = {
+        let side = SideTables::open(layout.side_tables_dir()).await?;
+        side.mesh_directory().load_all().await?
+    };
+    assert!(loaded.kels.is_empty());
+    assert!(loaded.revoked_devices.is_empty());
+    assert!(loaded.pending_tombstones.is_empty());
+
+    // Restart with empty initial `MeshDirectorySnapshot` (`known_controllers = []`):
+    // `reconcile_bada_withdrawals_on_startup` must discover `alice` via `raw_store.read_all()`.
+    let deployment = LoopbackDeployment::establish()?;
+    let (snapshot_tx, snapshot_rx) = watch::channel(Arc::new(MeshDirectorySnapshot::default()));
+    let hint_slot = Arc::new(std::sync::OnceLock::new());
+    let wiring = RoleDirectoryWiring {
+        snapshot_tx,
+        hint_sender_slot: hint_slot,
+        witness_peers: vec![witness_node],
+        min_quorum: None,
+        refresh_interval: Duration::from_secs(300),
+    };
+    let mut meshed_cfg = cfg;
+    meshed_cfg.routing = RoutingMode::ForwardingEnabled;
+    let meshed = Box::pin(within(start_meshed_hub_with_directory(
+        data_dir.path(),
+        meshed_cfg,
+        deployment.infra_mesh(HUB_SEED, MeshPlacement::Listening)?,
+        signer,
+        wiring,
+    )))
+    .await??;
+
+    let phone_principal = device_principal(&phone_aid)?;
+    let snap = snapshot_rx.borrow().clone();
+    let recovered = snap.is_device_revoked(&phone_principal)
+        || snap
+            .pending_tombstones
+            .iter()
+            .any(|t| t.controller == alice_aid && t.device == phone_aid);
+    assert!(
+        recovered,
+        "startup reconciliation must recover /end/role/cut from raw_store.read_all() even when MeshDirectoryStore is empty"
+    );
+
+    Box::pin(within(meshed.shutdown())).await??;
+    Ok(())
+}
+
+fn build_device_cut_publication(
+    signer: &ReplySigner<'_>,
+    device: &DeviceNodeAid,
+    second: u8,
+) -> Result<DeviceDirectoryPublication, Box<dyn std::error::Error>> {
+    let payload = format!(
+        r#"{{"cid":"{}","role":"{}","eid":"{}"}}"#,
+        signer.controller.to_qb64(),
+        DEVICE_DIRECTORY_ROLE,
+        device.to_qb64(),
+    );
+    let body = said_reply("/end/role/cut", &payload, second)?;
+    Ok(DeviceDirectoryPublication {
+        controller: signer.controller.clone(),
+        root_signed_reply: sign_reply(signer, &body)?,
+    })
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn cross_controller_cut_never_evicts_another_controllers_device_on_meshed_hub() -> TestOutcome
+{
+    let data_dir = TempDir::new()?;
+    let deployment = LoopbackDeployment::establish()?;
+    let hub_aid = infra_aid(HUB_SEED)?;
+    let hub_node = infra_node(HUB_SEED)?;
+    let hub_key = infra_key(HUB_SEED)?;
+    let household = deployment.household();
+    let alice = household.controller.clone();
+    let phone = household.phone.clone();
+
+    let mallory_custody = custody(163)?;
+    let mallory = incept(
+        &mallory_custody,
+        &InceptionConfig::from_custody(&mallory_custody)?,
+    )?;
+
+    let controllers = StaticDeviceControllers {
+        owners: BTreeMap::from([(phone.clone(), alice.clone())]),
+    };
+    let mut cfg = HubNodeConfig::standard(hub_aid);
+    cfg.witness.admission = WitnessAdmissionPolicy::AcceptAnyValidEvent;
+    cfg.routing = RoutingMode::ForwardingEnabled;
+
+    let hub = Box::pin(within(start_meshed_hub(
+        data_dir.path(),
+        cfg,
+        deployment.infra_mesh(HUB_SEED, MeshPlacement::Listening)?,
+        SoftwareWitnessSigner::new(hub_key)?,
+        controllers,
+    )))
+    .await??;
+
+    let phone_app = Box::pin(within(
+        App::new()
+            .identity(deployment.device_mesh(&phone, PHONE_SEED)?)
+            .start(),
+    ))
+    .await??;
+
+    for frame in [
+        household.controller_inception.clone(),
+        household.controller_anchor.clone(),
+        mallory.inception_frame.clone(),
+    ] {
+        let _ = within(hub.witness_ingress().submit(frame)).await???;
+    }
+
+    let phone_mailbox = phone_app.remote::<selo_actors::DeviceMailboxActor>(hub_node);
+    let fetch = MailboxFetch {
+        after: MailboxCursor::Start,
+        limit: MailboxFetchLimit::new(4)?,
+    };
+    let baseline = within(phone_mailbox.fetch_batch(phone.clone(), fetch)).await???;
+    assert_eq!(baseline.items(), []);
+
+    // Defect inversion (B1): Mallory publishes a valid root-signed `/end/role/cut` naming
+    // Alice's Phone. VerifiedDeviceEvictor MUST NOT evict Phone!
+    let mallory_cut = build_device_cut_publication(
+        &ReplySigner {
+            controller: &mallory.aid,
+            establishment_sn: 0,
+            establishment_said: &mallory.inception_said,
+            custody: &mallory_custody,
+        },
+        &phone,
+        10,
+    )?;
+    let _ = within(hub.registrar_ingress().publish_directory(mallory_cut)).await???;
+    let after_mallory = within(phone_mailbox.fetch_batch(phone.clone(), fetch)).await???;
+    assert_eq!(after_mallory.items(), []);
+
+    // Now Alice (true owner) publishes `/end/role/cut` naming Phone -> Phone MUST be evicted!
+    let alice_custody = LoopbackDeployment::controller_custody()?;
+    let alice_icp_said = EventSaid::new(
+        household
+            .controller_kel
+            .event_at(0)
+            .ok_or("missing household controller inception")?
+            .coordinate()
+            .said()
+            .clone(),
+    );
+    let alice_cut = build_device_cut_publication(
+        &ReplySigner {
+            controller: &alice,
+            establishment_sn: 0,
+            establishment_said: &alice_icp_said,
+            custody: &alice_custody,
+        },
+        &phone,
+        11,
+    )?;
+    let _ = within(hub.registrar_ingress().publish_directory(alice_cut)).await???;
+
+    let mut evicted = false;
+    for _ in 0..30 {
+        if matches!(
+            within(phone_mailbox.fetch_batch(phone.clone(), fetch)).await?,
+            Err(bombay::remote::RemoteCallError::Denied(_))
+        ) {
+            evicted = true;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    assert!(
+        evicted,
+        "true owner's /end/role/cut must permanently evict Phone on start_meshed_hub"
+    );
+
+    within(phone_app.shutdown()).await??;
     Box::pin(within(hub.shutdown())).await??;
     Ok(())
 }

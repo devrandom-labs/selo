@@ -12,17 +12,29 @@ description = "Single multi-role pure-meshed Bombay binary for Selo Witness, Reg
 selo-actors = { workspace = true }
 selo-core = { workspace = true, features = ["std"] }
 selo-bombay = { workspace = true }
+selo-verify = { workspace = true, features = ["std"] }
 bombay = { workspace = true, features = ["durable", "remote"] }
+base64 = { workspace = true, features = ["std"] }
 bytes = { workspace = true }
-fjall = { workspace = true }
+cesr = { workspace = true, features = ["core", "crypto", "std"] }
+ciborium = { workspace = true }
+clap = { workspace = true }
+fjall = { version = "3.1", features = ["bytes_1"] }
+futures-util = "0.3"
+hex = "0.4"
+keri = { workspace = true, features = ["std"] }
+keri-events = { workspace = true, features = ["std"] }
 mnesis = { workspace = true }
 mnesis-store = { workspace = true }
 mnesis-fjall = { workspace = true, features = ["snapshot"] }
 mnesis-postgres = { workspace = true, features = ["snapshot"], optional = true }
 serde = { workspace = true, features = ["std", "derive"] }
+serde_json = { workspace = true }
 sqlx = { workspace = true, optional = true }
+tempfile = { workspace = true }
 thiserror = { workspace = true, features = ["std"] }
-tokio = { workspace = true, features = ["rt"] }
+tokio = { workspace = true, features = ["rt", "rt-multi-thread", "signal", "sync", "time"] }
+zeroize = "1.9"
 
 [dev-dependencies]
 cesr = { workspace = true, features = ["core", "crypto", "std"] }

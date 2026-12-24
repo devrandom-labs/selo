@@ -289,7 +289,12 @@ fn step_e2e_op(harness: &mut E2eHarness, op: EndToEndOp) -> Result<(), TestCaseE
             }
         }
         EndToEndOp::InteractAndCommit => {
-            if let Ok(ixn) = interact(&harness.ctrl, &harness.custody, &harness.kel, Vec::new()) {
+            if let Ok(ixn) = interact(
+                &mut harness.ctrl,
+                &harness.custody,
+                &harness.kel,
+                Vec::new(),
+            ) {
                 let mut next_stream = harness.stream.clone();
                 next_stream.extend_from_slice(ixn.interaction_frame.as_bytes());
                 let Ok(verified) = harness.verifier.verify_kel_stream(&next_stream) else {

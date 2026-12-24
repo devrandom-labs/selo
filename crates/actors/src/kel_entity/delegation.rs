@@ -22,6 +22,9 @@ use super::event_frame::signed_view;
 pub struct DelegationAnchor {
     pub(super) delegator: KeyStateSnapshot,
     pub(super) delegating_event: ParsedCesrFrame,
+    /// Delegator's committed event sealing the incumbent delegated event at the same `sn`,
+    /// when a delegated rotation contests an already-committed delegated rotation (Rules B1–B3).
+    pub(super) incumbent_delegating_event: Option<Box<ParsedCesrFrame>>,
 }
 
 /// The key state the delegated `event` leaves `prior` in, when both its controller and its

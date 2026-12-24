@@ -22,11 +22,12 @@ use crate::identity_error::SeloIdentityError;
 use crate::proof_wire::{
     EPOCH_FENCED, EPOCH_VOLATILE, FWD_DISABLED, FWD_ENABLED, GrantView, MAX_ADV_ENDPOINTS,
     MAX_ADV_PROTOCOLS, MAX_DELEGATION_DEPTH, MAX_ENDPOINT_STR_BYTES, MAX_IDENTITY_STR_BYTES,
-    MAX_SCOPES_PER_GRANT, OPT_NONE, OPT_SOME, PARENT_DELEGATED, PARENT_ROOT, PERM_ADMINISTER,
-    PERM_PUBLISH, PERM_SEND, PERM_STOP, PERM_SUBSCRIBE, PURPOSE_ADVERTISEMENT_WITHDRAWAL,
-    PURPOSE_DENIAL, PURPOSE_FORWARD, PURPOSE_NODE_ADVERTISEMENT, PURPOSE_REPLY, PURPOSE_REQUEST,
-    PURPOSE_TOPIC_PUBLICATION, ProofEnvelopeBody, ProofSignature, ROUTE_DIRECT, ROUTE_REDIRECT,
-    SIG_INDEXED, SIG_UNINDEXED, SignedDelegationGrant, TOPIC_EPHEMERAL, TOPIC_REPLAYABLE_HISTORY,
+    MAX_SCOPES_PER_GRANT, MAX_SIGNATURE_QB64_BYTES, OPT_NONE, OPT_SOME, PARENT_DELEGATED,
+    PARENT_ROOT, PERM_ADMINISTER, PERM_PUBLISH, PERM_SEND, PERM_STOP, PERM_SUBSCRIBE,
+    PURPOSE_ADVERTISEMENT_WITHDRAWAL, PURPOSE_DENIAL, PURPOSE_FORWARD, PURPOSE_NODE_ADVERTISEMENT,
+    PURPOSE_REPLY, PURPOSE_REQUEST, PURPOSE_TOPIC_PUBLICATION, ProofEnvelopeBody, ProofSignature,
+    ROUTE_DIRECT, ROUTE_REDIRECT, SIG_INDEXED, SIG_UNINDEXED, SignedDelegationGrant,
+    TOPIC_EPHEMERAL, TOPIC_REPLAYABLE_HISTORY,
 };
 
 pub(crate) const fn purpose_tag(purpose: ProofPurpose) -> u8 {
@@ -674,11 +675,11 @@ pub(crate) fn encode_signature(
     match signature {
         ProofSignature::Unindexed(cigar) => {
             out.push(SIG_UNINDEXED);
-            write_len_str(out, &cigar.to_qb64(), MAX_IDENTITY_STR_BYTES)
+            write_len_str(out, &cigar.to_qb64(), MAX_SIGNATURE_QB64_BYTES)
         }
         ProofSignature::Indexed(siger) => {
             out.push(SIG_INDEXED);
-            write_len_str(out, &siger.to_qb64(), MAX_IDENTITY_STR_BYTES)
+            write_len_str(out, &siger.to_qb64(), MAX_SIGNATURE_QB64_BYTES)
         }
     }
 }
@@ -688,7 +689,7 @@ pub(crate) fn decode_signature(
 ) -> Result<ProofSignature, SeloIdentityError> {
     match reader.read_u8()? {
         SIG_UNINDEXED => {
-            let raw = reader.read_str(MAX_IDENTITY_STR_BYTES)?;
+            let raw = reader.read_str(MAX_SIGNATURE_QB64_BYTES)?;
             if !is_cesr_qb64_ascii(raw.as_bytes()) {
                 return Err(SeloIdentityError::NonCanonicalSignature);
             }
@@ -705,7 +706,7 @@ pub(crate) fn decode_signature(
             ProofSignature::from_cigar(cigar)
         }
         SIG_INDEXED => {
-            let raw = reader.read_str(MAX_IDENTITY_STR_BYTES)?;
+            let raw = reader.read_str(MAX_SIGNATURE_QB64_BYTES)?;
             if !is_cesr_qb64_ascii(raw.as_bytes()) {
                 return Err(SeloIdentityError::NonCanonicalSignature);
             }
