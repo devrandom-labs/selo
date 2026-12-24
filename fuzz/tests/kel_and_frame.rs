@@ -167,19 +167,20 @@ fn xwing_relay_and_push_teaser_never_panic() {
     let Ok(relay_seed) = SecretSeed::from_bytes(&mut relay_seed_bytes) else {
         panic!("non-zero seed");
     };
-    let relay_ring = XWingEncryptionKeyring::new(XWingKeyPair::from_seed(
-        XWingKeyPurpose::RelayEnvelope,
-        relay_seed,
-    ));
+    let Ok(relay_keypair) = XWingKeyPair::from_seed(XWingKeyPurpose::RelayEnvelope, relay_seed)
+    else {
+        panic!("fixed non-zero relay seed must derive valid X-Wing keypair");
+    };
+    let relay_ring = XWingEncryptionKeyring::new(relay_keypair);
 
     let mut push_seed_bytes = [0x42u8; 32];
     let Ok(push_seed) = SecretSeed::from_bytes(&mut push_seed_bytes) else {
         panic!("non-zero seed");
     };
-    let push_ring = XWingEncryptionKeyring::new(XWingKeyPair::from_seed(
-        XWingKeyPurpose::PushTeaser,
-        push_seed,
-    ));
+    let Ok(push_keypair) = XWingKeyPair::from_seed(XWingKeyPurpose::PushTeaser, push_seed) else {
+        panic!("fixed non-zero push seed must derive valid X-Wing keypair");
+    };
+    let push_ring = XWingEncryptionKeyring::new(push_keypair);
 
     bolero::check!().for_each(|input: &[u8]| {
         let _ = XWingPublicKey::from_bytes(XWingKeyPurpose::RelayEnvelope, input);
