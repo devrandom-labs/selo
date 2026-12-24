@@ -245,6 +245,21 @@ impl KelAggregateState {
         self.log.key_state.as_ref()
     }
 
+    /// Key state snapshot at the latest committed establishment event (`icp`/`dip`/`rot`/`drt`),
+    /// for BADA reply authentication when trailing `ixn` events advance `sn` past `last_establishment`.
+    #[must_use]
+    pub fn last_establishment_key_state(&self) -> Option<KeyStateSnapshot> {
+        let current = self.log.key_state.as_ref()?;
+        let view = current.view();
+        let est_sn = view.last_establishment().sn.value();
+        if view.sn().value() == est_sn {
+            return Some(current.clone());
+        }
+        let est_idx = usize::try_from(est_sn).ok()?;
+        let prefix = self.log.records.get(..=est_idx)?;
+        key_state_of(prefix)
+    }
+
     /// Whether the durable events replayed into a consistent log.
     #[must_use]
     pub fn health(&self) -> KelLogHealth {
@@ -389,6 +404,21 @@ impl KelAggregateState {
         &self,
         delegated: &PreVerifiedEvent,
     ) -> Result<Option<DelegationAnchor>, KelRejection> {
+        self.anchor_for_contest(delegated, None)
+    }
+
+    /// As [`Self::anchor_for`], additionally resolving the delegator's committed sealing event
+    /// for `incumbent` when `delegated` contests an already-committed delegated event at the
+    /// same sequence number (enabling KERI Rules B1–B3 `drt`-vs-`drt` adjudication).
+    ///
+    /// # Errors
+    /// Returns [`KelRejection::LogCorrupted`] if the log failed to replay, and
+    /// [`KelRejection::RecordedFrame`] if a committed record no longer parses.
+    pub fn anchor_for_contest(
+        &self,
+        delegated: &PreVerifiedEvent,
+        incumbent: Option<&KeriEvent<'_>>,
+    ) -> Result<Option<DelegationAnchor>, KelRejection> {
         if self.log.health == KelLogHealth::Corrupted {
             return Err(KelRejection::LogCorrupted);
         }
@@ -399,9 +429,14 @@ impl KelAggregateState {
             Some(sealing) => Some(sealing),
             None => self.log.records.last().map(recorded_event).transpose()?,
         };
+        let incumbent_delegating_event = match incumbent {
+            Some(existing) => sealing_event(&self.log.records, existing)?.map(Box::new),
+            None => None,
+        };
         Ok(delegating_event.map(|delegating_event| DelegationAnchor {
             delegator: delegator.clone(),
             delegating_event,
+            incumbent_delegating_event,
         }))
     }
 

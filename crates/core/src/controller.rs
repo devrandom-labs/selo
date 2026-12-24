@@ -15,11 +15,12 @@ use keri_events::{
     VerifyingKey,
 };
 use selo_verify::VerifiedKel;
+use serde::{Deserialize, Deserializer, Serialize, Serializer, de};
 
 use crate::CesrFrame;
 use crate::custody::{RotationCustody, Signer};
-use crate::error::{ControllerError, RotationTransitionError};
-use crate::event_framing::sign_and_frame_event;
+use crate::error::{ControllerError, FrameValidationError, RotationTransitionError};
+use crate::event_framing::{parse_single_event_message, sign_and_frame_event};
 use crate::identifiers::{
     ControllerAid, DeviceNodeAid, EventSaid, SequenceNo, SequenceOverflowError,
 };
@@ -109,17 +110,31 @@ impl InceptionConfig {
     }
 }
 
+/// Policy controlling how prior unexposed pre-rotation reserve commitments (e.g., an
+/// offline Recovery Kit digest) are handled during a rotation (`M4`).
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum ReservePolicy {
+    /// Preserve every unexposed pre-rotation commitment digest from the current KEL's `n`
+    /// (excluding the commitment opened by this rotation) alongside custody's newly derived
+    /// `g + 2` key.
+    CarryUnexposed,
+    /// Replace prior reserve commitments with an explicit list of `BLAKE3-512` digests.
+    Replace(Vec<Digest<'static>>),
+    /// Explicitly drop all prior reserve commitments (single custody next-key only).
+    Drop,
+}
+
 /// Strategy describing how the rotation's pre-rotated `n` commitments are assembled.
 #[derive(Clone, Debug, Eq, PartialEq)]
 #[non_exhaustive]
 pub enum NextKeyStrategy {
-    /// Custody derives/generates the primary `g + 2` key under `algorithm`, placing
-    /// `[custody_next_digest, ...reserve_digests]` in `n` so custody and KEL stay synchronized.
+    /// Custody derives/generates the primary `g + 2` key under `algorithm`, combining it with
+    /// reserve digests governed by `reserve_policy` so custody and KEL stay synchronized.
     CustodyDerived {
         /// Algorithm for the newly pre-rotated `g + 2` key.
         algorithm: KeyAlgorithm,
-        /// Additional `BLAKE3-512` reserve digests (e.g., offline Recovery Kit commitments).
-        reserve_digests: Vec<Digest<'static>>,
+        /// Explicit policy for prior or replacement reserve pre-rotation digests.
+        reserve_policy: ReservePolicy,
         /// Optional explicit `nt` threshold (defaults to `SigningThreshold::Simple(1)`).
         next_threshold: Option<SigningThreshold>,
     },
@@ -137,14 +152,16 @@ pub struct RotationPlan {
 }
 
 impl RotationPlan {
-    /// Plan a rotation under `command_id` deriving the next-next key using `next_key_algorithm`.
+    /// Plan a rotation under `command_id` deriving the next-next key using `next_key_algorithm`,
+    /// preserving any unexposed reserve commitments (`ReservePolicy::CarryUnexposed`) by default
+    /// so offline Recovery Kit keys are never silently dropped.
     #[must_use]
     pub fn new(command_id: RotationCommandId, next_key_algorithm: KeyAlgorithm) -> Self {
         Self {
             command_id,
             next_key_strategy: NextKeyStrategy::CustodyDerived {
                 algorithm: next_key_algorithm,
-                reserve_digests: Vec::new(),
+                reserve_policy: ReservePolicy::CarryUnexposed,
                 next_threshold: Some(SigningThreshold::Simple(1)),
             },
             witness_removals: Vec::new(),
@@ -154,7 +171,27 @@ impl RotationPlan {
         }
     }
 
-    /// Append reserve `BLAKE3-512` next-key digests alongside custody's derived `g + 2` digest.
+    /// Explicitly select how reserve pre-rotation commitments are handled during this rotation.
+    #[must_use]
+    pub fn with_reserve_policy(
+        mut self,
+        reserve_policy: ReservePolicy,
+        next_threshold: Option<SigningThreshold>,
+    ) -> Self {
+        let NextKeyStrategy::CustodyDerived {
+            reserve_policy: ref mut existing,
+            next_threshold: ref mut existing_threshold,
+            ..
+        } = self.next_key_strategy;
+        *existing = reserve_policy;
+        if next_threshold.is_some() {
+            *existing_threshold = next_threshold;
+        }
+        self
+    }
+
+    /// Replace reserve pre-rotation commitments with explicit `BLAKE3-512` digests alongside
+    /// custody's derived `g + 2` digest.
     #[must_use]
     pub fn with_reserve_next_keys(
         mut self,
@@ -162,11 +199,16 @@ impl RotationPlan {
         next_threshold: Option<SigningThreshold>,
     ) -> Self {
         let NextKeyStrategy::CustodyDerived {
-            reserve_digests: ref mut existing,
+            reserve_policy: ref mut existing,
             next_threshold: ref mut existing_threshold,
             ..
         } = self.next_key_strategy;
-        existing.extend(reserve_digests);
+        match existing {
+            ReservePolicy::Replace(digests) => digests.extend(reserve_digests),
+            ReservePolicy::CarryUnexposed | ReservePolicy::Drop => {
+                *existing = ReservePolicy::Replace(reserve_digests);
+            }
+        }
         if next_threshold.is_some() {
             *existing_threshold = next_threshold;
         }
@@ -201,6 +243,118 @@ impl RotationPlan {
     }
 }
 
+/// Uncommitted signed interaction event (`ixn`) latched on [`ControllerLedger`] to
+/// prevent signing two conflicting interactions at the same sequence number (`M3`).
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct PendingInteraction {
+    aid: ControllerAid,
+    prior_said: EventSaid,
+    interaction_said: EventSaid,
+    sn: SequenceNo,
+    anchors: Vec<Seal<'static>>,
+    interaction_frame: CesrFrame,
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct PendingInteractionWire {
+    interaction_frame: CesrFrame,
+}
+
+impl PendingInteraction {
+    /// Parse and validate a [`PendingInteraction`] from a canonical signed `ixn` [`CesrFrame`].
+    ///
+    /// # Errors
+    /// Returns [`FrameValidationError`] if the frame is not a well-formed interaction event
+    /// for a transferable identifier.
+    pub fn from_frame(interaction_frame: CesrFrame) -> Result<Self, FrameValidationError> {
+        let message = parse_single_event_message(interaction_frame.as_bytes())?;
+        let KeriEvent::Interaction(ixn) = message.event() else {
+            return Err(FrameValidationError::WrongEventKind);
+        };
+        let Ok(aid) = ControllerAid::new(ixn.prefix().clone().into_static()) else {
+            return Err(FrameValidationError::NonTransferableRotation);
+        };
+        let prior_said = EventSaid::new(ixn.prior_event_said().clone().into_static());
+        let interaction_said = EventSaid::new(ixn.said().clone().into_static());
+        let sn = SequenceNo::from(ixn.sn());
+        let anchors: Vec<Seal<'static>> = ixn
+            .anchors()
+            .iter()
+            .map(|seal| seal.clone().into_static())
+            .collect();
+        Ok(Self {
+            aid,
+            prior_said,
+            interaction_said,
+            sn,
+            anchors,
+            interaction_frame,
+        })
+    }
+
+    /// Identifier (`i`) whose log this interaction extends.
+    #[must_use]
+    pub const fn aid(&self) -> &ControllerAid {
+        &self.aid
+    }
+
+    /// Predecessor event SAID (`p`) bound by this interaction.
+    #[must_use]
+    pub const fn prior_said(&self) -> &EventSaid {
+        &self.prior_said
+    }
+
+    /// Canonical interaction event SAID (`d`).
+    #[must_use]
+    pub const fn interaction_said(&self) -> &EventSaid {
+        &self.interaction_said
+    }
+
+    /// Sequence number (`s`) occupied by this pending interaction.
+    #[must_use]
+    pub const fn sn(&self) -> SequenceNo {
+        self.sn
+    }
+
+    /// Anchor seals (`a`) carried in this pending interaction.
+    #[must_use]
+    pub fn anchors(&self) -> &[Seal<'static>] {
+        &self.anchors
+    }
+
+    /// Canonical signed `ixn` CESR wire frame (safe to re-send on retry).
+    #[must_use]
+    pub const fn interaction_frame(&self) -> &CesrFrame {
+        &self.interaction_frame
+    }
+
+    fn to_anchored(&self) -> AnchoredInteraction {
+        AnchoredInteraction {
+            aid: self.aid.clone(),
+            interaction_said: self.interaction_said.clone(),
+            sn: self.sn,
+            interaction_frame: self.interaction_frame.clone(),
+        }
+    }
+}
+
+impl Serialize for PendingInteraction {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        let wire = PendingInteractionWire {
+            interaction_frame: self.interaction_frame.clone(),
+        };
+        wire.serialize(serializer)
+    }
+}
+
+impl<'de> Deserialize<'de> for PendingInteraction {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let wire = PendingInteractionWire::deserialize(deserializer)?;
+        Self::from_frame(wire.interaction_frame).map_err(de::Error::custom)
+    }
+}
+
 /// Sans-IO local controller state tracking an identifier's committed head and 2-phase rotation status.
 ///
 /// Reconstructible across process restarts from durable `&VerifiedKel` and persisted
@@ -213,6 +367,7 @@ pub struct ControllerLedger {
     last_est_said: EventSaid,
     rotation_ledger: RotationLedger,
     pending_rotation: Option<PendingRotation>,
+    pending_interaction: Option<PendingInteraction>,
     last_promoted: Option<LastPromotedRotation>,
 }
 
@@ -229,6 +384,7 @@ impl ControllerLedger {
             last_est_said: inception_said,
             rotation_ledger: RotationLedger::at_inception(),
             pending_rotation: None,
+            pending_interaction: None,
             last_promoted: None,
         }
     }
@@ -249,6 +405,31 @@ impl ControllerLedger {
         pending_rotation: Option<PendingRotation>,
         last_promoted: Option<LastPromotedRotation>,
     ) -> Result<Self, ControllerError<Infallible>> {
+        Self::rehydrate_with_pending_interaction(
+            verified_kel,
+            pending_rotation,
+            None,
+            last_promoted,
+        )
+    }
+
+    /// Rehydrate a [`ControllerLedger`] across a restart from a verified KEL plus optional
+    /// durable `pending_rotation`, `pending_interaction` (`M2`), and SAID-bound
+    /// `last_promoted` records.
+    ///
+    /// If `pending_interaction` already committed at its sequence number with matching SAID,
+    /// the latch is cleared cleanly; if `verified_kel` still sits at `sn - 1` with matching
+    /// `prior_said`, the latch is preserved so post-restart retries cannot self-equivocate.
+    ///
+    /// # Errors
+    /// Returns [`ControllerError`] if any rehydration record conflicts with `verified_kel`
+    /// or with a concurrent `pending_rotation`.
+    pub fn rehydrate_with_pending_interaction(
+        verified_kel: &VerifiedKel,
+        pending_rotation: Option<PendingRotation>,
+        pending_interaction: Option<PendingInteraction>,
+        last_promoted: Option<LastPromotedRotation>,
+    ) -> Result<Self, ControllerError<Infallible>> {
         let state = verified_kel.state();
         if !state.is_transferable() {
             return Err(ControllerError::NonTransferableIdentifier);
@@ -265,9 +446,12 @@ impl ControllerLedger {
         };
         validate_last_promoted_in_kel(verified_kel, last_promoted.as_ref())?;
 
-        match pending_rotation {
-            None => rehydrate_idle(verified_kel, aid, delegator, last_promoted),
-            Some(pending) => {
+        match (pending_rotation, pending_interaction) {
+            (Some(_), Some(_)) => Err(ControllerError::InvalidRehydrationState),
+            (None, pending_ixn) => {
+                rehydrate_idle(verified_kel, aid, delegator, pending_ixn, last_promoted)
+            }
+            (Some(pending), None) => {
                 rehydrate_prepared(verified_kel, aid, delegator, pending, last_promoted)
             }
         }
@@ -324,6 +508,13 @@ impl ControllerLedger {
                 .map_err(|source| ControllerError::Transition { source })?;
         }
         self.latest_said = EventSaid::new(state.latest_said().clone().into_static());
+        if self
+            .pending_interaction
+            .as_ref()
+            .is_some_and(|pending| observed_sn >= pending.sn)
+        {
+            self.pending_interaction = None;
+        }
         Ok(())
     }
 
@@ -378,6 +569,12 @@ impl ControllerLedger {
     #[must_use]
     pub const fn pending_rotation(&self) -> Option<&PendingRotation> {
         self.pending_rotation.as_ref()
+    }
+
+    /// Currently pending uncommitted interaction event, if any.
+    #[must_use]
+    pub const fn pending_interaction(&self) -> Option<&PendingInteraction> {
+        self.pending_interaction.as_ref()
     }
 
     /// Durable SAID-bound idempotency record of the last promoted rotation, if any.
@@ -543,16 +740,19 @@ pub fn delegate_incept<S: Signer>(
 }
 
 /// Construct and sign an interaction event (`ixn`) anchoring `anchors` (e.g., delegation seals)
-/// WITHOUT optimistically mutating `controller`.
+/// and latch it as [`PendingInteraction`] on `controller` so retrying with the exact same
+/// `(sn, prior_said, anchors)` replays idempotently while conflicting anchors at the same
+/// sequence number fail closed without self-equivocation (`M3`).
 ///
 /// Call [`ControllerLedger::observe_kel`] after the interaction commits in the verified KEL.
 ///
 /// # Errors
-/// Returns [`ControllerError`] if a rotation is currently `Prepared`, the identifier is
-/// `EstablishmentOnly` or non-transferable, `verified_kel` disagrees with `controller`,
-/// `signer`'s current key is not active in `verified_kel`, or signing/framing fails.
+/// Returns [`ControllerError`] if a rotation is currently `Prepared`, a conflicting interaction
+/// is already pending at this sequence number, the identifier is `EstablishmentOnly` or
+/// non-transferable, `verified_kel` disagrees with `controller`, `signer`'s current key is not
+/// active in `verified_kel`, or signing/framing fails.
 pub fn interact<S: Signer>(
-    controller: &ControllerLedger,
+    controller: &mut ControllerLedger,
     signer: &S,
     verified_kel: &VerifiedKel,
     anchors: Vec<Seal<'static>>,
@@ -567,6 +767,14 @@ pub fn interact<S: Signer>(
     if state.is_establishment_only() {
         return Err(ControllerError::EstablishmentOnly);
     }
+    let next_sn = next_sequence(SequenceNo::new(state.sn().value()))?;
+    let prior_said = EventSaid::new(state.latest_said().clone().into_static());
+    if let Some(pending) = &controller.pending_interaction {
+        if pending.sn == next_sn && pending.prior_said == prior_said && pending.anchors == anchors {
+            return Ok(pending.to_anchored());
+        }
+        return Err(ControllerError::ConflictingPendingInteraction);
+    }
     let signer_vk = signer
         .current_verifying_key()
         .map_err(|source| ControllerError::Custody { source })?;
@@ -574,21 +782,26 @@ pub fn interact<S: Signer>(
     if sole_signer_reach(state.threshold(), key_index)? == ThresholdVerdict::Unsatisfied {
         return Err(ControllerError::SigningThresholdUnsatisfied);
     }
-    let next_sn = next_sequence(SequenceNo::new(state.sn().value()))?;
     let serialized = InteractionBuilder::new()
         .prefix(controller.aid.as_identifier().clone())
-        .prior_event_said(state.latest_said().clone().into_static())
+        .prior_event_said(prior_said.as_said().clone())
         .sn(next_sn.value())
-        .anchors(anchors)
+        .anchors(anchors.clone())
         .build()
         .map_err(|source| ControllerError::Codec { source })?;
     let frame = sign_and_frame_event(&serialized, signer, key_index, Some(key_index))?;
-    Ok(AnchoredInteraction {
+    let interaction_said = EventSaid::new(serialized.said().clone());
+    let pending = PendingInteraction {
         aid: controller.aid.clone(),
-        interaction_said: EventSaid::new(serialized.said().clone()),
+        prior_said,
+        interaction_said,
         sn: next_sn,
+        anchors,
         interaction_frame: frame,
-    })
+    };
+    let anchored = pending.to_anchored();
+    controller.pending_interaction = Some(pending);
+    Ok(anchored)
 }
 
 fn next_sequence<E: core::error::Error>(sn: SequenceNo) -> Result<SequenceNo, ControllerError<E>> {
@@ -640,6 +853,12 @@ fn lift_infallible_error<E: core::error::Error>(
         ControllerError::ConflictingRotationPlan => ControllerError::ConflictingRotationPlan,
         ControllerError::RotationNotCommitted => ControllerError::RotationNotCommitted,
         ControllerError::RotationAlreadyCommitted => ControllerError::RotationAlreadyCommitted,
+        ControllerError::SignedRotationCannotBeAbandoned => {
+            ControllerError::SignedRotationCannotBeAbandoned
+        }
+        ControllerError::ConflictingPendingInteraction => {
+            ControllerError::ConflictingPendingInteraction
+        }
         ControllerError::InvalidRehydrationState => ControllerError::InvalidRehydrationState,
         ControllerError::SignerPositionUnaddressable { source } => {
             ControllerError::SignerPositionUnaddressable { source }

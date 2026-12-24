@@ -119,6 +119,9 @@ pub enum CustodyError {
     /// Promotion was attempted before the staged rotation payload was signed.
     #[error("staged rotation has not been signed yet")]
     RotationNotSigned,
+    /// Staged rotation was already signed and cannot be abandoned without a superseding KEL commit.
+    #[error("already-signed staged rotation cannot be abandoned without superseding KEL commit")]
+    SignedRotationCannotBeAbandoned,
     /// Sign retry supplied a conflicting rotation SAID or payload for the same staged slot.
     #[error("conflicting rotation payload or SAID for already-signed staged rotation")]
     ConflictingRotationPayload,
@@ -353,6 +356,17 @@ pub enum ControllerError<E: core::error::Error> {
     /// Pending rotation is already committed in the verified KEL and cannot be abandoned.
     #[error("pending rotation is already committed in the verified KEL and must be finalized")]
     RotationAlreadyCommitted,
+    /// Signed pending rotation cannot be abandoned while it may still commit in the KEL
+    /// (prevents KERI self-equivocation; re-send the signed frame or wait for a superseding
+    /// establishment event at `>= next_sn`).
+    #[error(
+        "signed pending rotation cannot be abandoned until a different establishment event commits at >= next_sn"
+    )]
+    SignedRotationCannotBeAbandoned,
+    /// Another uncommitted interaction event is already pending at this sequence number
+    /// with conflicting anchors or predecessor SAID.
+    #[error("conflicting uncommitted interaction event is already pending at this sequence number")]
+    ConflictingPendingInteraction,
     /// Rehydration inputs (`VerifiedKel`, `PendingRotation`, `LastPromotedRotation`) are inconsistent.
     #[error("controller rehydration inputs are inconsistent with verified KEL")]
     InvalidRehydrationState,

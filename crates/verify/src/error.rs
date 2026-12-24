@@ -206,6 +206,15 @@ pub enum VerifyError {
         /// SAID of the already-accepted event at `sn`.
         recorded_said: Said<'static>,
     },
+    /// An authenticated event at `sn` was legally superseded by an accepted recovery rotation
+    /// (for example, an interaction arriving after a superseding rotation at the same `sn`).
+    #[error("event at sn {sn} was already superseded by accepted event {recorded_said:?}")]
+    AlreadySupersededEvent {
+        /// Sequence number of the superseded event.
+        sn: u128,
+        /// SAID of the accepted event that superseded it at `sn`.
+        recorded_said: Said<'static>,
+    },
     /// A delegated recovery challenger lost a Rule B2 tie against the incumbent.
     #[error("delegated recovery challenger yielded to incumbent at sn {sn}")]
     InferiorRecovery {

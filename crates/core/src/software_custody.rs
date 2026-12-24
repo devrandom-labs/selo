@@ -16,9 +16,9 @@ use serde::{Deserialize, Serialize};
 use subtle::ConstantTimeEq;
 
 use crate::custody::{
-    AbandonOrder, AbandonReceipt, CustodyPhase, PromotionOrder, PromotionReceipt, PromotionTicket,
-    RotationCustody, SignStagedOrder, Signer, StageRotationOrder, StagedAbandonTarget,
-    StagedKeyMaterial,
+    AbandonJustification, AbandonOrder, AbandonReceipt, CustodyPhase, PromotionOrder,
+    PromotionReceipt, PromotionTicket, RotationCustody, SignStagedOrder, Signer,
+    StageRotationOrder, StagedAbandonTarget, StagedKeyMaterial,
 };
 use crate::error::CustodyError;
 use crate::identifiers::{ControllerAid, EventSaid, SequenceNo, identifier_qb64};
@@ -379,12 +379,17 @@ impl SoftwareCustody {
     #[must_use]
     pub fn staged_abandon_target(&self) -> Option<StagedAbandonTarget> {
         let slot = self.staged.as_ref()?;
+        let signed_rotation_said = match &slot.signed_latch {
+            Some(latch) => Some(EventSaid::parse(&latch.rotation_said_qb64).ok()?),
+            None => None,
+        };
         Some(StagedAbandonTarget {
             command_id: slot.command_id,
             aid: ControllerAid::parse(&slot.aid_qb64).ok()?,
             prior_said: EventSaid::parse(&slot.prior_said_qb64).ok()?,
             next_sn: SequenceNo::new(slot.next_sn),
             promotion_ticket: slot.ticket.clone(),
+            signed_rotation_said,
         })
     }
 
@@ -592,6 +597,19 @@ impl RotationCustody for SoftwareCustody {
             }
             if &slot.ticket != order.promotion_ticket {
                 return Err(CustodyError::TicketMismatch);
+            }
+            if let Some(latched) = &slot.signed_latch {
+                match &order.justification {
+                    AbandonJustification::UnsignedStagedSlot => {
+                        return Err(CustodyError::SignedRotationCannotBeAbandoned);
+                    }
+                    AbandonJustification::SupersededInKel {
+                        committed_event_said,
+                    } if committed_event_said.to_qb64() == latched.rotation_said_qb64 => {
+                        return Err(CustodyError::SignedRotationCannotBeAbandoned);
+                    }
+                    AbandonJustification::SupersededInKel { .. } => {}
+                }
             }
             let Some(taken) = self.staged.take() else {
                 return Err(CustodyError::NoStagedRotation);

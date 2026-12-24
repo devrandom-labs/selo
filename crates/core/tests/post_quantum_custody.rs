@@ -152,6 +152,7 @@ fn incepted_controller(
 }
 
 #[test]
+#[cfg_attr(miri, ignore)]
 fn every_post_quantum_algorithm_incepts_an_identifier_the_verifier_accepts() -> TestOutcome {
     for (seed, expected) in (71u8..).zip(POST_QUANTUM) {
         let controller = incepted_controller(expected.algorithm, seed)?;
@@ -172,6 +173,7 @@ fn every_post_quantum_algorithm_incepts_an_identifier_the_verifier_accepts() -> 
 }
 
 #[test]
+#[cfg_attr(miri, ignore)]
 fn a_post_quantum_controller_rotates_and_interacts_under_the_verifier() -> TestOutcome {
     for (seed, algorithm) in (81u8..).zip([KeyAlgorithm::MlDsa87, KeyAlgorithm::SlhDsaShake128s]) {
         let mut controller = incepted_controller(algorithm, seed)?;
@@ -180,7 +182,7 @@ fn a_post_quantum_controller_rotates_and_interacts_under_the_verifier() -> TestO
         controller.rotate(1, algorithm)?;
         let rotated = verifier().verify_kel_stream(&controller.stream)?;
         let anchored = interact(
-            &controller.ledger,
+            &mut controller.ledger,
             &controller.custody,
             &rotated,
             Vec::new(),
@@ -204,6 +206,7 @@ fn a_post_quantum_controller_rotates_and_interacts_under_the_verifier() -> TestO
 }
 
 #[test]
+#[cfg_attr(miri, ignore)]
 fn an_ed25519_identity_rotates_into_ml_dsa_without_changing_its_identifier() -> TestOutcome {
     let mut controller = incepted_controller(KeyAlgorithm::Ed25519, 91)?;
     let incepted = verifier().verify_kel_stream(&controller.stream)?;
@@ -234,7 +237,7 @@ fn an_ed25519_identity_rotates_into_ml_dsa_without_changing_its_identifier() -> 
     assert_eq!(rotated.state().keys(), [key]);
     assert_eq!(rotated.state().prefix(), &identifier);
     let anchored = interact(
-        &controller.ledger,
+        &mut controller.ledger,
         &controller.custody,
         &rotated,
         Vec::new(),
@@ -249,6 +252,7 @@ fn an_ed25519_identity_rotates_into_ml_dsa_without_changing_its_identifier() -> 
 }
 
 #[test]
+#[cfg_attr(miri, ignore)]
 fn a_post_quantum_infrastructure_key_signs_a_proof_only_its_own_key_accepts() -> TestOutcome {
     for (seed, expected) in (101u8..).zip(POST_QUANTUM) {
         let signer = SoftwareKeyPair::from_seed_with_transferability(
@@ -292,6 +296,7 @@ fn a_post_quantum_infrastructure_key_signs_a_proof_only_its_own_key_accepts() ->
 }
 
 #[test]
+#[cfg_attr(miri, ignore)]
 fn a_post_quantum_custody_resumes_from_its_stored_checkpoint() -> TestOutcome {
     let custody = SoftwareCustody::from_seed(KeyAlgorithm::MlDsa87, seed_from_byte(111)?)?;
     let stored = serde_json::to_string(&custody.checkpoint())?;
@@ -314,6 +319,7 @@ fn a_post_quantum_custody_resumes_from_its_stored_checkpoint() -> TestOutcome {
 }
 
 #[test]
+#[cfg_attr(miri, ignore)]
 fn a_post_quantum_recovery_card_survives_its_printed_form() -> TestOutcome {
     for (seed, expected) in (121u8..).zip(POST_QUANTUM) {
         let card = RecoveryCard::from_seed(expected.algorithm, seed_from_byte(seed)?)?;
@@ -337,6 +343,7 @@ fn a_post_quantum_recovery_card_survives_its_printed_form() -> TestOutcome {
 }
 
 #[test]
+#[cfg_attr(miri, ignore)]
 fn slh_dsa_keys_keep_their_derivation_from_one_root_seed() -> TestOutcome {
     for (algorithm, verifying_key) in SLH_DSA_KEYS_OF_ONE_ROOT_SEED {
         let pair = SoftwareKeyPair::from_seed(algorithm, seed_from_byte(131)?)?;

@@ -51,12 +51,13 @@ pub use proof_wire::{
 };
 pub use protocols::{
     BadaRevisionReceipt, DEVICE_DIRECTORY_ROLE, DEVICE_MAILBOX_PROTOCOL,
-    DeviceDirectoryPublication, DuplicityEvidence, DuplicityStanding, EnqueueDisposition,
-    EscrowCause, HandleClaim, HandleClaimReceipt, HandleResolution, KelRange, KelRangeError,
-    KelRangeQuery, MailboxBatch, MailboxBatchError, MailboxEnqueue, MailboxFetch,
-    REGISTRAR_PROTOCOL, RangeCompleteness, RegistrarRefusal, RelayAckReceipt, RelayEnqueueReceipt,
-    RelayQueuedItem, RelayRefusal, TRUSTED_MAILBOX_SENDER_ROLE, VerifiedHandleRecord,
-    WATCHER_PROTOCOL, WITNESS_PROTOCOL, WatcherRefusal, WitnessAck, WitnessRefusal,
+    DeviceDirectoryPublication, DeviceStanding, DeviceStandingQuery, DuplicityEvidence,
+    DuplicityStanding, EnqueueDisposition, EscrowCause, HandleClaim, HandleClaimReceipt,
+    HandleResolution, KelRange, KelRangeError, KelRangeQuery, MailboxBatch, MailboxBatchError,
+    MailboxEnqueue, MailboxFetch, REGISTRAR_PROTOCOL, RangeCompleteness, RegistrarRefusal,
+    RelayAckReceipt, RelayEnqueueReceipt, RelayQueuedItem, RelayRefusal,
+    TRUSTED_MAILBOX_SENDER_ROLE, VerifiedHandleRecord, WATCHER_PROTOCOL, WITNESS_PROTOCOL,
+    WatcherRefusal, WitnessAck, WitnessRefusal,
 };
 pub use topics::{
     RELAY_WAKE_SIGNAL_TOPIC, RelayWakeSignal, SeloTopic, TopicSubscriberStatus,

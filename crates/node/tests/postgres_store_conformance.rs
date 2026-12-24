@@ -620,14 +620,14 @@ async fn postgres_hub_persists_kel_receipts_handles_and_mailboxes_across_restart
 
     let witness_aid = infra_aid(HUB_SEED)?;
     let user_custody = custody(0x41)?;
-    let user = incept(
+    let mut user = incept(
         &user_custody,
         &InceptionConfig::from_custody(&user_custody)?,
     )?;
     let user_kel_0 = Verifier::new(VerificationPolicy::standard())
         .verify_kel_stream(user.inception_frame.as_bytes())?;
     let icp_said = EventSaid::new(user_kel_0.events()[0].coordinate().said().clone());
-    let user_ixn = interact(&user.controller, &user_custody, &user_kel_0, Vec::new())?;
+    let user_ixn = interact(&mut user.controller, &user_custody, &user_kel_0, Vec::new())?;
 
     let phone_aid = device(1)?;
     let controllers = StaticControllers {

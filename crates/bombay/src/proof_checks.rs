@@ -46,7 +46,16 @@ where
         if prefix.as_matter() != vk.as_matter() {
             return Err(SeloIdentityError::SignerKeyMismatch);
         }
-    } else if !matches!(vk.code(), VerKeyCode::Ed25519 | VerKeyCode::ECDSA256r1) {
+    } else if !matches!(
+        vk.code(),
+        VerKeyCode::Ed25519
+            | VerKeyCode::ECDSA256r1
+            | VerKeyCode::MlDsa65
+            | VerKeyCode::MlDsa87
+            | VerKeyCode::SlhDsaShake128s
+            | VerKeyCode::SlhDsaShake192s
+            | VerKeyCode::SlhDsaShake256s
+    ) {
         return Err(SeloIdentityError::UnsupportedTransferableKey);
     }
     Ok(())

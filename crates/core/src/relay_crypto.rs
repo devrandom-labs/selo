@@ -767,7 +767,7 @@ mod tests {
     fn build_hpke_info_matches_normative_v1_layout() -> Result<(), Box<dyn core::error::Error>> {
         let mut raw_seed = [0x77u8; 32];
         let seed = SecretSeed::from_bytes(&mut raw_seed)?;
-        let kp = XWingKeyPair::from_seed(XWingKeyPurpose::PushTeaser, seed);
+        let kp = XWingKeyPair::from_seed(XWingKeyPurpose::PushTeaser, seed)?;
         let info = build_hpke_info(XWingKeyPurpose::PushTeaser, kp.public_key().key_hash());
         assert_eq!(&info[..18], b"selo.hpke.info.v1\0");
         assert_eq!(info[18], 0x02);

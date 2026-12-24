@@ -567,10 +567,10 @@ mod tests {
         fn try_fill_bytes(&mut self, dst: &mut [u8]) -> Result<(), Self::Error> {
             if self.calls == 0 {
                 dst.fill(0x5A);
+                self.calls = 1;
             } else {
                 dst.fill(0x00);
             }
-            self.calls = self.calls.saturating_add(1);
             Ok(())
         }
     }

@@ -22,8 +22,9 @@ use selo_core::Signer;
 use crate::identity_error::SeloIdentityError;
 use crate::proof_checks::{is_non_transferable_aid, validate_signer_for_aid};
 use crate::proof_codec::{
-    WireReader, decode_body, decode_signature, encode_body, encode_grant_fields, encode_signature,
-    purpose_tag, read_principal_aid, wire_err, write_len_str,
+    WireReader, decode_body, decode_signature, decode_signed_grant, encode_body,
+    encode_grant_fields, encode_signature, encode_signed_grant, purpose_tag, read_principal_aid,
+    wire_err, write_len_str,
 };
 
 /// Domain separator for Bombay message proof envelopes.
@@ -38,6 +39,9 @@ pub const MAX_PROTECTED_BYTES: usize = 16 * 1024 * 1024;
 pub const MAX_PROOF_ENVELOPE_BYTES: usize = 131_072;
 /// Maximum UTF-8 byte length for identity names, topics, and KERI identifiers.
 pub const MAX_IDENTITY_STR_BYTES: usize = 256;
+/// Maximum qb64 length for a single CESR signature (covers classical Ed25519/P-256 and
+/// post-quantum ML-DSA-65/87 and SLH-DSA-SHAKE-128s/192s/256s within `MAX_PROOF_ENVELOPE_BYTES`).
+pub(crate) const MAX_SIGNATURE_QB64_BYTES: usize = 70_000;
 /// Maximum UTF-8 byte length for `AdvertisementEndpoint` (matches Bombay limit).
 pub const MAX_ENDPOINT_STR_BYTES: usize = 1_024;
 /// Maximum delegation chain depth encoded in one `Request` proof.
@@ -253,6 +257,35 @@ impl SignedDelegationGrant {
             expires_at: self.expires_at,
             scopes: self.scopes,
         }
+    }
+
+    /// Encode this signed delegation grant into canonical `selo-bombay` binary wire bytes.
+    ///
+    /// # Errors
+    /// Returns [`SeloIdentityError`] if signature validation fails or exceeds [`MAX_PROOF_ENVELOPE_BYTES`].
+    pub fn to_bytes(&self) -> Result<Vec<u8>, SeloIdentityError> {
+        let mut out = Vec::with_capacity(256);
+        encode_signed_grant(&mut out, self)?;
+        if out.len() > MAX_PROOF_ENVELOPE_BYTES {
+            return Err(SeloIdentityError::SizeLimit);
+        }
+        Ok(out)
+    }
+
+    /// Strictly decode one signed delegation grant from canonical `selo-bombay` binary wire bytes.
+    ///
+    /// # Errors
+    /// Returns [`SeloIdentityError`] on malformed, non-canonical, oversized, or trailing bytes.
+    pub fn from_bytes(bytes: &[u8]) -> Result<Self, SeloIdentityError> {
+        if bytes.len() > MAX_PROOF_ENVELOPE_BYTES {
+            return Err(SeloIdentityError::SizeLimit);
+        }
+        let mut reader = WireReader::new(bytes);
+        let grant = decode_signed_grant(&mut reader)?;
+        if !reader.is_empty() {
+            return Err(SeloIdentityError::TrailingBytes);
+        }
+        Ok(grant)
     }
 
     pub(crate) fn as_unsigned_parts(&self) -> GrantView<'_> {
@@ -516,7 +549,13 @@ pub fn decode_proof_envelope(bytes: &[u8]) -> Result<ProofEnvelope, SeloIdentity
 
 pub(crate) fn validate_canonical_cigar(cigar: &Cigar<'_>) -> Result<(), SeloIdentityError> {
     match cigar.code() {
-        SignatureCode::Ed25519Sig | SignatureCode::ECDSA256r1Sig => Ok(()),
+        SignatureCode::Ed25519Sig
+        | SignatureCode::ECDSA256r1Sig
+        | SignatureCode::MlDsa65Sig
+        | SignatureCode::MlDsa87Sig
+        | SignatureCode::SlhDsaShake128sSig
+        | SignatureCode::SlhDsaShake192sSig
+        | SignatureCode::SlhDsaShake256sSig => Ok(()),
         _ => Err(SeloIdentityError::NonCanonicalSignature),
     }
 }
@@ -532,6 +571,21 @@ pub(crate) fn validate_canonical_siger(siger: &Siger<'_>) -> Result<(), SeloIden
         }
         IndexedSigCode::ECDSA256r1Crt | IndexedSigCode::ECDSA256r1BigCrt => {
             IndexedSigCode::ECDSA256r1Crt.for_index(idx)
+        }
+        IndexedSigCode::MlDsa65Crt | IndexedSigCode::MlDsa65BigCrt => {
+            IndexedSigCode::MlDsa65Crt.for_index(idx)
+        }
+        IndexedSigCode::MlDsa87Crt | IndexedSigCode::MlDsa87BigCrt => {
+            IndexedSigCode::MlDsa87Crt.for_index(idx)
+        }
+        IndexedSigCode::SlhDsaShake128sCrt | IndexedSigCode::SlhDsaShake128sBigCrt => {
+            IndexedSigCode::SlhDsaShake128sCrt.for_index(idx)
+        }
+        IndexedSigCode::SlhDsaShake192sCrt | IndexedSigCode::SlhDsaShake192sBigCrt => {
+            IndexedSigCode::SlhDsaShake192sCrt.for_index(idx)
+        }
+        IndexedSigCode::SlhDsaShake256sCrt | IndexedSigCode::SlhDsaShake256sBigCrt => {
+            IndexedSigCode::SlhDsaShake256sCrt.for_index(idx)
         }
         _ => return Err(SeloIdentityError::NonCanonicalSignature),
     };

@@ -15,12 +15,15 @@ use cesr::core::matter::builder::MatterBuilder;
 use cesr::core::matter::code::{DigestCode, SignatureCode, VerKeyCode};
 use cesr::core::primitives::Siger;
 use cesr::crypto::{digest, verify as verify_cesr_signature};
+use hmac::{Hmac, Mac as _};
 use keri::Authority;
 use p256::ecdsa::{Signature as P256Signature, VerifyingKey as P256VerifyingKey};
 use selo_core::{ControllerAid, DeviceNodeAid, EventSaid, Signer, SoftwareKeyPair};
 use selo_verify::VerifiedKel;
 use serde::{Deserialize, Serialize};
+use sha2::Sha256;
 use subtle::ConstantTimeEq;
+use zeroize::Zeroizing;
 
 use super::{
     DEFAULT_ACCESS_TOKEN_TTL_SECS, DPOP_MAX_SKEW_SECS, DpopVerificationError, MAX_DPOP_JTI_LEN,
@@ -576,31 +579,27 @@ struct ActorClaim<'a> {
     sub: &'a str,
 }
 
-/// Standard RFC 2104 HMAC-SHA256 over `DigestCode::SHA2_256` with a 32-byte key.
-fn hmac_sha256(key: &[u8; 32], message: &[u8]) -> Result<[u8; 32], OAuthError> {
-    let mut ipad = [0x36_u8; 64];
-    let mut opad = [0x5C_u8; 64];
-    for (idx, &k) in key.iter().enumerate() {
-        ipad[idx] ^= k;
-        opad[idx] ^= k;
-    }
-    let mut inner_input = Vec::with_capacity(64 + message.len());
-    inner_input.extend_from_slice(&ipad);
-    inner_input.extend_from_slice(message);
-    let inner_hash =
-        digest(DigestCode::SHA2_256, &inner_input).map_err(|err| OAuthError::SigningFailed {
-            reason: err.to_string(),
-        })?;
-    let mut outer_input = [0_u8; 96];
-    outer_input[..64].copy_from_slice(&opad);
-    outer_input[64..].copy_from_slice(inner_hash.raw());
-    let outer_hash =
-        digest(DigestCode::SHA2_256, &outer_input).map_err(|err| OAuthError::SigningFailed {
-            reason: err.to_string(),
-        })?;
-    let mut mac = [0_u8; 32];
-    mac.copy_from_slice(outer_hash.raw());
-    Ok(mac)
+type HmacSha256 = Hmac<Sha256>;
+
+/// Standard RFC 2104 HMAC-SHA256 using audited `RustCrypto` `hmac` + `sha2`.
+fn compute_hmac_sha256(key: &[u8; 32], message: &[u8]) -> Result<[u8; 32], OAuthError> {
+    let mut mac = HmacSha256::new_from_slice(key).map_err(|err| OAuthError::SigningFailed {
+        reason: err.to_string(),
+    })?;
+    mac.update(message);
+    let mut out = [0_u8; 32];
+    out.copy_from_slice(&mac.finalize().into_bytes());
+    Ok(out)
+}
+
+/// Constant-time RFC 2104 HMAC-SHA256 tag verification via `hmac::Mac::verify_slice`.
+fn verify_hmac_sha256(key: &[u8; 32], message: &[u8], tag: &[u8]) -> Result<(), OAuthError> {
+    let mut mac = HmacSha256::new_from_slice(key).map_err(|err| OAuthError::SigningFailed {
+        reason: err.to_string(),
+    })?;
+    mac.update(message);
+    mac.verify_slice(tag)
+        .map_err(|_err| OAuthError::InvalidChallenge)
 }
 
 const CHALLENGE_MAC_DOMAIN: &[u8] = b"selo-gw-challenge-v1|";
@@ -627,7 +626,7 @@ fn challenge_mac_payload(
 pub struct GatewayTokenSigner {
     issuer: String,
     key: Arc<SoftwareKeyPair>,
-    challenge_mac_key: Arc<[u8; 32]>,
+    challenge_mac_key: Arc<Zeroizing<[u8; 32]>>,
     jwk: JwkEntry,
 }
 
@@ -644,8 +643,8 @@ impl GatewayTokenSigner {
                 reason: String::from("gateway issuer URL must not be empty"),
             });
         }
-        let mut mac_key = [0_u8; 32];
-        getrandom::fill(&mut mac_key).map_err(|err| OAuthError::EntropyUnavailable {
+        let mut mac_key = Zeroizing::new([0_u8; 32]);
+        getrandom::fill(mac_key.as_mut()).map_err(|err| OAuthError::EntropyUnavailable {
             reason: err.to_string(),
         })?;
         let vk = key
@@ -702,7 +701,7 @@ impl GatewayTokenSigner {
             .checked_add(ttl_secs)
             .ok_or(OAuthError::ClockUnavailable)?;
         let payload = challenge_mac_payload(&nonce_raw, expires_at, audience)?;
-        let mac = hmac_sha256(&self.challenge_mac_key, &payload)?;
+        let mac = compute_hmac_sha256(&self.challenge_mac_key, &payload)?;
         let mut token_bytes = [0_u8; 64];
         token_bytes[..24].copy_from_slice(&nonce_raw);
         token_bytes[24..32].copy_from_slice(&expires_at.to_be_bytes());
@@ -741,10 +740,7 @@ impl GatewayTokenSigner {
             return Err(OAuthError::InvalidChallenge);
         }
         let payload = challenge_mac_payload(&nonce_raw, expires_at, expected_audience)?;
-        let expected_mac = hmac_sha256(&self.challenge_mac_key, &payload)?;
-        if !bool::from(decoded[32..64].ct_eq(&expected_mac)) {
-            return Err(OAuthError::InvalidChallenge);
-        }
+        verify_hmac_sha256(&self.challenge_mac_key, &payload, &decoded[32..64])?;
         Ok(expires_at)
     }
 

@@ -318,8 +318,15 @@ impl XWingKeyPair {
     /// Uses `BLAKE3-256("selo.xwing.seed.v1\0" || purpose_tag || seed)` so `RelayEnvelope`
     /// and `PushTeaser` keypairs derived from the same [`SecretSeed`] are cryptographically
     /// independent.
-    #[must_use]
-    pub fn from_seed(purpose: XWingKeyPurpose, seed: SecretSeed) -> Self {
+    ///
+    /// # Errors
+    /// Returns [`RelayCryptoError::HpkeOpen`] if the derived X-Wing decapsulation key
+    /// cannot be parsed by the KEM backend, or [`RelayCryptoError::NonContributoryPublicKey`]
+    /// if the derived X25519 key is non-contributory.
+    pub fn from_seed(
+        purpose: XWingKeyPurpose,
+        seed: SecretSeed,
+    ) -> Result<Self, RelayCryptoError<Infallible>> {
         let mut hasher = Zeroizing::new(blake3::Hasher::new());
         hasher.update(SEED_DERIVE_DOMAIN);
         hasher.update(&[purpose.tag()]);
@@ -344,8 +351,14 @@ impl XWingKeyPair {
 
     /// Construct directly from a raw 32-byte RFC X-Wing decapsulation key seed
     /// (matching Apple `CryptoKit` `XWing.PrivateKey(seedRepresentation:)`).
-    #[must_use]
-    pub fn from_xwing_seed(purpose: XWingKeyPurpose, seed: SecretSeed) -> Self {
+    ///
+    /// # Errors
+    /// Returns [`RelayCryptoError::HpkeOpen`] if `seed` fails KEM decapsulation-key parsing,
+    /// or [`RelayCryptoError::NonContributoryPublicKey`] if the derived X25519 key is non-contributory.
+    pub fn from_xwing_seed(
+        purpose: XWingKeyPurpose,
+        seed: SecretSeed,
+    ) -> Result<Self, RelayCryptoError<Infallible>> {
         let seed_box = SecretBox::init_with_mut(|dst: &mut [u8; XWING_SEED_BYTES]| {
             dst.copy_from_slice(seed.expose());
         });
@@ -356,7 +369,8 @@ impl XWingKeyPair {
     /// Generate a fresh X-Wing keypair from an explicit sans-IO cryptographic RNG.
     ///
     /// # Errors
-    /// Returns [`RelayCryptoError::Custody`] if `csprng` produces an all-zero 32-byte seed.
+    /// Returns [`RelayCryptoError::Custody`] if `csprng` produces an all-zero 32-byte seed,
+    /// or [`RelayCryptoError::HpkeOpen`] if KEM key derivation fails.
     pub fn generate<R: CryptoRng>(
         purpose: XWingKeyPurpose,
         csprng: &mut R,
@@ -366,7 +380,7 @@ impl XWingKeyPair {
         });
         let seed = SecretSeed::from_secret_box(raw_box)
             .map_err(|source| RelayCryptoError::Custody { source })?;
-        Ok(Self::from_seed(purpose, seed))
+        Self::from_seed(purpose, seed)
     }
 
     /// Explicit opt-in heap-to-heap export of the 32-byte RFC X-Wing decapsulation seed inside
@@ -399,22 +413,23 @@ impl XWingKeyPair {
     fn from_seed_box(
         purpose: XWingKeyPurpose,
         seed_box: SecretBox<[u8; XWING_SEED_BYTES]>,
-    ) -> Self {
+    ) -> Result<Self, RelayCryptoError<Infallible>> {
         let sk_inner =
             <XWingRejectNonContrib as hpke::Kem>::PrivateKey::from_bytes(seed_box.expose_secret())
-                .ok();
+                .map_err(|source| RelayCryptoError::HpkeOpen { source })?;
         let mut pk_bytes = Box::new([0u8; XWING_PUBLIC_KEY_BYTES]);
-        if let Some(ref sk_ref) = sk_inner {
-            let pk = XWingRejectNonContrib::sk_to_pk(sk_ref);
-            pk.write_exact(pk_bytes.as_mut_slice());
-        }
+        let pk = XWingRejectNonContrib::sk_to_pk(&sk_inner);
+        pk.write_exact(pk_bytes.as_mut_slice());
+        validate_contributory_x25519_pk(&pk_bytes)?;
         let public_key = XWingPublicKey::from_validated_array(purpose, pk_bytes);
-        let sk = SecretBox::new(Box::new(ZeroizingXWingPrivateKey { inner: sk_inner }));
-        Self {
+        let sk = SecretBox::new(Box::new(ZeroizingXWingPrivateKey {
+            inner: Some(sk_inner),
+        }));
+        Ok(Self {
             seed: seed_box,
             sk,
             public_key,
-        }
+        })
     }
 
     pub(crate) fn private_key(
@@ -487,7 +502,7 @@ mod tests {
     -> Result<(), Box<dyn core::error::Error>> {
         let mut raw = [0x42u8; 32];
         let seed = SecretSeed::from_bytes(&mut raw)?;
-        let kp = XWingKeyPair::from_seed(XWingKeyPurpose::RelayEnvelope, seed);
+        let kp = XWingKeyPair::from_seed(XWingKeyPurpose::RelayEnvelope, seed)?;
         assert!(kp.private_key().is_ok());
         let mut wrapper = ZeroizingXWingPrivateKey {
             inner: <XWingRejectNonContrib as hpke::Kem>::PrivateKey::from_bytes(

@@ -23,7 +23,6 @@ mod cesr_http;
 mod oauth;
 mod router;
 mod tel;
-mod witness_pool;
 
 pub use cesr_http::{
     CESR_ATTACHMENT_HEADER, CESR_CONTENT_TYPE, CesrHttpError, combine_cesr_body_and_attachment,
@@ -31,22 +30,24 @@ pub use cesr_http::{
 };
 pub use oauth::{
     AccessTokenMintRequest, AuthorizationCodeIssue, DpopProofClaims, DpopVerificationError,
-    GatewayTokenSigner, JwkDocument, JwkEntry, OAuthError, OAuthLedgerActor, OpenIdConfiguration,
-    PkceChallengeMethod, PkceS256Challenge, PkceVerifier, RedeemAuthorizationCode,
-    RegisteredClient, TOKEN_EXCHANGE_GRANT_TYPE, TokenResponse, VerifiedAuthorizationCodeSpec,
-    VerifiedTokenExchangeSpec, VpChallenge, VpSubmission, VpVerificationReceipt,
-    authorize_challenge_transcript, generate_random_token, token_exchange_transcript,
-    verify_dpop_proof, verify_keri_threshold_signatures, vp_challenge_transcript,
+    GatewayTokenSigner, JwkDocument, JwkEntry, OAuthClock, OAuthError, OAuthLedgerActor,
+    OpenIdConfiguration, PkceChallengeMethod, PkceS256Challenge, PkceVerifier,
+    RedeemAuthorizationCode, RegisteredClient, TOKEN_EXCHANGE_GRANT_TYPE, TokenResponse,
+    VerifiedAuthorizationCodeSpec, VerifiedTokenExchangeSpec, VpChallenge, VpSubmission,
+    VpVerificationReceipt, authorize_challenge_transcript, generate_random_token,
+    token_exchange_transcript, verify_dpop_proof, verify_keri_threshold_signatures,
+    vp_challenge_transcript,
 };
 pub use router::{
+    DEFAULT_MAX_BODY_BYTES, DEFAULT_MAX_CONCURRENT_REQUESTS, DEFAULT_REQUEST_TIMEOUT,
     GatewayConfig, GatewayRouterState, GatewayServeError, build_gateway_router, serve_gateway,
+};
+pub use selo_actors::{
+    DEFAULT_MAX_CONCURRENT_VERIFICATIONS, DEFAULT_QUORUM_GRACE, DEFAULT_WITNESS_FETCH_TIMEOUT,
+    WitnessPoolClient, default_witness_quorum,
 };
 pub use tel::{
     AnchoredTelStatusProof, RegistryHeadSnapshot, TelEventRecord, TelLookupHit, TelProofError,
     TelRegistryActor, TelSubmission, VerifiedTelTransition, parse_tel_registry_said,
     verify_anchored_tel_timeliness, verify_head_not_superseded_in_kel, verify_tel_transition,
-};
-pub use witness_pool::{
-    DEFAULT_MAX_CONCURRENT_VERIFICATIONS, DEFAULT_QUORUM_GRACE, DEFAULT_WITNESS_FETCH_TIMEOUT,
-    WitnessPoolClient, default_witness_quorum,
 };

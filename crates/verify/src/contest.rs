@@ -28,6 +28,12 @@ pub enum RecoveryVerdict {
     Duplicate,
     /// Authenticated recovery event that supersedes the recorded event at `sn`.
     Supersedes,
+    /// Authenticated event at `sn` that was already legally superseded by an accepted
+    /// recovery rotation (not duplicity).
+    AlreadySuperseded {
+        /// SAID of the already-accepted event at `sn`.
+        recorded_said: Said<'static>,
+    },
     /// Authenticated conflicting event at `sn` where no recovery rule applies.
     Duplicitous {
         /// SAID of the already-accepted event at `sn`.
@@ -101,9 +107,31 @@ pub(crate) fn verify_same_sn_contest_frame(
         .judge_same_sn(&pending.event, recorded.event(), &contests)
         .map_err(VerifyError::ContestEvidence)?;
 
+    resolve_contest_verdict(
+        policy,
+        kel,
+        recorded,
+        &pending,
+        verdict,
+        delegator_chain,
+        &mut budget,
+    )
+}
+
+fn resolve_contest_verdict(
+    policy: VerificationPolicy,
+    kel: &VerifiedKel,
+    recorded: &crate::kel::VerifiedEvent,
+    pending: &PendingEvent<'_>,
+    verdict: SameSnVerdict<'_>,
+    delegator_chain: &[&VerifiedKel],
+    budget: &mut SignatureBudget,
+) -> Result<RecoveryVerdict, VerifyError> {
+    let target_sn = pending.coordinate.sn().value();
+    let state_sn = kel.state().sn().value();
     match verdict {
         SameSnVerdict::Duplicate => {
-            verify_non_adjacent_duplicate(&pending, recorded, kel, &mut budget)?;
+            verify_non_adjacent_duplicate(pending, recorded, kel, budget)?;
             Ok(RecoveryVerdict::Duplicate)
         }
         SameSnVerdict::Supersedes => {
@@ -119,10 +147,10 @@ pub(crate) fn verify_same_sn_contest_frame(
             let _validated = validate_event_onto_snapshot(
                 policy,
                 &rewound,
-                &pending,
+                pending,
                 None,
                 direct_delegator,
-                &mut budget,
+                budget,
             )?;
             Ok(RecoveryVerdict::Supersedes)
         }
@@ -130,17 +158,27 @@ pub(crate) fn verify_same_sn_contest_frame(
             recorded: recorded_said,
         } => {
             let recorded_owned = recorded_said.clone().into_static();
-            authenticate_conflict_candidate(kel, &pending, &mut budget)?;
+            authenticate_conflict_candidate(kel, pending, budget)?;
+            if matches!(pending.event, KeriEvent::Interaction(_))
+                && matches!(
+                    recorded.event(),
+                    KeriEvent::Rotation(_) | KeriEvent::DelegatedRotation(_)
+                )
+            {
+                return Ok(RecoveryVerdict::AlreadySuperseded {
+                    recorded_said: recorded_owned,
+                });
+            }
             Ok(RecoveryVerdict::Duplicitous {
                 recorded_said: recorded_owned,
             })
         }
         SameSnVerdict::Yields => {
-            authenticate_conflict_candidate(kel, &pending, &mut budget)?;
+            authenticate_conflict_candidate(kel, pending, budget)?;
             Ok(RecoveryVerdict::Yields)
         }
         SameSnVerdict::Undecided => {
-            authenticate_conflict_candidate(kel, &pending, &mut budget)?;
+            authenticate_conflict_candidate(kel, pending, budget)?;
             Ok(RecoveryVerdict::Undecided)
         }
     }

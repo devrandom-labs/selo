@@ -484,6 +484,7 @@ fn two_distinct_rotations_at_one_sn_are_proven_duplicity() -> TestOutcome {
 }
 
 #[test]
+#[cfg_attr(miri, ignore)]
 fn ml_dsa_65_duplicity_is_discriminated_from_a_forged_ml_dsa_65_frame() -> TestOutcome {
     let head = accepted_inception(SignatureAlgorithm::MlDsa(MlDsaParameterSet::MlDsa65))?;
     let impostor = controller_key(SignatureAlgorithm::MlDsa(MlDsaParameterSet::MlDsa65), 0x99)?;

@@ -44,13 +44,13 @@ pub use base64::DecodeError as Base64DecodeError;
 pub use cesr::crypto::{Salt, SaltError, Tier};
 pub use controller::{
     AnchoredInteraction, ControllerLedger, DelegatedInception, InceptedIdentity, InceptionConfig,
-    NextKeyStrategy, RotationPlan, abandon_orphaned_rotation, abandon_rotation, delegate_incept,
-    finalize_rotation, incept, interact, prepare_rotation,
+    NextKeyStrategy, PendingInteraction, ReservePolicy, RotationPlan, abandon_orphaned_rotation,
+    abandon_rotation, delegate_incept, finalize_rotation, incept, interact, prepare_rotation,
 };
 pub use custody::{
-    AbandonOrder, AbandonReceipt, CustodyPhase, PromotionOrder, PromotionReceipt, PromotionTicket,
-    RotationCustody, SignStagedOrder, Signer, StageRotationOrder, StagedAbandonTarget,
-    StagedKeyMaterial,
+    AbandonJustification, AbandonOrder, AbandonReceipt, CustodyPhase, PromotionOrder,
+    PromotionReceipt, PromotionTicket, RotationCustody, SignStagedOrder, Signer,
+    StageRotationOrder, StagedAbandonTarget, StagedKeyMaterial,
 };
 pub use delegation_chain::{DelegationChainRoleError, VerifiedDelegationChain};
 pub use envelope_context::{EnvelopeContext, PushTeaserContext};

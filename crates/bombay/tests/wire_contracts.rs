@@ -997,7 +997,7 @@ fn keyring(
     Ok(XWingEncryptionKeyring::new(XWingKeyPair::from_seed(
         purpose,
         SecretSeed::from_bytes(&mut seed)?,
-    )))
+    )?))
 }
 
 /// One command sealed by a sender for a device, with the keys that open it.

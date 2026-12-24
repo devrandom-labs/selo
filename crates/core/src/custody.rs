@@ -235,6 +235,23 @@ pub struct PromotionOrder<'a> {
     pub promotion_ticket: &'a PromotionTicket,
 }
 
+/// Why a staged rotation may be abandoned without risking KERI self-equivocation.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum AbandonJustification {
+    /// The staged slot was never signed (e.g., crash or user denial between stage and sign).
+    UnsignedStagedSlot,
+    /// A verified KEL already committed a different establishment event at `>= next_sn`,
+    /// making any signed frame for this staged slot permanently dead.
+    ///
+    /// Carries the committed event SAID observed at `next_sn` (or the superseding
+    /// establishment event SAID) so custody independently rejects abandonment whenever
+    /// that SAID matches the slot's signed rotation latch (`F2`).
+    SupersededInKel {
+        /// Canonical SAID of the committed KEL event proving this slot was superseded.
+        committed_event_said: EventSaid,
+    },
+}
+
 /// Order instructing a [`RotationCustody`] backend to discard an uncommitted staged rotation.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct AbandonOrder<'a> {
@@ -244,6 +261,8 @@ pub struct AbandonOrder<'a> {
     pub aid: &'a ControllerAid,
     /// Promotion ticket bound during Phase 1 staging.
     pub promotion_ticket: &'a PromotionTicket,
+    /// Proof basis authorizing abandonment without risking self-equivocation.
+    pub justification: AbandonJustification,
 }
 
 /// Metadata and promotion ticket for an active staged custody slot, enabling safe
@@ -256,6 +275,7 @@ pub struct StagedAbandonTarget {
     pub(crate) prior_said: EventSaid,
     pub(crate) next_sn: SequenceNo,
     pub(crate) promotion_ticket: PromotionTicket,
+    pub(crate) signed_rotation_said: Option<EventSaid>,
 }
 
 impl StagedAbandonTarget {
@@ -287,6 +307,12 @@ impl StagedAbandonTarget {
     #[must_use]
     pub const fn promotion_ticket(&self) -> &PromotionTicket {
         &self.promotion_ticket
+    }
+
+    /// Canonical rotation event SAID (`d`) if custody already signed a rotation for this slot.
+    #[must_use]
+    pub const fn signed_rotation_said(&self) -> Option<&EventSaid> {
+        self.signed_rotation_said.as_ref()
     }
 }
 

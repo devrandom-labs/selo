@@ -28,6 +28,7 @@ pub(crate) use self::settlement::{
 use crate::fjall_escrow::FjallEscrowStore;
 use crate::fjall_receipts::FjallReceiptStore;
 use crate::fjall_relay::FjallRelayQueue;
+use crate::mesh_directory::FjallMeshDirectoryStore;
 
 /// The keyspace of a witness's receipts.
 const RECEIPTS: &str = "receipts";
@@ -37,6 +38,9 @@ const ESCROW: &str = "escrow";
 
 /// The keyspace of a relay's device mailboxes.
 const RELAY: &str = "relay";
+
+/// The keyspace of a node's verified mesh key directory and terminal device revocations.
+const MESH_DIRECTORY: &str = "mesh_directory";
 
 /// Why a side table did not answer.
 #[derive(Debug, thiserror::Error)]
@@ -77,6 +81,7 @@ pub struct SideTables {
     receipts: SingleWriterTxKeyspace,
     escrow: SingleWriterTxKeyspace,
     relay: SingleWriterTxKeyspace,
+    mesh_directory: SingleWriterTxKeyspace,
 }
 
 impl SideTables {
@@ -94,11 +99,13 @@ impl SideTables {
         let receipts = database.keyspace(RECEIPTS, KeyspaceCreateOptions::default)?;
         let escrow = database.keyspace(ESCROW, KeyspaceCreateOptions::default)?;
         let relay = database.keyspace(RELAY, KeyspaceCreateOptions::default)?;
+        let mesh_directory = database.keyspace(MESH_DIRECTORY, KeyspaceCreateOptions::default)?;
         Ok(Self {
             database,
             receipts,
             escrow,
             relay,
+            mesh_directory,
         })
     }
 
@@ -118,5 +125,11 @@ impl SideTables {
     #[must_use]
     pub fn escrow(&self, limits: EscrowLimits) -> FjallEscrowStore {
         FjallEscrowStore::new(self.database.clone(), self.escrow.clone(), limits)
+    }
+
+    /// The node's durable mesh key directory and terminal device revocations.
+    #[must_use]
+    pub fn mesh_directory(&self) -> FjallMeshDirectoryStore {
+        FjallMeshDirectoryStore::new(self.database.clone(), self.mesh_directory.clone())
     }
 }

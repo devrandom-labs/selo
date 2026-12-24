@@ -186,6 +186,16 @@ pub struct AuthorizationCodeIssue {
     pub expires_in: u64,
 }
 
+/// Subject and KEL tip bound to an active authorization code, returned before redemption
+/// so the gateway can re-verify live standing and reject post-rotation stale codes.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct AuthorizedCodeSubject {
+    /// Subject controller or delegated device AID.
+    pub subject: ControllerAid,
+    /// Verified KEL tip SAID at authorization time.
+    pub key_state_said: EventSaid,
+}
+
 /// Request to redeem an authorization code with `PKCE` `code_verifier` and `DPoP` proof.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct RedeemAuthorizationCode {
@@ -269,6 +279,9 @@ struct PendingAuthCode {
     expires_at: u64,
 }
 
+/// Injected clock function reading Unix seconds for [`OAuthLedgerActor`] transitions.
+pub type OAuthClock = fn() -> Result<u64, OAuthError>;
+
 pub(crate) fn current_unix_secs() -> Result<u64, OAuthError> {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -288,12 +301,23 @@ pub struct OAuthLedgerActor {
     max_codes: NonZeroUsize,
     max_jtis: NonZeroUsize,
     max_consumed_challenges: NonZeroUsize,
+    clock: OAuthClock,
 }
 
 impl OAuthLedgerActor {
     /// Construct an ephemeral OAuth ledger actor backed by `signer` and `clients`.
     #[must_use]
     pub fn new(signer: GatewayTokenSigner, clients: Vec<RegisteredClient>) -> Self {
+        Self::with_clock(signer, clients, current_unix_secs)
+    }
+
+    /// Construct an ephemeral OAuth ledger actor with an explicit injected clock function.
+    #[must_use]
+    pub fn with_clock(
+        signer: GatewayTokenSigner,
+        clients: Vec<RegisteredClient>,
+        clock: OAuthClock,
+    ) -> Self {
         let clients = clients
             .into_iter()
             .map(|client| (client.client_id, client.redirect_uris))
@@ -308,7 +332,12 @@ impl OAuthLedgerActor {
             max_jtis: NonZeroUsize::new(DEFAULT_MAX_DPOP_JTIS).unwrap_or(NonZeroUsize::MIN),
             max_consumed_challenges: NonZeroUsize::new(DEFAULT_MAX_CONSUMED_CHALLENGES)
                 .unwrap_or(NonZeroUsize::MIN),
+            clock,
         }
+    }
+
+    fn now_unix(&self) -> Result<u64, OAuthError> {
+        (self.clock)()
     }
 
     fn check_registered_client(
@@ -413,7 +442,7 @@ impl OAuthLedgerActor {
         nonce: String,
         expected_audience: String,
     ) -> Result<(), OAuthError> {
-        let now = current_unix_secs()?;
+        let now = self.now_unix()?;
         let _ = self.check_challenge_unused_inner(&nonce, &expected_audience, now)?;
         Ok(())
     }
@@ -427,7 +456,7 @@ impl OAuthLedgerActor {
         if audience.is_empty() || audience.len() > MAX_FIELD_LEN {
             return Err(OAuthError::InvalidChallenge);
         }
-        let now = current_unix_secs()?;
+        let now = self.now_unix()?;
         self.signer
             .mint_stateless_challenge(&audience, now, DEFAULT_CHALLENGE_TTL_SECS)
     }
@@ -441,7 +470,7 @@ impl OAuthLedgerActor {
         nonce: String,
         expected_audience: String,
     ) -> Result<(), OAuthError> {
-        let now = current_unix_secs()?;
+        let now = self.now_unix()?;
         self.consume_challenge_inner(&nonce, &expected_audience, now)
     }
 
@@ -456,7 +485,7 @@ impl OAuthLedgerActor {
         spec: VerifiedAuthorizationCodeSpec,
     ) -> Result<AuthorizationCodeIssue, OAuthError> {
         self.check_registered_client(&spec.client_id, Some(&spec.redirect_uri))?;
-        let now = current_unix_secs()?;
+        let now = self.now_unix()?;
         let issuer = self.signer.issuer().to_owned();
         self.consume_challenge_inner(&spec.challenge_nonce, &issuer, now)?;
 
@@ -485,6 +514,42 @@ impl OAuthLedgerActor {
         })
     }
 
+    /// Read-only pre-redemption lookup returning the subject [`ControllerAid`] bound to an
+    /// active, unexpired authorization code matching `(client_id, redirect_uri)` (`N5`).
+    ///
+    /// Does not consume the code or record a `DPoP` `jti`, so the caller can re-verify live
+    /// witness tail status and registrar standing before minting a token.
+    ///
+    /// # Errors
+    /// Returns [`OAuthError`] if the code is missing, expired, or bound to a different client
+    /// or redirect URI.
+    pub fn peek_authorization_code_subject(
+        &self,
+        code: String,
+        client_id: String,
+        redirect_uri: String,
+        dpop_jti: String,
+    ) -> Result<AuthorizedCodeSubject, OAuthError> {
+        let now = self.now_unix()?;
+        if self.is_dpop_jti_active(&dpop_jti, now)? {
+            return Err(OAuthError::Dpop(DpopVerificationError::ReplayedJti));
+        }
+        let pending = self
+            .codes
+            .get(&code)
+            .ok_or(OAuthError::InvalidAuthorizationCode)?;
+        if now > pending.expires_at {
+            return Err(OAuthError::InvalidAuthorizationCode);
+        }
+        if pending.client_id != client_id || pending.redirect_uri != redirect_uri {
+            return Err(OAuthError::AuthorizationBindingMismatch);
+        }
+        Ok(AuthorizedCodeSubject {
+            subject: pending.subject.clone(),
+            key_state_said: pending.key_state_said.clone(),
+        })
+    }
+
     /// Consume an authorization code after verifying `PKCE` `S256` and single-use `DPoP` `jti`,
     /// minting a `DPoP`-bound `EdDSA` `at+jwt`.
     ///
@@ -497,7 +562,7 @@ impl OAuthLedgerActor {
         &mut self,
         request: RedeemAuthorizationCode,
     ) -> Result<TokenResponse, OAuthError> {
-        let now = current_unix_secs()?;
+        let now = self.now_unix()?;
         // Read-only replay check first (returns 401 on replay without mutating seen_jtis).
         if self.is_dpop_jti_active(&request.dpop.jti, now)? {
             return Err(OAuthError::Dpop(DpopVerificationError::ReplayedJti));
@@ -546,7 +611,7 @@ impl OAuthLedgerActor {
         request: VerifiedTokenExchangeSpec,
     ) -> Result<TokenResponse, OAuthError> {
         self.check_registered_client(&request.client_id, None)?;
-        let now = current_unix_secs()?;
+        let now = self.now_unix()?;
         if self.is_dpop_jti_active(&request.dpop.jti, now)? {
             return Err(OAuthError::Dpop(DpopVerificationError::ReplayedJti));
         }

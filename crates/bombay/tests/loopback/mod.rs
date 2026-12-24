@@ -13,8 +13,8 @@ use bombay::ports::identity::{
     AuthorityTime, AuthorizationDenial, AuthorizationRefusal, CallerSession, DelegationDepth,
     DelegationGrant, DelegationRoot, DeploymentId, DiscoveryEpoch, EvidenceClaims,
     ForwardingRefusal, GrantParent, HostedActor, HostingGrant, IdentityNameError, IssuerAuthority,
-    NodeAid, Operation, OperationPermission, PrincipalAid, RequestBinding, RequestScope,
-    TopicAuthorityRequest, TopicName, VerificationEpoch,
+    NodeAid, Operation, OperationPermission, PrincipalAid, ProtocolName, RequestBinding,
+    RequestScope, TopicAuthorityRequest, TopicName, VerificationEpoch,
 };
 use bombay::remote::{Network, OwnedResponderAuthority};
 use selo_bombay::{
@@ -282,11 +282,11 @@ impl DelegationSource for HostIssuedGrants {
         Ok(vec![SignedDelegationGrant::sign(grant, host_key, None)?])
     }
 
-    fn grant_issuer(&self, target: &NodeAid) -> Option<PrincipalAid> {
+    fn grant_issuer(&self, target: &NodeAid, _protocol: &ProtocolName) -> Option<PrincipalAid> {
         Some(PrincipalAid::from(target.clone()))
     }
 
-    fn authority_revision(&self, _target: &NodeAid) -> Option<u64> {
+    fn authority_revision(&self, _target: &NodeAid, _protocol: &ProtocolName) -> Option<u64> {
         Some(HOST_REVISION)
     }
 
@@ -328,7 +328,7 @@ struct HouseholdLogs {
 fn household_logs() -> Fallible<HouseholdLogs> {
     let verifier = Verifier::new(VerificationPolicy::standard());
     let controller_custody = custody(CONTROLLER_SEED)?;
-    let controller = incept(
+    let mut controller = incept(
         &controller_custody,
         &InceptionConfig::from_custody(&controller_custody)?,
     )?;
@@ -347,7 +347,7 @@ fn household_logs() -> Fallible<HouseholdLogs> {
         &InceptionConfig::from_custody(&laptop_custody)?,
     )?;
     let anchor = interact(
-        &controller.controller,
+        &mut controller.controller,
         &controller_custody,
         &inception,
         vec![phone.anchor_seal.clone(), laptop.anchor_seal.clone()],

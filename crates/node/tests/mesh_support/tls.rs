@@ -2,9 +2,11 @@
 //! real mTLS loopback mesh tests in `selo-node`.
 
 use std::fmt::Write as _;
+use std::fs;
 use std::net::TcpListener;
+use std::path::{Path, PathBuf};
 
-use bombay::remote::{ConnectionEndpoints, CredentialSource, Network};
+use bombay::remote::{ConnectionEndpoints, CredentialSource, Network, WireProfile};
 use p256::ecdsa::signature::Signer as _;
 use p256::ecdsa::{Signature, SigningKey};
 
@@ -101,7 +103,7 @@ fn pem(label: &str, der: &[u8]) -> Fallible<Box<str>> {
         writeln!(text, "{}", std::str::from_utf8(line)?)?;
     }
     writeln!(text, "-----END {label}-----")?;
-    Ok(encode_base64(text.as_bytes()).into_boxed_str())
+    Ok(text.into_boxed_str())
 }
 
 struct CertificateBody<'a> {
@@ -206,21 +208,46 @@ impl LoopbackTls {
     fn endpoints(&self, port: u16) -> ConnectionEndpoints {
         ConnectionEndpoints {
             addresses: vec![format!("127.0.0.1:{port}")],
-            certificate: CredentialSource::Base64(self.certificate.clone()),
-            private_key: CredentialSource::Base64(self.private_key.clone()),
+            certificate: CredentialSource::Base64(
+                encode_base64(self.certificate.as_bytes()).into_boxed_str(),
+            ),
+            private_key: CredentialSource::Base64(
+                encode_base64(self.private_key.as_bytes()).into_boxed_str(),
+            ),
         }
     }
 
     fn roots(&self) -> CredentialSource {
-        CredentialSource::Base64(self.authority.clone())
+        CredentialSource::Base64(encode_base64(self.authority.as_bytes()).into_boxed_str())
     }
 
     pub(crate) fn listening(&self, port: u16) -> Network {
-        Network::router(self.endpoints(port), None, self.roots()).with_high_assurance_buffers()
+        Network::router(self.endpoints(port), None, self.roots())
+            .with_wire_profile(WireProfile::HighAssurance)
+    }
+
+    pub(crate) fn peer(&self, port: u16) -> Network {
+        Network::peer(None, Some(self.endpoints(port)), self.roots())
+            .with_wire_profile(WireProfile::HighAssurance)
     }
 
     pub(crate) fn connecting(&self, port: u16) -> Network {
-        Network::client(self.endpoints(port), self.roots()).with_high_assurance_buffers()
+        Network::client(self.endpoints(port), self.roots())
+            .with_wire_profile(WireProfile::HighAssurance)
+    }
+
+    #[allow(
+        dead_code,
+        reason = "used by multi-process selo-node chaos tests to pass PEM files via CLI"
+    )]
+    pub(crate) fn write_pem_files(&self, dir: &Path) -> Fallible<(PathBuf, PathBuf, PathBuf)> {
+        let ca_path = dir.join("ca.pem");
+        let cert_path = dir.join("cert.pem");
+        let key_path = dir.join("key.pem");
+        fs::write(&ca_path, self.authority.as_bytes())?;
+        fs::write(&cert_path, self.certificate.as_bytes())?;
+        fs::write(&key_path, self.private_key.as_bytes())?;
+        Ok((ca_path, cert_path, key_path))
     }
 }
 

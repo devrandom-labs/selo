@@ -165,7 +165,7 @@ fn draft11_key_pair(
     Ok(XWingKeyPair::from_xwing_seed(
         purpose,
         SecretSeed::from_bytes(&mut seed)?,
-    ))
+    )?)
 }
 
 /// Context in which `sender` seals to the device `recipient` stands in for.

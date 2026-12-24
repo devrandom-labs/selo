@@ -156,6 +156,14 @@ impl VerifiedKel {
         &self.snapshot
     }
 
+    /// Owned `'static` key state snapshot at the latest establishment event (`icp`/`dip`/`rot`/`drt`),
+    /// required by KERI BADA `DiscoveryJudge::reply` whenever trailing `ixn` events follow
+    /// the last establishment event.
+    #[must_use]
+    pub const fn last_establishment_snapshot(&self) -> &KeyStateSnapshot {
+        &self.last_est_snapshot
+    }
+
     /// Number of surviving sequential KERI events in this verified KEL.
     #[must_use]
     pub fn event_count(&self) -> usize {
@@ -407,11 +415,11 @@ fn verify_genesis<'a>(
             )));
         }
     };
-    debug_assert_eq!(
-        governing.toad,
-        snapshot.view().witness_threshold(),
-        "pre-incept governing TOAD must stay identical to upstream keri witness threshold"
-    );
+    if governing.toad != snapshot.view().witness_threshold() {
+        return Err(VerifyError::Rejected(Rejection::Structural(
+            StructuralError::NotInception,
+        )));
+    }
 
     collect_verified_inline_witnesses(
         &witnessing,
@@ -567,6 +575,17 @@ fn apply_contested_event<'a>(
         } => {
             let recorded_owned = recorded_said.clone().into_static();
             authenticate_conflict_candidate(kel, pending, budget)?;
+            if matches!(pending.event, KeriEvent::Interaction(_))
+                && matches!(
+                    recorded.event(),
+                    KeriEvent::Rotation(_) | KeriEvent::DelegatedRotation(_)
+                )
+            {
+                return Err(VerifyError::AlreadySupersededEvent {
+                    sn: target_sn,
+                    recorded_said: recorded_owned,
+                });
+            }
             Err(VerifyError::DuplicitousEvent {
                 sn: target_sn,
                 recorded_said: recorded_owned,
@@ -675,16 +694,13 @@ pub(crate) fn validate_event_onto_snapshot<'a>(
         delegator,
         resolved_anchor,
     )?;
-    debug_assert_eq!(
-        governing.witnesses.as_slice(),
-        next_snapshot.view().witnesses(),
-        "pre-ingest witness resolution must stay identical to upstream keri witness state"
-    );
-    debug_assert_eq!(
-        governing.toad,
-        next_snapshot.view().witness_threshold(),
-        "pre-ingest governing TOAD must stay identical to upstream keri witness threshold"
-    );
+    if governing.witnesses.as_slice() != next_snapshot.view().witnesses()
+        || governing.toad != next_snapshot.view().witness_threshold()
+    {
+        return Err(VerifyError::Rejected(Rejection::Structural(
+            StructuralError::NotInception,
+        )));
+    }
     collect_verified_inline_witnesses(
         &witnessing,
         &pending.body_bytes,

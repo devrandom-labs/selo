@@ -6,29 +6,53 @@
 //! Desktop hubs and single-box self-hosters combine roles cleanly on one
 //! `Durability::SyncAll` Fjall event store and companion [`SideTables`].
 
+pub mod cli;
+pub mod daemon;
 mod fjall_escrow;
 mod fjall_receipts;
 mod fjall_relay;
 mod hub;
+pub mod mesh_directory;
 #[cfg(feature = "postgres")]
 pub mod postgres;
 pub mod registrar;
 pub mod relay;
+pub mod roles;
 mod side_tables;
 mod storage;
-mod topic_slot;
 pub mod watcher;
 pub mod witness;
 
+pub use cli::{
+    CliAction, CliError, DaemonCliConfig, NetworkMode, NodeRoleProfile, SignerSource, StoreTarget,
+    WitnessPeerRef, action_from_matches, build_cli_command, parse_cli_from,
+};
+pub use daemon::{DaemonError, ValidatedNodeSummary, run_daemon, validate_daemon_config};
 pub use fjall_escrow::FjallEscrowStore;
 pub use fjall_receipts::FjallReceiptStore;
 pub use fjall_relay::FjallRelayQueue;
 pub use hub::{
-    HubLifecycle, HubNodeConfig, HubShutdownError, HubStartupError, LocalHubNode, MeshedHubNode,
-    RoutingMode, start_local_hub, start_meshed_hub,
+    HubNodeConfig, HubShutdownError, HubStartupError, LocalHubNode, MeshedHubNode, RoutingMode,
+    start_local_hub, start_meshed_hub, start_meshed_hub_with_directory,
+};
+pub use mesh_directory::{
+    CommitVerifiedLayers, DeviceWithdrawalCoordinator, DirectoryRefreshActor,
+    DirectoryRefreshResult, DirectoryRefresherHandle, DirectorySyncWorker,
+    DirectoryWithdrawalOutcome, FileDelegationSource, FjallMeshDirectoryStore, GrantBundleError,
+    HintSenderSlot, IssueGrantSpec, KelPersistOutcome, LiveDeviceControllers, LiveDirectoryConfig,
+    LiveDirectoryEntry, LiveKeyDirectory, LoadedDirectoryState, MeshDirectoryActor,
+    MeshDirectoryHandle, MeshDirectorySnapshot, MeshDirectoryWriter, NodeAuthorityConfig,
+    NodeMeshAuthority, PendingDeviceTombstone, PeriodicDirectoryRefresher, PersistedVerifiedKel,
+    QuorumRegistrarKeyStates, SignedGrantBundle, SignedGrantChainRecord, TerminalDeviceRevocation,
+    TopicIssuerRecord, UnknownAidHint, UnknownAidHintActor, encode_grant_chain, issue_signed_grant,
+    reconcile_bada_withdrawals_on_startup, save_grant_bundle, unix_authority_now,
 };
 pub use registrar::RegistrarRoleConfig;
-pub use relay::RelayRoleConfig;
+pub use relay::{LocalSilentWakeAnnouncer, RelayRoleConfig};
+pub use roles::{
+    DedicatedWitnessConfig, MeshedServiceHubNode, MeshedWitnessNode, RoleDirectoryWiring,
+    ServiceHubConfig, start_meshed_service_hub, start_meshed_witness,
+};
 pub use side_tables::{SideTableFault, SideTables};
 pub use storage::{
     BADA_DIRECTORY_STREAM_FAMILY, DEFAULT_IDLE_PASSIVATION, DEFAULT_KEL_SNAPSHOT_CADENCE,
@@ -36,17 +60,13 @@ pub use storage::{
     NodeStorageFault, NodeStorageLayout, bada_directory_hosting, duplicity_hosting, handle_hosting,
     kel_hosting,
 };
-pub use topic_slot::{
-    DeferredReceiptAnnouncer, DeferredWakeAnnouncer, LocalSilentReceiptAnnouncer,
-    LocalSilentWakeAnnouncer, ReceiptTopicSlot, TopicPublisherSlot, TopicSlotCommand,
-    TopicSlotHandle, WakeTopicSlot,
-};
 pub use watcher::WatcherRoleConfig;
 pub use witness::{
     DEFAULT_ESCROW_LIMITS, DEFAULT_ESCROW_SWEEP_INTERVAL, DEFAULT_KEL_EVENT_LIMIT,
     DEFAULT_WITNESS_IN_FLIGHT, EscrowSweepActions, EscrowSweepActor, EscrowSweepCommand,
-    EscrowSweepCounters, EscrowSweeperHandle, FjallWitnessService, NodeWitnessService,
-    PeriodicEscrowSweeper, WitnessRoleConfig, compose_witness_service, fjall_witness_service,
+    EscrowSweepCounters, EscrowSweeperHandle, FjallWitnessService, LocalSilentReceiptAnnouncer,
+    NodeWitnessService, PeriodicEscrowSweeper, WitnessRoleConfig, compose_witness_service,
+    fjall_witness_service,
 };
 
 /// Operational roles selectable via `selo-node --role <role>[,<role>...]`.

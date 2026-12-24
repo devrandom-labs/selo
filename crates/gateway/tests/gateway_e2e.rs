@@ -30,11 +30,15 @@ use bombay::actors::external::{Outcome, Service};
 use bombay::http::axum::body::{Body, to_bytes};
 use bombay::http::types::{Method, Request, StatusCode, header};
 use bombay::prelude::App;
+use bytes::{Bytes, BytesMut};
+use cesr::core::counter::CounterCodeV1;
 use cesr::core::matter::builder::MatterBuilder;
-use cesr::core::matter::code::{DigestCode, NoncerCode, SignatureCode, VerKeyCode};
+use cesr::core::matter::code::{DigestCode, NoncerCode, NumberCode, SignatureCode, VerKeyCode};
 use cesr::core::primitives::{Noncer, Number};
 use cesr::crypto::{digest, verify as verify_cesr_sig};
-use cesr_stream::group::ControllerIdxSigs;
+use cesr_stream::encode::EncodeCount as _;
+use cesr_stream::group::{ControllerIdxSigs, TransIdxSigGroups};
+use cesr_stream::version::{CesrEncode, V1};
 use keri_codec::{
     BlidCommitment as _, Deserialize as _, InceptionBuilder, JsonLimits, Serialize as _,
 };
@@ -44,8 +48,9 @@ use keri_events::{
     TransactionState,
 };
 use mesh_support::{
-    CALL_TIMEOUT, Fallible, GATEWAY_SEED, HUB_SEED, LoopbackDeployment, MeshPlacement, PHONE_SEED,
-    TestOutcome, WITNESS_2_SEED, WITNESS_3_SEED, custody, infra_aid, infra_key, infra_node,
+    CALL_TIMEOUT, CONTROLLER_SEED, Fallible, GATEWAY_SEED, HUB_SEED, LoopbackDeployment,
+    MeshPlacement, PHONE_SEED, TestOutcome, WITNESS_2_SEED, WITNESS_3_SEED, custody, infra_aid,
+    infra_key, infra_node,
 };
 use p256::ecdsa::signature::Signer as _;
 use p256::ecdsa::{Signature as P256Signature, SigningKey as P256SigningKey};
@@ -53,18 +58,20 @@ use selo_actors::{
     MailboxOwnerRefusal, RegistrarIngress, ResolveDeviceController, SoftwareWitnessSigner,
     StoreFault, WitnessAdmissionPolicy, WitnessIngress,
 };
+use selo_bombay::{DEVICE_DIRECTORY_ROLE, DeviceDirectoryPublication};
 use selo_core::{
-    ControllerAid, DeviceNodeAid, InceptionConfig, KeyAlgorithm, KeyTransferability, SecretSeed,
-    Signer, SoftwareCustody, SoftwareKeyPair, delegate_incept, incept, interact,
+    CesrFrame, ControllerAid, DeviceNodeAid, EventSaid, InceptionConfig, KeyAlgorithm,
+    KeyTransferability, SecretSeed, Signer, SoftwareCustody, SoftwareKeyPair, delegate_incept,
+    incept, interact,
 };
 use selo_gateway::{
     AnchoredTelStatusProof, AuthorizationCodeIssue, CESR_ATTACHMENT_HEADER, CESR_CONTENT_TYPE,
-    GatewayRouterState, GatewayTokenSigner, JwkDocument, OAuthLedgerActor, OpenIdConfiguration,
-    PkceVerifier, RegisteredClient, TOKEN_EXCHANGE_GRANT_TYPE, TelRegistryActor, TelSubmission,
-    TokenResponse, VpChallenge, VpSubmission, VpVerificationReceipt, WitnessPoolClient,
-    authorize_challenge_transcript, build_gateway_router, token_exchange_transcript,
-    verify_anchored_tel_timeliness, verify_dpop_proof, verify_keri_threshold_signatures,
-    vp_challenge_transcript,
+    DEFAULT_MAX_BODY_BYTES, GatewayRouterState, GatewayTokenSigner, JwkDocument, OAuthLedgerActor,
+    OpenIdConfiguration, PkceVerifier, RegisteredClient, TOKEN_EXCHANGE_GRANT_TYPE,
+    TelRegistryActor, TelSubmission, TokenResponse, VpChallenge, VpSubmission,
+    VpVerificationReceipt, WitnessPoolClient, authorize_challenge_transcript, build_gateway_router,
+    token_exchange_transcript, verify_anchored_tel_timeliness, verify_dpop_proof,
+    verify_keri_threshold_signatures, vp_challenge_transcript,
 };
 use selo_node::{HubNodeConfig, RoutingMode, start_meshed_hub};
 use selo_verify::{VerificationPolicy, Verifier};
@@ -197,6 +204,57 @@ fn verify_jwt_against_jwks(jwt: &str, jwks: &JwkDocument) -> Fallible<Value> {
     verify_cesr_sig(&verfer, signing_input.as_bytes(), &sig)?;
     let claims: Value = serde_json::from_slice(&URL_SAFE_NO_PAD.decode(body_b64.as_bytes())?)?;
     Ok(claims)
+}
+
+fn signed_device_role_publication(
+    controller: &ControllerAid,
+    establishment_sn: u16,
+    establishment_said: &EventSaid,
+    controller_custody: &SoftwareCustody,
+    route: &str,
+    device: &DeviceNodeAid,
+    second: u8,
+) -> Fallible<DeviceDirectoryPublication> {
+    let payload = format!(
+        r#"{{"cid":"{}","role":"{}","eid":"{}"}}"#,
+        controller.to_qb64(),
+        DEVICE_DIRECTORY_ROLE,
+        device.to_qb64(),
+    );
+    let render = |size: usize, said: &str| {
+        format!(
+            r#"{{"v":"KERI10JSON{size:06x}_","t":"rpy","d":"{said}","dt":"2026-10-01T00:00:{second:02}.000000+00:00","r":"{route}","a":{payload}}}"#
+        )
+    };
+    let placeholder = "#".repeat(44);
+    let size = render(0, &placeholder).len();
+    let said = digest(
+        DigestCode::Blake3_256,
+        render(size, &placeholder).as_bytes(),
+    )?
+    .to_qb64();
+    let body = render(size, &said).into_bytes();
+    let signature = controller_custody.sign_indexed(&body, 0, None)?;
+    let sequence = MatterBuilder::new()
+        .with_code(NumberCode::Short)
+        .with_raw(establishment_sn.to_be_bytes().to_vec())?
+        .build()?;
+    let group = TransIdxSigGroups::from_groups(&[(
+        MatterBuilder::new().from_qualified_base64(controller.to_qb64().as_bytes())?,
+        MatterBuilder::new().from_qualified_base64(sequence.to_qb64b())?,
+        establishment_said.as_said().as_matter().clone(),
+        ControllerIdxSigs::from_indexed_signatures(std::slice::from_ref(&signature))?,
+    )])?;
+    let mut attachments = BytesMut::new();
+    CesrEncode::<V1>::encode_cesr(&group, &mut attachments)?;
+    let quadlets = u32::try_from(attachments.len().div_euclid(4))?;
+    let mut wire = body;
+    wire.extend_from_slice(&CounterCodeV1::AttachmentGroup.encode_count_auto(quadlets)?);
+    wire.extend_from_slice(&attachments);
+    Ok(DeviceDirectoryPublication {
+        controller: controller.clone(),
+        root_signed_reply: CesrFrame::new(Bytes::from(wire))?,
+    })
 }
 
 async fn send_router(
@@ -585,7 +643,7 @@ async fn live_mtls_gateway_hardened_auth_tel_and_http_cesr() -> TestOutcome {
     let issuer_kel_0 = Verifier::new(VerificationPolicy::standard())
         .verify_kel_stream(issuer.inception_frame.as_bytes())?;
     let anchor_rip = interact(
-        &issuer.controller,
+        &mut issuer.controller,
         &issuer_custody,
         &issuer_kel_0,
         vec![Seal::Event {
@@ -614,7 +672,7 @@ async fn live_mtls_gateway_hardened_auth_tel_and_http_cesr() -> TestOutcome {
         Verifier::new(VerificationPolicy::standard()).verify_kel_stream(&stream_01)?;
     issuer.controller.observe_kel(&issuer_kel_1)?;
     let anchor_1 = interact(
-        &issuer.controller,
+        &mut issuer.controller,
         &issuer_custody,
         &issuer_kel_1,
         vec![Seal::Event {
@@ -639,7 +697,7 @@ async fn live_mtls_gateway_hardened_auth_tel_and_http_cesr() -> TestOutcome {
         Verifier::new(VerificationPolicy::standard()).verify_kel_stream(&stream_012)?;
     issuer.controller.observe_kel(&issuer_kel_2)?;
     let anchor_2 = interact(
-        &issuer.controller,
+        &mut issuer.controller,
         &issuer_custody,
         &issuer_kel_2,
         vec![Seal::Event {
@@ -807,6 +865,37 @@ async fn live_mtls_gateway_hardened_auth_tel_and_http_cesr() -> TestOutcome {
         verify_anchored_tel_timeliness(&swapped_json_proof, VerificationPolicy::standard())
             .is_err()
     );
+
+    // Parameterized OOBI role accepts `controller` and rejects unknown roles with 400!
+    let (status, _, _) = send_router(
+        &router,
+        Request::builder()
+            .uri(format!("/oobi/{}/controller", issuer.aid.to_qb64()))
+            .body(Body::empty())?,
+    )
+    .await?;
+    assert_eq!(status, StatusCode::OK);
+    let (status, _, _) = send_router(
+        &router,
+        Request::builder()
+            .uri(format!("/oobi/{}/unknown-role", issuer.aid.to_qb64()))
+            .body(Body::empty())?,
+    )
+    .await?;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+
+    // Axum DefaultBodyLimit rejects payloads > DEFAULT_MAX_BODY_BYTES with 413 Payload Too Large!
+    let oversize = vec![b'A'; DEFAULT_MAX_BODY_BYTES + 64];
+    let (status, _, _) = send_router(
+        &router,
+        Request::builder()
+            .method(Method::POST)
+            .uri("/cesr")
+            .header(header::CONTENT_TYPE, CESR_CONTENT_TYPE)
+            .body(Body::from(oversize))?,
+    )
+    .await?;
+    assert_eq!(status, StatusCode::PAYLOAD_TOO_LARGE);
 
     // 4. H1 + H4 + PKCE S256 + ES256 DPoP: authenticated /oauth/authorize!
     let (status, headers, oobi_bytes) = send_router(
@@ -1035,7 +1124,7 @@ async fn live_mtls_gateway_hardened_auth_tel_and_http_cesr() -> TestOutcome {
         assert_eq!(status, StatusCode::OK);
     }
     let phone_custody = custody(PHONE_SEED)?;
-    let phone_dip = delegate_incept(
+    let mut phone_dip = delegate_incept(
         controller.clone(),
         &phone_custody,
         &InceptionConfig::from_custody(&phone_custody)?,
@@ -1051,8 +1140,66 @@ async fn live_mtls_gateway_hardened_auth_tel_and_http_cesr() -> TestOutcome {
     .await?;
     assert_eq!(status, StatusCode::OK);
 
-    // H2 defect inversion: attacker signs with unrelated key OR binds wrong DPoP key -> 401 Unauthorized!
+    // Standing defect inversion 1: delegate NOT yet listed in controller BADA directory -> 403 Forbidden!
     let dpop_key = infra_key(0x75)?;
+    let (dpop_unlisted, unlisted_jkt) =
+        mint_eddsa_dpop_proof(&dpop_key, "POST", token_uri, "dpop-exch-unlisted")?;
+    let ch_unlisted = request_challenge(&router, signer.issuer()).await?;
+    let unlisted_transcript = token_exchange_transcript(
+        &ch_unlisted.nonce,
+        signer.issuer(),
+        "selo-app",
+        &unlisted_jkt,
+        &controller.to_qb64(),
+        &phone.to_qb64(),
+    );
+    let unlisted_sig = phone_custody
+        .sign_indexed(unlisted_transcript.as_bytes(), 0, None)?
+        .to_qb64();
+    let (status, _, _) = send_router(
+        &router,
+        json_post(
+            "/oauth/token",
+            &json!({
+                "grant_type": TOKEN_EXCHANGE_GRANT_TYPE,
+                "client_id": "selo-app",
+                "challenge_nonce": ch_unlisted.nonce,
+                "root_aid": controller.to_qb64(),
+                "delegate_aid": phone.to_qb64(),
+                "delegate_signatures_qb64": [unlisted_sig]
+            }),
+            Some(&dpop_unlisted),
+        )?,
+    )
+    .await?;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+
+    // Register `phone` in controller's BADA directory via signed `/end/role/add`!
+    let controller_custody = custody(CONTROLLER_SEED)?;
+    let controller_icp_said = EventSaid::new(
+        household.controller_kel.events()[0]
+            .coordinate()
+            .said()
+            .clone()
+            .into_static(),
+    );
+    let add_phone_pub = signed_device_role_publication(
+        &controller,
+        0,
+        &controller_icp_said,
+        &controller_custody,
+        "/end/role/add",
+        &phone,
+        10,
+    )?;
+    let _verified_reply = Verifier::new(VerificationPolicy::standard()).judge_endpoint_role_reply(
+        add_phone_pub.root_signed_reply.as_bytes(),
+        Some(household.controller_kel.last_establishment_snapshot()),
+        |_| None,
+    )?;
+    let _added = within(hub.registrar_ingress().publish_directory(add_phone_pub)).await???;
+
+    // H2 defect inversion: attacker signs with unrelated key OR binds wrong DPoP key -> 401 Unauthorized!
     let (dpop_exch_bad, bad_jkt) =
         mint_eddsa_dpop_proof(&dpop_key, "POST", token_uri, "dpop-exch-bad")?;
     let ch_exch = request_challenge(&router, signer.issuer()).await?;
@@ -1122,8 +1269,8 @@ async fn live_mtls_gateway_hardened_auth_tel_and_http_cesr() -> TestOutcome {
     assert_eq!(exch_claims["act"]["sub"], phone.to_qb64());
     assert_eq!(exch_claims["cnf"]["jkt"], ok_jkt);
 
-    // 6. H-E + M5: Delegated (`dip`) AID works directly on OOBI, OpenID4VP 1.0, AND
-    //    Blindable TEL with full offline delegator-chain verification!
+    // 6. H-E + M5: While `phone` is Listed, delegated (`dip`) AID works directly on OOBI,
+    //    OpenID4VP 1.0, AND Blindable TEL with full offline delegator-chain verification!
     let (status, _, phone_oobi) = send_router(
         &router,
         Request::builder()
@@ -1152,7 +1299,7 @@ async fn live_mtls_gateway_hardened_auth_tel_and_http_cesr() -> TestOutcome {
         BlindableTelEvent::deserialize(phone_tel_bytes.as_bytes(), JsonLimits::new(1024, 32))?;
     let phone_tel_json = String::from_utf8(phone_tel_bytes.as_bytes().to_vec())?;
     let phone_anchor = interact(
-        &phone_dip.controller,
+        &mut phone_dip.controller,
         &phone_custody,
         &verified_phone_oobi,
         vec![Seal::Event {
@@ -1221,6 +1368,102 @@ async fn live_mtls_gateway_hardened_auth_tel_and_http_cesr() -> TestOutcome {
     )
     .await?;
     assert_eq!(status, StatusCode::OK);
+
+    // Standing defect inversion 2 (`H1` + `F3`): withdraw `phone` via `/end/role/cut` ->
+    // Token Exchange, `/oauth/authorize`, AND `/vp/verify` MUST all fail closed with 403!
+    let cut_phone_pub = signed_device_role_publication(
+        &controller,
+        0,
+        &controller_icp_said,
+        &controller_custody,
+        "/end/role/cut",
+        &phone,
+        11,
+    )?;
+    let _cut = within(hub.registrar_ingress().publish_directory(cut_phone_pub)).await???;
+    let (dpop_cut, cut_jkt) = mint_eddsa_dpop_proof(&dpop_key, "POST", token_uri, "dpop-exch-cut")?;
+    let ch_cut = request_challenge(&router, signer.issuer()).await?;
+    let cut_transcript = token_exchange_transcript(
+        &ch_cut.nonce,
+        signer.issuer(),
+        "selo-app",
+        &cut_jkt,
+        &controller.to_qb64(),
+        &phone.to_qb64(),
+    );
+    let cut_sig = phone_custody
+        .sign_indexed(cut_transcript.as_bytes(), 0, None)?
+        .to_qb64();
+    let (status, _, _) = send_router(
+        &router,
+        json_post(
+            "/oauth/token",
+            &json!({
+                "grant_type": TOKEN_EXCHANGE_GRANT_TYPE,
+                "client_id": "selo-app",
+                "challenge_nonce": ch_cut.nonce,
+                "root_aid": controller.to_qb64(),
+                "delegate_aid": phone.to_qb64(),
+                "delegate_signatures_qb64": [cut_sig]
+            }),
+            Some(&dpop_cut),
+        )?,
+    )
+    .await?;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+
+    // Withdrawn `phone` MUST also be refused on `/vp/verify` (403 Forbidden)!
+    let cut_vp_ch = request_challenge(&router, "https://rp.selo.test").await?;
+    let cut_vp_transcript =
+        vp_challenge_transcript(&cut_vp_ch.nonce, &cut_vp_ch.audience, &phone.to_qb64());
+    let cut_vp_sig = phone_custody
+        .sign_indexed(cut_vp_transcript.as_bytes(), 0, None)?
+        .to_qb64();
+    let cut_vp_sub = VpSubmission {
+        nonce: cut_vp_ch.nonce,
+        audience: cut_vp_ch.audience,
+        presenter_aid: phone.to_qb64(),
+        presented_tip_said: None,
+        signatures_qb64: vec![cut_vp_sig],
+    };
+    let (status, _, _) = send_router(
+        &router,
+        json_post("/vp/verify", &serde_json::to_value(&cut_vp_sub)?, None)?,
+    )
+    .await?;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+
+    // Withdrawn `phone` MUST also be refused on `/oauth/authorize` (403 Forbidden)!
+    let cut_auth_ch = request_challenge(&router, signer.issuer()).await?;
+    let cut_auth_transcript = authorize_challenge_transcript(
+        &cut_auth_ch.nonce,
+        signer.issuer(),
+        "selo-app",
+        "https://app.selo.test/cb",
+        challenge.as_str(),
+        &phone.to_qb64(),
+    );
+    let cut_auth_sig = phone_custody
+        .sign_indexed(cut_auth_transcript.as_bytes(), 0, None)?
+        .to_qb64();
+    let (status, _, _) = send_router(
+        &router,
+        json_post(
+            "/oauth/authorize",
+            &json!({
+                "client_id": "selo-app",
+                "redirect_uri": "https://app.selo.test/cb",
+                "challenge_nonce": cut_auth_ch.nonce,
+                "subject_aid": phone.to_qb64(),
+                "code_challenge": challenge.as_str(),
+                "code_challenge_method": "S256",
+                "signatures_qb64": [cut_auth_sig]
+            }),
+            None,
+        )?,
+    )
+    .await?;
+    assert_eq!(status, StatusCode::FORBIDDEN);
 
     // 7. OpenID4VP 1.0 verified against witness-resolved KEL + nonce replay rejected!
     let vp_ch = request_challenge(&router, "https://rp.selo.test").await?;
@@ -1299,7 +1542,7 @@ async fn three_witness_toad_2_receipt_pooling_tolerates_offline_witness_and_fail
     let w2_hub = Box::pin(within(start_meshed_hub(
         dir_w2.path(),
         w2_cfg,
-        deployment.infra_mesh(WITNESS_2_SEED, MeshPlacement::Connecting)?,
+        deployment.infra_mesh(WITNESS_2_SEED, MeshPlacement::Peer)?,
         SoftwareWitnessSigner::new(infra_key(WITNESS_2_SEED)?)?,
         StaticDeviceControllers {
             owners: BTreeMap::from([(phone.clone(), controller.clone())]),
@@ -1310,10 +1553,17 @@ async fn three_witness_toad_2_receipt_pooling_tolerates_offline_witness_and_fail
     // Witness 3 (`w3_node`) is intentionally NOT started (simulates an offline/faulty witness
     // inside a 3-witness pool with majority quorum = 2!).
     let signer = gateway_signer(0x63)?;
+    let redirect_uri = "https://app.toad2.test/cb";
     let gw_app = Box::pin(within(
         App::new()
             .identity(deployment.infra_mesh(GATEWAY_SEED, MeshPlacement::Connecting)?)
-            .actor(OAuthLedgerActor::new(signer.clone(), Vec::new()))
+            .actor(OAuthLedgerActor::new(
+                signer.clone(),
+                vec![RegisteredClient {
+                    client_id: String::from("toad2-app"),
+                    redirect_uris: vec![String::from(redirect_uri)],
+                }],
+            ))
             .actor(TelRegistryActor::default())
             .start(),
     ))
@@ -1332,11 +1582,11 @@ async fn three_witness_toad_2_receipt_pooling_tolerates_offline_witness_and_fail
         gw_app.remote::<RegistrarIngress>(w1_node),
         gw_app.actor::<OAuthLedgerActor, _>(),
         gw_app.actor::<TelRegistryActor, _>(),
-        signer,
+        signer.clone(),
     ));
 
     // Create a real `toad = 2` controller AID naming all 3 witnesses `[w1, w2, w3]`!
-    let toad2_custody = custody(0x69)?;
+    let mut toad2_custody = custody(0x69)?;
     let cfg = InceptionConfig::from_custody(&toad2_custody)?.with_witnesses(
         vec![
             w1_aid.as_basic_prefix().clone(),
@@ -1345,7 +1595,7 @@ async fn three_witness_toad_2_receipt_pooling_tolerates_offline_witness_and_fail
         ],
         Some(2),
     );
-    let toad2_incepted = incept(&toad2_custody, &cfg)?;
+    let mut toad2_incepted = incept(&toad2_custody, &cfg)?;
 
     // Submit the `toad = 2` inception frame to w1 and w2 so each commits the KEL event AND
     // stores its own signed witness `rct` receipt in its ReceiptStore!
@@ -1390,6 +1640,81 @@ async fn three_witness_toad_2_receipt_pooling_tolerates_offline_witness_and_fail
     )
     .await?;
     assert_eq!(status, StatusCode::OK);
+
+    // F3 + H1 defect inversion: submit an authenticated `rot` (`sn = 1`) ONLY to `w1` (1 of 2
+    // receipts -> `WitnessTailStatus::PendingTail`), then verify BOTH `/vp/verify` and
+    // `/oauth/authorize` signed by the pre-rotation key fail closed with 403 Forbidden!
+    let rot_cmd = selo_core::RotationCommandId::new([0x6A; 16])?;
+    let rot_plan = selo_core::RotationPlan::new(rot_cmd, KeyAlgorithm::Ed25519)
+        .with_witness_changes(Vec::new(), Vec::new(), Some(2));
+    let pending_rot = selo_core::prepare_rotation(
+        &mut toad2_incepted.controller,
+        &mut toad2_custody,
+        &verified_toad2,
+        &rot_plan,
+    )?;
+    let partial_ack = within(w1_remote.submit(pending_rot.rotation_frame().clone())).await???;
+    assert!(matches!(
+        partial_ack,
+        selo_bombay::WitnessAck::Receipted { .. }
+    ));
+
+    let pt_vp_ch = request_challenge(&router, "https://rp.toad2.test").await?;
+    let pt_vp_transcript = vp_challenge_transcript(
+        &pt_vp_ch.nonce,
+        &pt_vp_ch.audience,
+        &toad2_incepted.aid.to_qb64(),
+    );
+    let pt_vp_sig = toad2_custody
+        .sign_indexed(pt_vp_transcript.as_bytes(), 0, None)?
+        .to_qb64();
+    let pt_vp_sub = VpSubmission {
+        nonce: pt_vp_ch.nonce,
+        audience: pt_vp_ch.audience,
+        presenter_aid: toad2_incepted.aid.to_qb64(),
+        presented_tip_said: None,
+        signatures_qb64: vec![pt_vp_sig],
+    };
+    let (status, _, _) = send_router(
+        &router,
+        json_post("/vp/verify", &serde_json::to_value(&pt_vp_sub)?, None)?,
+    )
+    .await?;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+
+    let pt_auth_ch = request_challenge(&router, signer.issuer()).await?;
+    let pt_pkce =
+        PkceVerifier::parse("pending-tail-pkce-verifier-0123456789abcdefghijklmnopqrstuvwxyz")?
+            .derive_s256_challenge()?;
+    let pt_auth_transcript = authorize_challenge_transcript(
+        &pt_auth_ch.nonce,
+        signer.issuer(),
+        "toad2-app",
+        redirect_uri,
+        pt_pkce.as_str(),
+        &toad2_incepted.aid.to_qb64(),
+    );
+    let pt_auth_sig = toad2_custody
+        .sign_indexed(pt_auth_transcript.as_bytes(), 0, None)?
+        .to_qb64();
+    let (status, _, _) = send_router(
+        &router,
+        json_post(
+            "/oauth/authorize",
+            &json!({
+                "client_id": "toad2-app",
+                "redirect_uri": redirect_uri,
+                "challenge_nonce": pt_auth_ch.nonce,
+                "subject_aid": toad2_incepted.aid.to_qb64(),
+                "code_challenge": pt_pkce.as_str(),
+                "code_challenge_method": "S256",
+                "signatures_qb64": [pt_auth_sig]
+            }),
+            None,
+        )?,
+    )
+    .await?;
+    assert_eq!(status, StatusCode::FORBIDDEN);
 
     // H-A defect inversion: shut down w2 so only 1 of 3 witnesses remains online (< quorum 2
     // AND < toad 2) -> gateway MUST fail closed with 502 Bad Gateway!

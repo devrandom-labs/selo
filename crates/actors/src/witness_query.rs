@@ -31,7 +31,7 @@ use crate::kel_entity::{CommittedKelRecord, KelAggregateState, KelLogHealth, par
 use crate::receipt_store::{
     ReadReceipt, ReadReceiptRange, ReceiptCoordinate, ReceiptLookup, ReceiptRange,
 };
-use crate::registrar::ResolveControllerKeyState;
+use crate::registrar::{ResolveControllerKeyState, ResolvedControllerState};
 use crate::store_fault::StoreFault;
 
 /// Wire-ready answer to [`crate::WitnessIngress::query_kel_range`].
@@ -332,8 +332,8 @@ where
         };
         match asked(&mut service.reader, lookup).await {
             Outcome::Completed(log) if log.health() == KelLogHealth::Sound => {
-                match log.key_state().cloned() {
-                    Some(snapshot) => Outcome::Completed(snapshot),
+                match log.last_establishment_key_state() {
+                    Some(snapshot) => Outcome::Completed(ResolvedControllerState::clean(snapshot)),
                     None => Outcome::Rejected {
                         operation,
                         reason: StoreFault::new(io::Error::other("controller KEL not committed")),
@@ -704,7 +704,9 @@ where
         }
 
         match freshest {
-            Some(kel) => Outcome::Completed(keri::KeyStateSnapshot::from(&kel.state())),
+            Some(kel) => Outcome::Completed(ResolvedControllerState::clean(
+                kel.last_establishment_snapshot().clone(),
+            )),
             None => Outcome::Uncertain {
                 operation,
                 reason: last_fault.unwrap_or_else(|| {

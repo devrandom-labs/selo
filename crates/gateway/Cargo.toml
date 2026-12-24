@@ -14,6 +14,7 @@ bombay = { workspace = true, features = ["remote", "axum"] }
 bytes = { workspace = true }
 cesr = { workspace = true, features = ["core", "crypto", "std"] }
 getrandom = { workspace = true }
+hmac = "0.12"
 keri = { workspace = true, features = ["std"] }
 keri-codec = { workspace = true, features = ["std"] }
 keri-events = { workspace = true, features = ["std"] }
@@ -24,9 +25,12 @@ selo-core = { workspace = true, features = ["std"] }
 selo-verify = { workspace = true, features = ["std"] }
 serde = { workspace = true, features = ["std", "derive"] }
 serde_json = { workspace = true }
+sha2 = "0.10"
 subtle = "2.6"
 thiserror = { workspace = true, features = ["std"] }
 tokio = { workspace = true, features = ["rt", "rt-multi-thread", "macros", "time", "net"] }
+tower = { version = "0.5", features = ["limit", "timeout"] }
+zeroize = "1.9"
 
 [dev-dependencies]
 cesr-stream = { workspace = true, features = ["std"] }

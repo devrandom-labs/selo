@@ -11,7 +11,7 @@ use crate::rotation::{
     LastPromotedRotation, PendingRotation, RotationKind, RotationLedger, RotationPhase,
 };
 
-use super::ControllerLedger;
+use super::{ControllerLedger, PendingInteraction};
 
 pub(super) fn validate_last_promoted_in_kel(
     verified_kel: &VerifiedKel,
@@ -39,14 +39,53 @@ pub(super) fn validate_last_promoted_in_kel(
     Ok(())
 }
 
+fn validate_pending_interaction(
+    verified_kel: &VerifiedKel,
+    aid: &ControllerAid,
+    committed_sn: SequenceNo,
+    latest_said: &EventSaid,
+    pending_interaction: Option<PendingInteraction>,
+) -> Result<Option<PendingInteraction>, ControllerError<Infallible>> {
+    let Some(pending) = pending_interaction else {
+        return Ok(None);
+    };
+    if pending.aid() != aid {
+        return Err(ControllerError::AidMismatch);
+    }
+    if let Some(committed) = verified_kel.event_at(pending.sn().value()) {
+        if committed.coordinate().said() == pending.interaction_said().as_said() {
+            return Ok(None);
+        }
+        return Err(ControllerError::KelHeadMismatch);
+    }
+    let expected_sn = committed_sn
+        .value()
+        .checked_add(1)
+        .map(SequenceNo::new)
+        .ok_or(ControllerError::InvalidRehydrationState)?;
+    if pending.sn() != expected_sn || pending.prior_said() != latest_said {
+        return Err(ControllerError::InvalidRehydrationState);
+    }
+    Ok(Some(pending))
+}
+
 pub(super) fn rehydrate_idle(
     verified_kel: &VerifiedKel,
     aid: ControllerAid,
     delegator: Option<ControllerAid>,
+    pending_interaction: Option<PendingInteraction>,
     last_promoted: Option<LastPromotedRotation>,
 ) -> Result<ControllerLedger, ControllerError<Infallible>> {
     let state = verified_kel.state();
     let committed_sn = SequenceNo::new(state.sn().value());
+    let latest_said = EventSaid::new(state.latest_said().clone().into_static());
+    let validated_ixn = validate_pending_interaction(
+        verified_kel,
+        &aid,
+        committed_sn,
+        &latest_said,
+        pending_interaction,
+    )?;
     let active_generation = count_rotations_up_to(verified_kel, committed_sn)?;
     let rotation_ledger = RotationLedger::from_parts(
         RotationPhase::Idle {
@@ -62,10 +101,11 @@ pub(super) fn rehydrate_idle(
     Ok(ControllerLedger {
         aid,
         delegator,
-        latest_said: EventSaid::new(state.latest_said().clone().into_static()),
+        latest_said,
         last_est_said: EventSaid::new(state.last_establishment().said.clone().into_static()),
         rotation_ledger,
         pending_rotation: None,
+        pending_interaction: validated_ixn,
         last_promoted,
     })
 }
@@ -124,6 +164,7 @@ pub(super) fn rehydrate_prepared(
         last_est_said,
         rotation_ledger,
         pending_rotation: Some(pending),
+        pending_interaction: None,
         last_promoted,
     })
 }

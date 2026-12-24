@@ -1037,9 +1037,10 @@ async fn h3_quorum_key_states_verifies_bare_witnessed_kels_and_refuses_conflicts
     ));
 
     let mut quorum = WitnessQuorumKeyStates::new(vec![member_w1, member_w2], two);
-    let Outcome::Completed(snapshot) = run_service(&mut quorum, req.clone()).await else {
+    let Outcome::Completed(resolved) = run_service(&mut quorum, req.clone()).await else {
         return Err("expected freshest quorum key state".into());
     };
+    let snapshot = resolved.snapshot;
     assert_eq!(snapshot.view().sn().value(), 1);
     assert_eq!(snapshot.view().keys(), &[k1.verifying]);
 
@@ -1194,7 +1195,7 @@ async fn m2_quorum_pools_bare_toad_two_receipts_and_ignores_byzantine_receipts()
     );
     // Both forged w3 and 128-copy bloated w4 receipts are dropped; honest w1 + w2 pool their
     // individual receipts to satisfy toad = 2 and return k0 cleanly!
-    let Outcome::Completed(snapshot) = run_service(
+    let Outcome::Completed(resolved) = run_service(
         &mut quorum,
         ResolveControllerKeyState {
             controller: subject,
@@ -1204,6 +1205,7 @@ async fn m2_quorum_pools_bare_toad_two_receipts_and_ignores_byzantine_receipts()
     else {
         return Err("expected pooled toad=2 quorum despite Byzantine w3 and w4".into());
     };
+    let snapshot = resolved.snapshot;
     assert_eq!(snapshot.view().sn().value(), 0);
     assert_eq!(snapshot.view().keys(), &[k0.verifying]);
 

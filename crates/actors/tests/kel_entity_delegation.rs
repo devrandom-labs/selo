@@ -794,3 +794,84 @@ fn replaying_a_delegated_log_keeps_its_delegator() -> TestOutcome {
     assert_eq!(delegator_of(&reopened), Some(delegation.delegator.clone()));
     Ok(())
 }
+
+#[test]
+fn sealed_delegated_rotation_supersedes_earlier_sealed_delegated_rotation_and_outranks_replay()
+-> TestOutcome {
+    // Rule B1: later delegating event supersedes earlier delegating event.
+    let Delegated {
+        mut delegation,
+        delegate,
+        mut log,
+        dip,
+        ..
+    } = delegated()?;
+    let incumbent_drt = delegation.drt(&delegate, &dip, 1, &delegation.keys[2])?;
+    let incumbent_frame = signed_frame(&incumbent_drt, &delegation.keys[1], &[])?;
+    delegation.seal(&incumbent_drt, &delegate, 1)?;
+    log.submit_delegated(&incumbent_frame, delegation.anchor_for(&incumbent_frame)?)?;
+
+    let challenger_drt = delegation.drt(&delegate, &dip, 1, &delegation.keys[0])?;
+    let challenger_frame = signed_frame(&challenger_drt, &delegation.keys[1], &[])?;
+    delegation.seal(&challenger_drt, &delegate, 1)?;
+
+    let verifier = selo_verify::Verifier::new(selo_verify::VerificationPolicy::standard());
+    let incumbent_parsed = verifier.parse_event_frame(incumbent_frame.shared().clone())?;
+    let contest_anchor = delegation.delegator_log.state.anchor_for_contest(
+        &pre_verified(&challenger_frame, Some(&delegation.delegator))?,
+        Some(incumbent_parsed.event()),
+    )?;
+    let decided = log.submit_delegated(&challenger_frame, contest_anchor)?;
+    assert_eq!(
+        decided,
+        vec![KelLedgerEvent::EventSuperseded(SupersededKelTransition {
+            from_sn: SequenceNo::new(1),
+            replacement: committed_record(&challenger_drt, 1, &challenger_frame),
+        })]
+    );
+
+    // Rule B2: same delegating event sealing [incumbent, challenger] -> later seal supersedes
+    // and replaying the earlier-indexed seal returns RecoveryOutranked (Yields).
+    let Delegated {
+        mut delegation,
+        delegate,
+        mut log,
+        dip,
+        ..
+    } = delegated()?;
+    let inc = delegation.drt(&delegate, &dip, 1, &delegation.keys[2])?;
+    let inc_frame = signed_frame(&inc, &delegation.keys[1], &[])?;
+    let chal = delegation.drt(&delegate, &dip, 1, &delegation.keys[0])?;
+    let chal_frame = signed_frame(&chal, &delegation.keys[1], &[])?;
+    delegation.anchor(vec![
+        event_seal(&inc, &delegate, 1),
+        event_seal(&chal, &delegate, 1),
+    ])?;
+    log.submit_delegated(&inc_frame, delegation.anchor_for(&inc_frame)?)?;
+
+    let inc_parsed = verifier.parse_event_frame(inc_frame.shared().clone())?;
+    let b2_anchor = delegation.delegator_log.state.anchor_for_contest(
+        &pre_verified(&chal_frame, Some(&delegation.delegator))?,
+        Some(inc_parsed.event()),
+    )?;
+    let b2_decided = log.submit_delegated(&chal_frame, b2_anchor)?;
+    assert_eq!(
+        b2_decided,
+        vec![KelLedgerEvent::EventSuperseded(SupersededKelTransition {
+            from_sn: SequenceNo::new(1),
+            replacement: committed_record(&chal, 1, &chal_frame),
+        })]
+    );
+
+    let chal_parsed = verifier.parse_event_frame(chal_frame.shared().clone())?;
+    let replay_anchor = delegation.delegator_log.state.anchor_for_contest(
+        &pre_verified(&inc_frame, Some(&delegation.delegator))?,
+        Some(chal_parsed.event()),
+    )?;
+    let outranked = log.submit_delegated(&inc_frame, replay_anchor);
+    assert!(
+        matches!(outranked, Err(KelRejection::RecoveryOutranked { sn, .. }) if sn == SequenceNo::new(1)),
+        "expected RecoveryOutranked for Rule B2 superseded drt, got {outranked:?}"
+    );
+    Ok(())
+}

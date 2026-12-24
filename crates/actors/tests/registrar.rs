@@ -37,15 +37,15 @@ use mnesis_store::Store;
 use selo_actors::{
     BadaDirectoryEntity, DirectoryEntryLimit, HANDLE_CLAIM_ROUTE, HandleEntity,
     HostedDirectoryAllowlists, KelCborCodec, ReadTrustedSenders, RegistrarBackend,
-    RegistrarIngress, RegistrarWorker, ResolveControllerKeyState, StoreFault,
-    canonical_handle_claim_payload,
+    RegistrarIngress, RegistrarWorker, ResolveControllerKeyState, ResolvedControllerState,
+    StoreFault, canonical_handle_claim_payload,
 };
 use selo_bombay::{
-    BadaRevisionReceipt, DeviceDirectoryPublication, HandleClaim, HandleClaimReceipt,
-    HandleResolution, NormalizedHandle, REGISTRAR_PROTOCOL, RegistrarRefusal,
-    TRUSTED_MAILBOX_SENDER_ROLE,
+    BadaRevisionReceipt, DEVICE_DIRECTORY_ROLE, DeviceDirectoryPublication, DeviceStanding,
+    DeviceStandingQuery, HandleClaim, HandleClaimReceipt, HandleResolution, NormalizedHandle,
+    REGISTRAR_PROTOCOL, RegistrarRefusal, TRUSTED_MAILBOX_SENDER_ROLE,
 };
-use selo_core::{CesrFrame, ControllerAid, SenderAid, SequenceNo};
+use selo_core::{CesrFrame, ControllerAid, DeviceNodeAid, SenderAid, SequenceNo};
 use selo_verify::{VerificationPolicy, Verifier};
 use tokio::time::timeout;
 
@@ -124,7 +124,7 @@ impl Service<ResolveControllerKeyState, StoreFault> for LiveKeyStates {
         operation: ResolveControllerKeyState,
     ) -> Outcome<ResolveControllerKeyState, StoreFault> {
         match service.actor.get(operation.controller.clone()).await {
-            Ok(Some(snapshot)) => Outcome::Completed(snapshot),
+            Ok(Some(snapshot)) => Outcome::Completed(ResolvedControllerState::clean(snapshot)),
             Ok(None) => Outcome::Rejected {
                 operation,
                 reason: StoreFault::new(io::Error::other("unknown controller key state")),
@@ -162,14 +162,14 @@ impl RunningRegistrar {
                 .actor(AggregateHosting::new(BadaDirectoryEntity).family(dir_family))
                 .actor(KeyStateDirectory::default())
                 .actor_with(move |ctx| {
-                    let backend = RegistrarBackend {
-                        handles: ctx.entities::<HandleEntity, _>(),
-                        directories: ctx.entities::<BadaDirectoryEntity, _>(),
-                        key_states: LiveKeyStates {
+                    let backend = RegistrarBackend::new(
+                        ctx.entities::<HandleEntity, _>(),
+                        ctx.entities::<BadaDirectoryEntity, _>(),
+                        LiveKeyStates {
                             actor: ctx.actor::<KeyStateDirectory, _>(),
                         },
                         entry_limit,
-                    };
+                    );
                     RegistrarWorker::new(capacity)
                         .stop_on_shutdown()
                         .with_interpreter(move || backend.clone())
@@ -183,7 +183,8 @@ impl RunningRegistrar {
 
         let ingress = app.actor::<RegistrarIngress, _>();
         let key_states = app.actor::<KeyStateDirectory, _>();
-        let allowlists = HostedDirectoryAllowlists::new(app.entities::<BadaDirectoryEntity, _>());
+        let allowlists =
+            HostedDirectoryAllowlists::new(app.entities_read_only::<BadaDirectoryEntity, _>());
         Ok(Self {
             ingress,
             key_states,
@@ -216,6 +217,10 @@ fn registrar_protocol_and_read_only_mutability_match_spec() {
         <RegistrarIngress as bombay::remote::RemoteActor>::operation_mutability(
             "resolve_trusted_senders"
         ),
+        Some(OperationMutability::ReadOnly)
+    );
+    assert_eq!(
+        <RegistrarIngress as bombay::remote::RemoteActor>::operation_mutability("device_standing"),
         Some(OperationMutability::ReadOnly)
     );
     assert_eq!(
@@ -474,6 +479,59 @@ async fn publish_directory_updates_hosted_allowlists_and_enforces_bada_monotonic
     assert_eq!(
         within(registrar.ingress.resolve_trusted_senders(alice.aid.clone())).await??,
         Ok(Vec::new())
+    );
+
+    registrar.shutdown().await
+}
+
+#[tokio::test]
+async fn device_standing_tracks_bada_add_and_cut_via_read_only_query() -> TestOutcome {
+    let registrar = RunningRegistrar::start().await?;
+    let alice = RootController::incept(55)?;
+    let device_owner = RootController::incept(65)?;
+    within(
+        registrar
+            .key_states
+            .put(alice.aid.clone(), alice.key_state()?),
+    )
+    .await??;
+
+    let device = DeviceNodeAid::new(device_owner.identifier())?;
+    let standing_query = DeviceStandingQuery {
+        controller: alice.aid.clone(),
+        device: device.clone(),
+    };
+    assert_eq!(
+        within(registrar.ingress.device_standing(standing_query.clone())).await??,
+        Ok(DeviceStanding::Unlisted)
+    );
+    let add_dev = alice.replies(ADD, DEVICE_DIRECTORY_ROLE, device.as_identifier(), 1)?;
+    within(
+        registrar
+            .ingress
+            .publish_directory(DeviceDirectoryPublication {
+                controller: alice.aid.clone(),
+                root_signed_reply: add_dev,
+            }),
+    )
+    .await???;
+    assert_eq!(
+        within(registrar.ingress.device_standing(standing_query.clone())).await??,
+        Ok(DeviceStanding::Listed)
+    );
+    let cut_dev = alice.replies(CUT, DEVICE_DIRECTORY_ROLE, device.as_identifier(), 2)?;
+    within(
+        registrar
+            .ingress
+            .publish_directory(DeviceDirectoryPublication {
+                controller: alice.aid.clone(),
+                root_signed_reply: cut_dev,
+            }),
+    )
+    .await???;
+    assert_eq!(
+        within(registrar.ingress.device_standing(standing_query)).await??,
+        Ok(DeviceStanding::Withdrawn)
     );
 
     registrar.shutdown().await

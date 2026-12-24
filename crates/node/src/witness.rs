@@ -2,6 +2,7 @@
 //! [`selo_actors::WitnessQueryWorker`], [`selo_actors::WitnessIngress`], causal
 //! [`EscrowDrainer`], and pure-Bombay periodic TTL sweeping ([`EscrowSweepActor`]).
 
+use std::future::{Future, ready};
 use std::num::{NonZeroU32, NonZeroU64};
 use std::time::Duration;
 
@@ -314,6 +315,25 @@ pub type NodeWitnessService<Logs, Signer, Receipts, Escrow, Announcer> =
 /// and post-receipt topic announcement.
 pub type FjallWitnessService<Logs, Signer, Announcer> =
     NodeWitnessService<Logs, Signer, FjallReceiptStore, FjallEscrowStore, Announcer>;
+
+/// Local-only receipt announcer used when a node runs without a mesh topic publisher.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct LocalSilentReceiptAnnouncer;
+
+impl Service<AnnounceWitnessReceipt, StoreFault> for LocalSilentReceiptAnnouncer {
+    type Runner = Self;
+
+    fn prepare(&mut self) -> Self {
+        *self
+    }
+
+    fn run(
+        _announcer: Self,
+        _operation: AnnounceWitnessReceipt,
+    ) -> impl Future<Output = Outcome<AnnounceWitnessReceipt, StoreFault>> + Send + 'static {
+        ready(Outcome::Completed(()))
+    }
+}
 
 /// Compose the witness commit -> sign -> keep/park -> publish -> causal-escrow-wake pipeline
 /// on top of any durable [`HostedKelLogs`], receipt store, and escrow store.

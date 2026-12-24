@@ -42,12 +42,13 @@ mnesis-postgres = "0.8.0"
 sqlx = { version = "0.9.1", default-features = false, features = ["runtime-tokio", "postgres", "tls-rustls-ring-native-roots"] }
 
 # Actor & mTLS Zenoh mesh runtime (AGPL-3.0-only)
-bombay = { package = "bombay-rs", version = "0.20.0" }
+bombay = { package = "bombay-rs", version = "0.22.0" }
 
 # Core utilities
 base64 = { version = "0.22.1", default-features = false, features = ["alloc"] }
 bytes = { version = "1.12", default-features = false }
 ciborium = { version = "0.2.2", default-features = false }
+clap = { version = "4.5", features = ["env"] }
 getrandom = "0.4"
 serde = { version = "1", default-features = false, features = ["derive", "alloc"] }
 serde_bytes = { version = "0.11.19", default-features = false, features = ["alloc"] }

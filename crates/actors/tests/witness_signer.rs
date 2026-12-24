@@ -496,7 +496,7 @@ const fn signature_invalid(reason: &WitnessSigningRefusal) -> bool {
 
 #[tokio::test]
 async fn custody_that_fails_refuses_the_receipt_of_a_named_witness() -> TestOutcome {
-    let refusal = refusal_of_named_witness(ScriptedSigning::Fails).await?;
+    let refusal = Box::pin(refusal_of_named_witness(ScriptedSigning::Fails)).await?;
 
     assert!(
         custody_unavailable(&refusal.reason),
@@ -509,7 +509,7 @@ async fn custody_that_fails_refuses_the_receipt_of_a_named_witness() -> TestOutc
 
 #[tokio::test]
 async fn custody_that_fails_refuses_the_receipt_of_an_unnamed_witness() -> TestOutcome {
-    let refusal = refusal_of_unnamed_witness(ScriptedSigning::Fails).await?;
+    let refusal = Box::pin(refusal_of_unnamed_witness(ScriptedSigning::Fails)).await?;
 
     assert!(
         custody_unavailable(&refusal.reason),
@@ -521,7 +521,10 @@ async fn custody_that_fails_refuses_the_receipt_of_an_unnamed_witness() -> TestO
 
 #[tokio::test]
 async fn indexed_signature_by_another_key_never_leaves_the_signer() -> TestOutcome {
-    let refusal = refusal_of_named_witness(ScriptedSigning::SignsWithAnotherKey).await?;
+    let refusal = Box::pin(refusal_of_named_witness(
+        ScriptedSigning::SignsWithAnotherKey,
+    ))
+    .await?;
 
     assert!(
         signature_invalid(&refusal.reason),
@@ -533,7 +536,10 @@ async fn indexed_signature_by_another_key_never_leaves_the_signer() -> TestOutco
 
 #[tokio::test]
 async fn unindexed_signature_by_another_key_never_leaves_the_signer() -> TestOutcome {
-    let refusal = refusal_of_unnamed_witness(ScriptedSigning::SignsWithAnotherKey).await?;
+    let refusal = Box::pin(refusal_of_unnamed_witness(
+        ScriptedSigning::SignsWithAnotherKey,
+    ))
+    .await?;
 
     assert!(
         signature_invalid(&refusal.reason),
@@ -545,7 +551,10 @@ async fn unindexed_signature_by_another_key_never_leaves_the_signer() -> TestOut
 
 #[tokio::test]
 async fn signature_at_another_place_than_the_witnesss_never_leaves_the_signer() -> TestOutcome {
-    let refusal = refusal_of_named_witness(ScriptedSigning::SignsAtTheNextPlace).await?;
+    let refusal = Box::pin(refusal_of_named_witness(
+        ScriptedSigning::SignsAtTheNextPlace,
+    ))
+    .await?;
 
     assert!(
         matches!(
