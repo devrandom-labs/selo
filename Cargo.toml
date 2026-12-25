@@ -4,6 +4,7 @@ resolver = "3"
 members = [
     "crates/verify",
     "crates/core",
+    "crates/schemas",
     "crates/bombay",
     "crates/actors",
     "crates/store-conformance",
@@ -26,20 +27,20 @@ repository = "https://github.com/devrandom-labs/selo"
 
 [workspace.dependencies]
 # Pure sans-IO CESR & KERI foundation (MIT OR Apache-2.0)
-cesr = { package = "cesr-rs", version = "0.13.0", default-features = false }
-cesr-stream = { version = "0.8.0", default-features = false }
-keri-events = { version = "0.7.0", default-features = false }
-keri-codec = { version = "0.11.0", default-features = false }
-keri = { package = "keri-rs", version = "0.2.0", default-features = false }
+cesr = { package = "cesr-rs", version = "0.14.0", default-features = false }
+cesr-stream = { version = "0.9.0", default-features = false }
+keri-events = { version = "0.8.0", default-features = false }
+keri-codec = { version = "0.12.0", default-features = false }
+keri = { package = "keri-rs", version = "0.3.0", default-features = false }
 
 # Event-sourcing & storage (MIT OR Apache-2.0)
-mnesis = { version = "0.8.0", default-features = false, features = ["std"] }
-mnesis-store = { version = "0.8.0", default-features = false, features = ["std"] }
-mnesis-inmemory = "0.8.0"
-mnesis-fjall = "0.8.0"
+mnesis = { version = "0.8.1", default-features = false, features = ["std"] }
+mnesis-store = { version = "0.8.1", default-features = false, features = ["std"] }
+mnesis-inmemory = "0.8.1"
+mnesis-fjall = "0.8.1"
 fjall = { version = "3.1", features = ["bytes_1"] }
 tempfile = "3"
-mnesis-postgres = "0.8.0"
+mnesis-postgres = "0.8.1"
 sqlx = { version = "0.9.1", default-features = false, features = ["runtime-tokio", "postgres", "tls-rustls-ring-native-roots"] }
 
 # Actor & mTLS Zenoh mesh runtime (AGPL-3.0-only)
@@ -65,6 +66,7 @@ bolero = "0.13.4"
 # Internal workspace crates
 selo-verify = { version = "0.1.0", path = "crates/verify", default-features = false }
 selo-core = { version = "0.1.0", path = "crates/core", default-features = false }
+selo-schemas = { version = "0.1.0", path = "crates/schemas", default-features = false }
 selo-bombay = { version = "0.1.0", path = "crates/bombay" }
 selo-actors = { version = "0.1.0", path = "crates/actors" }
 selo-store-conformance = { version = "0.1.0", path = "crates/store-conformance" }
@@ -105,4 +107,34 @@ opt-level = 3
 opt-level = 3
 
 [profile.dev.package.blake2]
+opt-level = 3
+
+[profile.dev.package.blake3]
+opt-level = 3
+
+[profile.dev.package.curve25519-dalek]
+opt-level = 3
+
+[profile.dev.package.ed25519-dalek]
+opt-level = 3
+
+[profile.dev.package.k256]
+opt-level = 3
+
+[profile.dev.package.libcrux-intrinsics]
+opt-level = 3
+
+[profile.dev.package.libcrux-ml-dsa]
+opt-level = 3
+
+[profile.dev.package.libcrux-sha3]
+opt-level = 3
+
+[profile.dev.package.ml-kem]
+opt-level = 3
+
+[profile.dev.package.p256]
+opt-level = 3
+
+[profile.dev.package.sha2]
 opt-level = 3

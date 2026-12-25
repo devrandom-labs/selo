@@ -10,7 +10,7 @@ use std::num::NonZeroU32;
 use bytes::{Bytes, BytesMut};
 use cesr::core::counter::CounterCodeV1;
 use cesr::core::matter::builder::MatterBuilder;
-use cesr::core::matter::code::{DigestCode, NumberCode};
+use cesr::core::matter::code::{DigestCode, MatterCode};
 use cesr::crypto::digest;
 use cesr_stream::encode::EncodeCount;
 use cesr_stream::group::{ControllerIdxSigs, TransIdxSigGroups};
@@ -144,8 +144,8 @@ impl RootController {
     pub(crate) fn signs(&self, body: &[u8]) -> Result<CesrFrame, FixtureError> {
         let signature = self.establishment.key.sign_indexed(body, 0)?;
         let sequence = MatterBuilder::new()
-            .with_code(NumberCode::Short)
-            .with_raw(self.establishment.sn.to_be_bytes().to_vec())?
+            .with_code(MatterCode::Salt128)
+            .with_raw(u128::from(self.establishment.sn).to_be_bytes().to_vec())?
             .build()?;
         let group = TransIdxSigGroups::from_groups(&[(
             MatterBuilder::new().from_qualified_base64(self.prefix()?.to_qb64b())?,

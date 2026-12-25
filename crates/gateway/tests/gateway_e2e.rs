@@ -33,7 +33,7 @@ use bombay::prelude::App;
 use bytes::{Bytes, BytesMut};
 use cesr::core::counter::CounterCodeV1;
 use cesr::core::matter::builder::MatterBuilder;
-use cesr::core::matter::code::{DigestCode, NoncerCode, NumberCode, SignatureCode, VerKeyCode};
+use cesr::core::matter::code::{DigestCode, MatterCode, NoncerCode, SignatureCode, VerKeyCode};
 use cesr::core::primitives::{Noncer, Number};
 use cesr::crypto::{digest, verify as verify_cesr_sig};
 use cesr_stream::encode::EncodeCount as _;
@@ -236,8 +236,8 @@ fn signed_device_role_publication(
     let body = render(size, &said).into_bytes();
     let signature = controller_custody.sign_indexed(&body, 0, None)?;
     let sequence = MatterBuilder::new()
-        .with_code(NumberCode::Short)
-        .with_raw(establishment_sn.to_be_bytes().to_vec())?
+        .with_code(MatterCode::Salt128)
+        .with_raw(u128::from(establishment_sn).to_be_bytes().to_vec())?
         .build()?;
     let group = TransIdxSigGroups::from_groups(&[(
         MatterBuilder::new().from_qualified_base64(controller.to_qb64().as_bytes())?,

@@ -32,7 +32,7 @@ use bombay::ports::identity::{
 use bytes::{Bytes, BytesMut};
 use cesr::core::counter::CounterCodeV1;
 use cesr::core::matter::builder::MatterBuilder;
-use cesr::core::matter::code::{DigestCode, NumberCode};
+use cesr::core::matter::code::{DigestCode, MatterCode};
 use cesr::crypto::digest;
 use cesr_stream::encode::EncodeCount;
 use cesr_stream::group::{ControllerIdxSigs, TransIdxSigGroups};
@@ -573,8 +573,8 @@ fn signed_handle_claim(
     let body = said_reply(selo_actors::HANDLE_CLAIM_ROUTE, &payload, 1)?;
     let signature = user_custody.sign_indexed(&body, 0, None)?;
     let sequence = MatterBuilder::new()
-        .with_code(NumberCode::Short)
-        .with_raw(0u16.to_be_bytes().to_vec())?
+        .with_code(MatterCode::Salt128)
+        .with_raw(0u128.to_be_bytes().to_vec())?
         .build()?;
     let group = TransIdxSigGroups::from_groups(&[(
         MatterBuilder::new().from_qualified_base64(controller_aid.to_qb64().as_bytes())?,

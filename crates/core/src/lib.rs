@@ -13,12 +13,16 @@ extern crate std;
 mod controller;
 mod custody;
 mod delegation_chain;
+mod did_webs;
+mod dossier;
 mod envelope_context;
 mod error;
 mod event_framing;
 mod frame;
 mod identifiers;
+mod ipex;
 mod key_algorithm;
+mod multisig;
 mod pre_verified;
 mod recovery;
 mod relay_crypto;
@@ -29,6 +33,7 @@ mod secret_seed;
 mod software_custody;
 mod software_key_pair;
 mod sole_signer;
+mod tel;
 mod xwing_keyring;
 mod xwing_keys;
 
@@ -53,6 +58,11 @@ pub use custody::{
     StageRotationOrder, StagedAbandonTarget, StagedKeyMaterial,
 };
 pub use delegation_chain::{DelegationChainRoleError, VerifiedDelegationChain};
+pub use did_webs::{
+    DerivedDidWebsArtifacts, DidDocumentMetadata, DidServiceEndpoint, DidWebsDeriveError,
+    derive_did_webs_artifacts,
+};
+pub use dossier::{DossierBuildError, DossierBuilder, StagedDossierAnchor};
 pub use envelope_context::{EnvelopeContext, PushTeaserContext};
 pub use error::{
     ControllerError, CustodyError, FrameValidationError, RecoveryError, RelayCryptoError,
@@ -65,20 +75,33 @@ pub use identifiers::{
     CommandSaid, ControllerAid, DelEvidenceSaid, DeviceNodeAid, EnvelopeSaid, EventSaid,
     InfraNodeAid, RoleIdentifierError, SenderAid, SequenceNo, SequenceOverflowError,
 };
+pub use ipex::{
+    AcdcBuilder, AcdcDisclosure, BlindableRegistryInceptionBuilder, BlindedStateUpdateBuilder,
+    BoundStateUpdateBuilder, EdgeOperator, EdgeRule, IpexExchangeMachine, IpexMachineError,
+    IpexRoute, IssueBuilder, OutboundApplyDraft, OutboundGrantDraft, OutboundOfferDraft,
+    RegistryInceptionBuilder, RevokeBuilder, SectionDisclosure, SerializedAcdc,
+    SerializedBlindableEvent, StartedIpexExchange, ThresholdCodec, validate_ipex_route_transition,
+};
 pub use keri::{PathConvention, SaltyStretcher, StretchedKey};
 pub use key_algorithm::{KeyAlgorithm, KeyTransferability};
+pub use multisig::{
+    MultisigCoSignNotice, MultisigCoordinator, MultisigError, MultisigInceptionSpec,
+    MultisigParticipant, MultisigProgress, MultisigRotationSpec,
+};
 pub use pre_verified::{PreVerifiedEvent, PreVerifiedEventError};
 pub use recovery::{
-    Argon2Params, DEFAULT_ARGON2_ITERATIONS, DEFAULT_ARGON2_MEMORY_KIB, DEFAULT_ARGON2_PARALLELISM,
-    MAX_ARGON2_ITERATIONS, MAX_ARGON2_MEMORY_KIB, MAX_ARGON2_PARALLELISM,
-    MAX_ARGON2_WORK_FACTOR_KIB_ITERS, MAX_CARD_INPUT_BYTES, MAX_RECOVERY_KIT_WIRE_BYTES,
-    MAX_RECOVERY_PASSPHRASE_BYTES, MIN_ARGON2_ITERATIONS, MIN_ARGON2_MEMORY_KIB,
-    MIN_ARGON2_PARALLELISM, MIN_RECOVERY_PASSPHRASE_BYTES, OpenedRecoveryKit, RECOVERY_CARD_HRP,
-    RECOVERY_CARD_VERSION_V1, RECOVERY_CIPHERTEXT_BYTES, RECOVERY_KEY_COMMITMENT_BYTES,
-    RECOVERY_KIT_VERSION_V1, RECOVERY_NONCE_BYTES, RECOVERY_SALT_BYTES, RECOVERY_SECRET_KEY_BYTES,
-    RECOVERY_SECRET_KEY_HRP, RECOVERY_SECRET_KEY_VERSION_V1, RECOVERY_SEED_BYTES,
-    RECOVERY_TAG_BYTES, RecoveryCard, RecoveryKit, RecoveryPassphrase, RecoverySecretKey,
-    open_recovery_kit, seal_recovery_kit,
+    Argon2Params, BrowserRecoveryRoute, DEFAULT_ARGON2_ITERATIONS, DEFAULT_ARGON2_MEMORY_KIB,
+    DEFAULT_ARGON2_PARALLELISM, MAX_ARGON2_ITERATIONS, MAX_ARGON2_MEMORY_KIB,
+    MAX_ARGON2_PARALLELISM, MAX_ARGON2_WORK_FACTOR_KIB_ITERS, MAX_CARD_INPUT_BYTES,
+    MAX_RECOVERY_KIT_WIRE_BYTES, MAX_RECOVERY_PASSPHRASE_BYTES, MIN_ARGON2_ITERATIONS,
+    MIN_ARGON2_MEMORY_KIB, MIN_ARGON2_PARALLELISM, MIN_RECOVERY_PASSPHRASE_BYTES,
+    NonPrfFallbackPreference, OpenedRecoveryKit, PRF_RECOVERY_KIT_VERSION_V1, PrfAvailability,
+    PrfOutput, PrfRecoveryKit, RECOVERY_CARD_HRP, RECOVERY_CARD_VERSION_V1,
+    RECOVERY_CIPHERTEXT_BYTES, RECOVERY_KEY_COMMITMENT_BYTES, RECOVERY_KIT_VERSION_V1,
+    RECOVERY_NONCE_BYTES, RECOVERY_SALT_BYTES, RECOVERY_SECRET_KEY_BYTES, RECOVERY_SECRET_KEY_HRP,
+    RECOVERY_SECRET_KEY_VERSION_V1, RECOVERY_SEED_BYTES, RECOVERY_TAG_BYTES, RecoveryCard,
+    RecoveryKit, RecoveryPassphrase, RecoverySecretKey, open_prf_recovery_kit, open_recovery_kit,
+    passkey_prf_input, seal_prf_recovery_kit, seal_recovery_kit, select_browser_recovery_route,
 };
 pub use relay_crypto::{
     OpenedPushTeaser, OpenedRelayEnvelope, SenderAuthority, SenderSigningSlot,
@@ -98,6 +121,10 @@ pub use secrecy::{ExposeSecret, SecretBox};
 pub use secret_seed::SecretSeed;
 pub use software_custody::{SoftwareCustody, SoftwareCustodyCheckpoint};
 pub use software_key_pair::SoftwareKeyPair;
+pub use tel::{
+    BlindableTelBatchItem, StagedBlindableTelBatch, StagedV1TelEvent, stage_blindable_tel_batch,
+    stage_v1_tel_event,
+};
 pub use xwing_keyring::{
     DecryptionKeySlot, RetirePreviousOutcome, XWingEncryptionKeyring, XWingKeySlot,
 };

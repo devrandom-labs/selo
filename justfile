@@ -4,8 +4,8 @@
 local-gate:
     bash architecture/step.sh
     cargo fmt --all -- --check
-    cargo check --locked -p selo-verify -p selo-core --no-default-features
-    cargo build --locked -p selo-verify -p selo-core --no-default-features --target wasm32-unknown-unknown
+    cargo check --locked -p selo-verify -p selo-core -p selo-schemas --no-default-features
+    cargo build --locked -p selo-verify -p selo-core -p selo-schemas --no-default-features --target wasm32-unknown-unknown
     cargo test --locked --workspace --all-targets
     cargo test --locked -p selo-node --features postgres --test postgres_store_conformance
     cargo clippy --locked --workspace --all-targets --all-features -- -D warnings

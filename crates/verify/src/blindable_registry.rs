@@ -10,10 +10,11 @@ use alloc::boxed::Box;
 
 use keri::BlindableRegistryState;
 use keri_codec::Deserialize;
-use keri_events::{BlindableTelEvent, Identifier, KeriEvent, Seal};
+use keri_events::{BlindableTelEvent, Identifier, KeriEvent};
 
 use crate::VerificationPolicy;
 use crate::error::VerifyError;
+use crate::event_coordinate::EventCoordinate;
 use crate::kel::{VerifiedEvent, VerifiedKel};
 use crate::stream_bounds::check_body_size;
 
@@ -27,25 +28,16 @@ fn parse_registry_event(
 }
 
 /// The first event of `issuer` that seals `event`'s `(registry, sn, SAID)`.
-fn sealing_event<'k>(
+pub(crate) fn sealing_event<'k>(
     issuer: &'k VerifiedKel,
     event: &BlindableTelEvent<'_>,
 ) -> Option<&'k KeriEvent<'static>> {
+    let registry = Identifier::SelfAddressing(event.registry().clone());
+    let sealed = EventCoordinate::from_seal(&registry, event.sn(), event.said());
     issuer
-        .events()
-        .iter()
+        .active_anchor_event_index(&sealed)
+        .and_then(|index| issuer.events().get(index))
         .map(VerifiedEvent::event)
-        .find(|accepted| {
-            accepted.anchors().iter().any(|seal| {
-                matches!(
-                    seal,
-                    Seal::Event { i: Identifier::SelfAddressing(registry), s, d }
-                        if registry == event.registry()
-                            && s.value() == event.sn().value()
-                            && d == event.said()
-                )
-            })
-        })
 }
 
 pub(crate) fn incept(

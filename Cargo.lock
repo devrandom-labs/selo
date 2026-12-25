@@ -555,13 +555,13 @@ dependencies = [
  "bombay-zenoh",
  "bombay-zenoh-config",
  "bytes",
- "cesr-rs",
+ "cesr-rs 0.13.0",
  "ciborium",
  "futures-util",
  "getrandom 0.4.3",
  "http-body",
  "json-event-parser",
- "keri-events",
+ "keri-events 0.7.0",
  "libc",
  "loom",
  "mnesis",
@@ -901,6 +901,23 @@ version = "0.13.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "6018de1a568134f7aa2c829add63b0c814a837ec9bc8fdcd16d671f9737f061f"
 dependencies = [
+ "base64 0.22.1",
+ "ed25519-dalek",
+ "k256",
+ "num-traits",
+ "p256",
+ "rand_core 0.6.4",
+ "strum",
+ "thiserror",
+ "zeroize",
+]
+
+[[package]]
+name = "cesr-rs"
+version = "0.14.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "4a02e368a069ee88345368b1f161197a5bc22f7c519205c8ccae716cd2794a27"
+dependencies = [
  "argon2",
  "base64 0.22.1",
  "blake2",
@@ -925,12 +942,12 @@ dependencies = [
 
 [[package]]
 name = "cesr-stream"
-version = "0.8.0"
+version = "0.9.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "3e916c91bae490de75d02b55acf5327af89a278823b680cb911ff5828c3b5a9a"
+checksum = "c0bff668b5d27ba6b2c3fbd2c8044106d11e0f2802550b3298e16434634672a2"
 dependencies = [
  "bytes",
- "cesr-rs",
+ "cesr-rs 0.14.0",
  "thiserror",
 ]
 
@@ -2828,15 +2845,16 @@ dependencies = [
 
 [[package]]
 name = "keri-codec"
-version = "0.11.0"
+version = "0.12.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "502563c7efc35e859c5b3ee3f1ec0646b2bb3dd2771385c3488a9d67eeae6609"
+checksum = "05e543b6c6129a306af3f454f48b1c85dc9ea13099abfe46c8dfbfa4f23305c6"
 dependencies = [
  "bytes",
- "cesr-rs",
+ "cesr-rs 0.14.0",
  "cesr-stream",
  "jsonschema",
- "keri-events",
+ "keri-events 0.8.0",
+ "serde",
  "serde_json",
  "smallvec",
  "thiserror",
@@ -2848,19 +2866,29 @@ version = "0.7.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "036b7f34b25f59bcfa3ba99177cb9323318f87ba24d60932d586beac607941df"
 dependencies = [
- "cesr-rs",
+ "cesr-rs 0.13.0",
+ "thiserror",
+]
+
+[[package]]
+name = "keri-events"
+version = "0.8.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "3fa8479a7d6f8a74521db9e9a1cccbe517b5000c2f8bd57f6e735515a7a9a33a"
+dependencies = [
+ "cesr-rs 0.14.0",
  "thiserror",
 ]
 
 [[package]]
 name = "keri-rs"
-version = "0.2.0"
+version = "0.3.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "10df91fe32e9a262539216f1845a85570875a635293b2077087153d53807e3cd"
+checksum = "5e50fba96df2d0aa0e8cb1e08d2886d82a2c97766b64f51cd045f802e5934e85"
 dependencies = [
- "cesr-rs",
+ "cesr-rs 0.14.0",
  "keri-codec",
- "keri-events",
+ "keri-events 0.8.0",
  "thiserror",
 ]
 
@@ -3171,9 +3199,9 @@ dependencies = [
 
 [[package]]
 name = "mnesis"
-version = "0.8.0"
+version = "0.8.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "9874683874a06ae44620ee790a0f930bfc5736d070fcda35efab02badb38e6d1"
+checksum = "219a0febfc11f4ae09a507812d26de10e0d0abea619dd2b7ed77c76b7875a263"
 dependencies = [
  "arrayvec",
  "mnesis-macros",
@@ -3182,9 +3210,9 @@ dependencies = [
 
 [[package]]
 name = "mnesis-fjall"
-version = "0.8.0"
+version = "0.8.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "a42afae9ba00e076132a94d3574a0d1f4cce888d426033d1a0c896da967d6a36"
+checksum = "88f2eba1eab3aca88d24fd347d970422eb5f84c0106c2567ee9549eaa9b93b7c"
 dependencies = [
  "aligned-vec",
  "arrayvec",
@@ -3200,9 +3228,9 @@ dependencies = [
 
 [[package]]
 name = "mnesis-inmemory"
-version = "0.8.0"
+version = "0.8.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "dbf887041443174cb0825944d9579bb42469966f68a20994cbf0c2d428235426"
+checksum = "1d3a4ad51250552085f524004cfa09f9bb6b582833dbd63323ad032d38c64f74"
 dependencies = [
  "bytes",
  "futures",
@@ -3215,9 +3243,9 @@ dependencies = [
 
 [[package]]
 name = "mnesis-macros"
-version = "0.8.0"
+version = "0.8.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "e18be97272ae1e8d69cfb50ee10caf734202fc8189188674e6fe0672058b851e"
+checksum = "49337abf7dd2fca430f4e47ff8b8d6de7691600487357e51ed7117ef8545f9c8"
 dependencies = [
  "proc-macro2",
  "quote",
@@ -3226,9 +3254,9 @@ dependencies = [
 
 [[package]]
 name = "mnesis-postgres"
-version = "0.8.0"
+version = "0.8.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "50374667c31d673a4e3bab7044cf3ff5fe0a5043dc7a31531e543e17a3daf35b"
+checksum = "ab6b39e54466a458810243d7bca03497fb868b41831040ad79353d00c99f1bbd"
 dependencies = [
  "bytes",
  "futures",
@@ -3242,9 +3270,9 @@ dependencies = [
 
 [[package]]
 name = "mnesis-store"
-version = "0.8.0"
+version = "0.8.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "39bd0ede5efbddd87f3a7dbcbfaa3dcad5e45399b5bde0158c8dfe5daec359ee"
+checksum = "12754a2e55453761d57518682b4a434a9ab6906f0d77b0900c724f777e4aa82d"
 dependencies = [
  "aligned-vec",
  "arrayvec",
@@ -3260,9 +3288,9 @@ dependencies = [
 
 [[package]]
 name = "mnesis-wake"
-version = "0.8.0"
+version = "0.8.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "defc2dfcb39a2bd2eb8da8c96ebdd7e137f61310247f76814f368e65709adb43"
+checksum = "5bc86e0b157d9a853163f3a68f1c281138a98f1ae16e57560ab1d9a61462343f"
 dependencies = [
  "foldhash 0.2.0",
  "mnesis-store",
@@ -4310,11 +4338,11 @@ version = "0.1.0"
 dependencies = [
  "bombay-rs",
  "bytes",
- "cesr-rs",
+ "cesr-rs 0.14.0",
  "cesr-stream",
  "ciborium",
  "keri-codec",
- "keri-events",
+ "keri-events 0.8.0",
  "keri-rs",
  "mnesis",
  "mnesis-inmemory",
@@ -4335,9 +4363,9 @@ version = "0.1.0"
 dependencies = [
  "bombay-rs",
  "bytes",
- "cesr-rs",
+ "cesr-rs 0.14.0",
  "ciborium",
- "keri-events",
+ "keri-events 0.8.0",
  "keri-rs",
  "p256",
  "selo-core",
@@ -4358,7 +4386,7 @@ dependencies = [
  "bech32",
  "blake3",
  "bytes",
- "cesr-rs",
+ "cesr-rs 0.14.0",
  "cesr-stream",
  "ciborium",
  "ed25519-dalek",
@@ -4366,7 +4394,7 @@ dependencies = [
  "hmac 0.13.0",
  "hpke",
  "keri-codec",
- "keri-events",
+ "keri-events 0.8.0",
  "keri-rs",
  "p256",
  "proptest",
@@ -4390,12 +4418,12 @@ dependencies = [
  "base64 0.22.1",
  "bombay-rs",
  "bytes",
- "cesr-rs",
+ "cesr-rs 0.14.0",
  "cesr-stream",
  "getrandom 0.4.3",
  "hmac 0.12.1",
  "keri-codec",
- "keri-events",
+ "keri-events 0.8.0",
  "keri-rs",
  "p256",
  "selo-actors",
@@ -4423,14 +4451,14 @@ dependencies = [
  "base64 0.22.1",
  "bombay-rs",
  "bytes",
- "cesr-rs",
+ "cesr-rs 0.14.0",
  "cesr-stream",
  "ciborium",
  "clap",
  "fjall",
  "futures-util",
  "hex",
- "keri-events",
+ "keri-events 0.8.0",
  "keri-rs",
  "mnesis",
  "mnesis-fjall",
@@ -4457,8 +4485,8 @@ version = "0.1.0"
 dependencies = [
  "bombay-rs",
  "bytes",
- "cesr-rs",
- "keri-events",
+ "cesr-rs 0.14.0",
+ "keri-events 0.8.0",
  "keri-rs",
  "p256",
  "selo-actors",
@@ -4471,6 +4499,18 @@ dependencies = [
  "tempfile",
  "thiserror",
  "tokio",
+]
+
+[[package]]
+name = "selo-schemas"
+version = "0.1.0"
+dependencies = [
+ "cesr-rs 0.14.0",
+ "keri-codec",
+ "keri-events 0.8.0",
+ "selo-verify",
+ "serde_json",
+ "thiserror",
 ]
 
 [[package]]
@@ -4494,10 +4534,10 @@ name = "selo-verify"
 version = "0.1.0"
 dependencies = [
  "bytes",
- "cesr-rs",
+ "cesr-rs 0.14.0",
  "cesr-stream",
  "keri-codec",
- "keri-events",
+ "keri-events 0.8.0",
  "keri-rs",
  "proptest",
  "serde_json",

@@ -99,7 +99,8 @@ pub(crate) fn cmp_identifier(lhs: &Identifier<'_>, rhs: &Identifier<'_>) -> Orde
     }
 }
 
-fn cmp_said(lhs: &Said<'_>, rhs: &Said<'_>) -> Ordering {
+/// Zero-allocation deterministic comparison for SAIDs, consistent with `Eq`.
+pub(crate) fn cmp_said(lhs: &Said<'_>, rhs: &Said<'_>) -> Ordering {
     lhs.as_matter()
         .code()
         .as_str()

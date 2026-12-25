@@ -250,6 +250,16 @@ impl VerifiedKel {
         self.anchor_index.get(coord).copied()
     }
 
+    /// The next coordinate this log seals for the identifier of `head` at a sequence number
+    /// above it, whatever its SAID. Seals of superseded events do not count.
+    pub(crate) fn sealed_after(&self, head: &EventCoordinate) -> Option<&EventCoordinate> {
+        self.anchor_index
+            .range(head..)
+            .map(|(sealed, _index)| sealed)
+            .take_while(|sealed| sealed.aid() == head.aid())
+            .find(|sealed| sealed.sn().value() > head.sn().value())
+    }
+
     /// Compute the $O(1)$ rewound snapshot immediately before `target_sn` for recovery
     /// validation (`target_sn >= last_est_sn`).
     pub(crate) fn rewind_snapshot_before(&self, target_sn: u128) -> Option<KeyStateSnapshot> {

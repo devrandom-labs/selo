@@ -51,7 +51,7 @@ use bombay::remote::{
 use bytes::{Bytes, BytesMut};
 use cesr::core::counter::CounterCodeV1;
 use cesr::core::matter::builder::MatterBuilder;
-use cesr::core::matter::code::{DigestCode, NumberCode};
+use cesr::core::matter::code::{DigestCode, MatterCode};
 use cesr::crypto::digest;
 use cesr_stream::encode::EncodeCount as _;
 use cesr_stream::group::{ControllerIdxSigs, TransIdxSigGroups};
@@ -718,8 +718,8 @@ fn build_signed_reply(
     let body = render(size, &said).into_bytes();
     let signature = controller_custody.sign_indexed(&body, 0, None)?;
     let sequence = MatterBuilder::new()
-        .with_code(NumberCode::Short)
-        .with_raw(establishment_sn.to_be_bytes().to_vec())?
+        .with_code(MatterCode::Salt128)
+        .with_raw(u128::from(establishment_sn).to_be_bytes().to_vec())?
         .build()?;
     let group = TransIdxSigGroups::from_groups(&[(
         MatterBuilder::new().from_qualified_base64(controller.to_qb64().as_bytes())?,

@@ -39,6 +39,7 @@ exceptions = [
     { crate = "bombay-macros", allow = ["AGPL-3.0-only"] },
     { crate = "selo-verify", allow = ["AGPL-3.0-only"] },
     { crate = "selo-core", allow = ["AGPL-3.0-only"] },
+    { crate = "selo-schemas", allow = ["AGPL-3.0-only"] },
     { crate = "selo-bombay", allow = ["AGPL-3.0-only"] },
     { crate = "selo-actors", allow = ["AGPL-3.0-only"] },
     { crate = "selo-store-conformance", allow = ["AGPL-3.0-only"] },

@@ -75,6 +75,7 @@
           fileset = pkgs.lib.fileset.difference (pkgs.lib.fileset.unions [
             (craneLib.fileset.commonCargoSources ./.)
             ./architecture/layer-isolation.sh
+            ./crates/schemas/schemas
             ./crates/verify/tests/corpus
             ./crates/core/tests/corpus
             ./.cargo/mutants.toml
@@ -211,7 +212,7 @@
               inherit cargoArtifacts;
               pnameSuffix = "-nostd";
               doInstallCargoArtifacts = false;
-              buildPhaseCargoCommand = "cargo check --locked -p selo-verify -p selo-core --no-default-features";
+              buildPhaseCargoCommand = "cargo check --locked -p selo-verify -p selo-core -p selo-schemas --no-default-features";
             }
           );
           selo-wasm32 = craneLib.mkCargoDerivation (
@@ -220,7 +221,7 @@
               cargoArtifacts = null;
               pnameSuffix = "-wasm32";
               doInstallCargoArtifacts = false;
-              buildPhaseCargoCommand = "cargo build --locked -p selo-verify -p selo-core --no-default-features --target wasm32-unknown-unknown";
+              buildPhaseCargoCommand = "cargo build --locked -p selo-verify -p selo-core -p selo-schemas --no-default-features --target wasm32-unknown-unknown";
             }
           );
           selo-layer-isolation = craneLib.mkCargoDerivation (

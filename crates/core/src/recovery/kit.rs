@@ -248,7 +248,7 @@ pub(super) fn validate_salt_and_nonce(
     Ok(())
 }
 
-fn validate_kit_random_fields(
+pub(super) fn validate_kit_random_fields(
     salt: &[u8; RECOVERY_SALT_BYTES],
     nonce: &[u8; RECOVERY_NONCE_BYTES],
     key_commitment: &[u8; RECOVERY_KEY_COMMITMENT_BYTES],
@@ -261,7 +261,7 @@ fn validate_kit_random_fields(
     Ok(())
 }
 
-fn parse_transferable_aid_bytes(bytes: &[u8]) -> Result<ControllerAid, RecoveryError> {
+pub(super) fn parse_transferable_aid_bytes(bytes: &[u8]) -> Result<ControllerAid, RecoveryError> {
     let Ok(text) = core::str::from_utf8(bytes) else {
         return Err(RecoveryError::MalformedKitWire);
     };
@@ -272,7 +272,9 @@ fn parse_transferable_aid_bytes(bytes: &[u8]) -> Result<ControllerAid, RecoveryE
     Ok(aid)
 }
 
-fn parse_blake3_512_commitment_bytes(bytes: &[u8]) -> Result<Digest<'static>, RecoveryError> {
+pub(super) fn parse_blake3_512_commitment_bytes(
+    bytes: &[u8],
+) -> Result<Digest<'static>, RecoveryError> {
     let Ok(text) = core::str::from_utf8(bytes) else {
         return Err(RecoveryError::MalformedKitWire);
     };
@@ -285,16 +287,16 @@ fn parse_blake3_512_commitment_bytes(bytes: &[u8]) -> Result<Digest<'static>, Re
     Err(RecoveryError::MalformedKitWire)
 }
 
-struct WireSliceReader<'a> {
+pub(super) struct WireSliceReader<'a> {
     rest: &'a [u8],
 }
 
 impl<'a> WireSliceReader<'a> {
-    const fn new(bytes: &'a [u8]) -> Self {
+    pub(super) const fn new(bytes: &'a [u8]) -> Self {
         Self { rest: bytes }
     }
 
-    const fn is_empty(&self) -> bool {
+    pub(super) const fn is_empty(&self) -> bool {
         self.rest.is_empty()
     }
 
@@ -306,7 +308,7 @@ impl<'a> WireSliceReader<'a> {
         Ok(head)
     }
 
-    fn read_u8(&mut self) -> Result<u8, RecoveryError> {
+    pub(super) fn read_u8(&mut self) -> Result<u8, RecoveryError> {
         let slice = self.read_slice(1)?;
         Ok(slice[0])
     }
@@ -321,7 +323,7 @@ impl<'a> WireSliceReader<'a> {
         Ok(u32::from_be_bytes(bytes))
     }
 
-    fn read_array<const N: usize>(&mut self) -> Result<[u8; N], RecoveryError> {
+    pub(super) fn read_array<const N: usize>(&mut self) -> Result<[u8; N], RecoveryError> {
         let slice = self.read_slice(N)?;
         let Ok(arr) = slice.try_into() else {
             return Err(RecoveryError::MalformedKitWire);
@@ -329,7 +331,7 @@ impl<'a> WireSliceReader<'a> {
         Ok(arr)
     }
 
-    fn read_u16_prefixed(&mut self) -> Result<&'a [u8], RecoveryError> {
+    pub(super) fn read_u16_prefixed(&mut self) -> Result<&'a [u8], RecoveryError> {
         let len = usize::from(self.read_u16_be()?);
         self.read_slice(len)
     }

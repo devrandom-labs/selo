@@ -10,23 +10,39 @@ extern crate alloc;
 #[cfg(feature = "std")]
 extern crate std;
 
+pub mod authorization_chain;
 mod blindable_registry;
+mod blinded_opening;
+pub mod caveat;
+#[cfg(kani)]
+mod caveat_kani;
 mod contest;
+mod credential_graph;
 mod credential_registry;
 pub mod delegation;
 mod delegation_chain;
+mod designated_aliases_rules;
+mod did_document;
+mod did_verification_method;
+pub mod did_webs;
+pub mod dossier;
 pub mod envelope;
 pub mod error;
 mod event_authentication;
 mod event_coordinate;
 mod governing_witnesses;
 pub mod kel;
+mod kel_bundle;
 mod kel_stream;
+mod known_schemas;
 mod prior_state;
+mod qualified_text;
 pub mod receipt;
 mod routed;
 mod signature_budget;
 mod stream_bounds;
+mod tel_ledger;
+mod trusted_roots;
 
 use alloc::boxed::Box;
 
@@ -39,18 +55,50 @@ use keri::{
 };
 use keri_codec::{CesrFrameLimits, JsonLimits, MostCompactForm, ParsedCesrFrame};
 
+pub use authorization_chain::{
+    AcdcVerifyError, AuthorizationPresentation, CustomSchemaPolicy, MAX_EDGES_PER_ACDC,
+    VerifiedAuthorizationChain,
+};
+pub use caveat::{
+    AttenuationViolation, AudienceScope, AudienceSet, AuthorizationQuery, CaveatCore,
+    CaveatDecodeError, CaveatDenial, CaveatSet, CeilingSet, CeilingSpend, MAX_CAVEAT_AUDIENCES,
+    MAX_CAVEAT_CEILINGS, MAX_CAVEAT_PREFIXES, NumericCeiling, OpBitmask, PrefixRelation, PrefixSet,
+    ResourcePrefix, ResourceScope, verify_edge_attenuation,
+};
 pub use contest::RecoveryVerdict;
 pub use delegation_chain::VerifiedDelegationChain;
+pub use designated_aliases_rules::{
+    AlteredDesignatedAliasesRules, DesignatedAliasesClause, DesignatedAliasesRules,
+};
+pub use did_verification_method::{VerificationMethodError, render_verification_methods};
+pub use did_webs::{
+    DidLifecycleStatus, DidWebsPathPolicy, DidWebsUri, DidWebsVerifyError, VerifiedDidWebsBundle,
+};
+pub use dossier::{
+    DossierDerivative, DossierHorizon, DossierOutcome, DossierPresentation, DossierVerifyError,
+    EvidentumFreshnessRule, IndeterminateReason, VerifiedDossier,
+};
 pub use envelope::VerifiedEnvelope;
-pub use error::{RequestFramingError, VerifyError, WitnessCoupleError};
+pub use error::{BlindedOpeningError, RequestFramingError, VerifyError, WitnessCoupleError};
 pub use event_coordinate::EventCoordinate;
 pub use kel::{VerifiedEvent, VerifiedKel};
+pub use keri::UtcTimestamp;
+pub use keri_codec::EdgeOperator;
+pub use known_schemas::{
+    AUTHORITY_SCHEMA_SAIDS, DESIGNATED_ALIASES_PRIVATE_SCHEMA_SAID,
+    DESIGNATED_ALIASES_PUBLIC_SCHEMA_SAID, GLEIF_ECR_AUTH_SCHEMA_SAID, GLEIF_ECR_SCHEMA_SAID,
+    GLEIF_IXBRL_ATTESTATION_SCHEMA_SAID, GLEIF_LEGAL_ENTITY_SCHEMA_SAID,
+    GLEIF_OOR_AUTH_SCHEMA_SAID, GLEIF_OOR_SCHEMA_SAID, GLEIF_QVI_SCHEMA_SAID,
+    SELO_CAPABILITY_GRANT_SCHEMA_SAID, SELO_IDP_BRIDGE_ATTESTATION_SCHEMA_SAID,
+    SELO_OAUTH_CLIENT_SCHEMA_SAID, SELO_ORG_ROLE_SCHEMA_SAID, SELO_ORGANIZATION_SCHEMA_SAID,
+};
 pub use prior_state::{ControllerAuthenticatedFrame, SameSnFrameVerdict, ServedFrameSlot};
 pub use receipt::{VerifiedReceipt, WitnessReceiptSet};
 pub use routed::{
     EndpointRoleAuthorization, EndpointRoleClaim, EndpointRoleStanding, ReplyEvidence,
     TimelinessEvidence,
 };
+pub use trusted_roots::{GLEIF_EXTERNAL_ROOT_AID, GLEIF_INTERNAL_ROOT_AID, TrustedRootSet};
 
 /// Maximum bounded signed KERI frame size (`1 MiB`) enforced at untrusted wire boundaries.
 pub const MAX_WIRE_FRAME_BYTES: usize = 1_048_576;
@@ -106,6 +154,13 @@ impl VerificationPolicy {
             max_delegation_depth: DEFAULT_MAX_DELEGATION_DEPTH,
             max_signature_verifications: DEFAULT_MAX_SIGNATURE_VERIFICATIONS,
         }
+    }
+
+    /// Policy for the GLEIF vLEI ecosystem: every event needs at least three witnesses, and a
+    /// delegation chain may be eight identifiers deep.
+    #[must_use]
+    pub const fn gleif_vlei() -> Self {
+        Self::standard().min_witnesses(3).max_delegation_depth(8)
     }
 
     /// Configured CESR framing and canonical JSON work limits for one frame.
@@ -632,6 +687,78 @@ impl Verifier {
         signed_envelope: &[u8],
     ) -> Result<VerifiedEnvelope, VerifyError> {
         envelope::verify_signed_message_against_kel(self.policy, kel, signed_envelope)
+    }
+
+    /// Verify that `presentation` proves authority resting on its trusted roots at
+    /// `eval_unix_s`, under one signature budget for the whole presentation.
+    ///
+    /// Every authority edge is followed to a credential whose issuer is trusted, every
+    /// credential on the way must narrow the caveats above it, and none may be revoked in the
+    /// registry events presented. A registry update about one of them that its issuer's log
+    /// seals but the presentation leaves out is refused; that the logs themselves are current
+    /// is the caller's to establish.
+    ///
+    /// The result says whose authority the presented credential rests on, not that it suffices
+    /// for a request: see [`VerifiedAuthorizationChain`].
+    ///
+    /// # Errors
+    /// Returns [`AcdcVerifyError`] naming the first check that failed.
+    pub fn verify_authorization_chain(
+        &self,
+        presentation: &AuthorizationPresentation<'_>,
+        eval_unix_s: u64,
+    ) -> Result<VerifiedAuthorizationChain, AcdcVerifyError> {
+        authorization_chain::verify(self.policy, presentation, eval_unix_s)
+    }
+
+    /// Verify a `ToIP` dossier and all the evidence it gathers as of `horizon`, under one
+    /// signature budget for the whole presentation.
+    ///
+    /// The datetimes compared with `horizon` are the ones the issuers declared; a key event
+    /// log proves their order, not their truth. As with
+    /// [`Self::verify_authorization_chain`], the key event logs are taken to be current. A
+    /// derivative `exn` may use any route; application profiles say which ones they accept.
+    ///
+    /// # Errors
+    /// Returns [`DossierVerifyError`] if any part is invalid. Evidence that is merely absent,
+    /// such as a registry update an issuer's log seals but the presentation leaves out, gives [`DossierOutcome::Indeterminate`].
+    pub fn verify_dossier(
+        &self,
+        presentation: &DossierPresentation<'_>,
+        horizon: DossierHorizon,
+    ) -> Result<DossierOutcome, DossierVerifyError> {
+        dossier::verify(self.policy, presentation, horizon)
+    }
+
+    /// Verify `did_json_bytes`, a DID document or a resolution result around one, against the
+    /// key events, registry events and designated aliases credentials in `keri_cesr_frames`.
+    ///
+    /// `delegator_kel` is the verified log of the AID's delegator, if it has one. The
+    /// document's `controller`, if stated, must be the DID itself, and its `alsoKnownAs` may
+    /// name only designated aliases.
+    ///
+    /// Of `didDocumentMetadata`, the members `deactivated`, `versionId`, `equivalentId`,
+    /// `canonicalId` and `keriThreshold` are checked where present. Any other metadata member,
+    /// and the document's `service`, is **unverified**: the web origin can write what it likes
+    /// there, so a relying party must not take it for a statement of the controller.
+    ///
+    /// # Errors
+    /// Returns [`DidWebsVerifyError`] if the frames do not verify, belong to another AID, or
+    /// hold no standing credential listing `did_uri`, or if the document contradicts the log.
+    pub fn verify_did_webs_bundle(
+        &self,
+        did_uri: &DidWebsUri,
+        did_json_bytes: &[u8],
+        keri_cesr_frames: &[&[u8]],
+        delegator_kel: Option<&VerifiedKel>,
+    ) -> Result<VerifiedDidWebsBundle, DidWebsVerifyError> {
+        did_webs::verify(
+            self.policy,
+            did_uri,
+            did_json_bytes,
+            keri_cesr_frames,
+            delegator_kel,
+        )
     }
 }
 

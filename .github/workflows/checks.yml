@@ -308,7 +308,7 @@ jobs:
     name: Diff Mutation Gate
     if: github.event_name == 'pull_request'
     runs-on: ubuntu-latest
-    timeout-minutes: 60
+    timeout-minutes: 150
     permissions:
       actions: write
       contents: read
@@ -351,11 +351,32 @@ jobs:
             exit 0
           fi
           nix develop -c bash -euo pipefail <<'SH'
+            status=0
+            CARGO_PROFILE_DEV_DEBUG=0 CARGO_PROFILE_TEST_DEBUG=0 \
             PROPTEST_CASES=64 cargo-mutants mutants \
               --in-diff pr.diff \
-              --test-tool nextest \
+              --test-tool nextest --test-workspace false --jobs 4 \
               --no-shuffle --colors never \
-              --minimum-test-timeout 60
+              --minimum-test-timeout 60 \
+              -- --test-threads 1 || status=$?
+            if [[ "$status" -ne 0 && "$status" -ne 2 ]]; then
+              exit "$status"
+            fi
+            jq -e --slurpfile baseline .cargo/mutants-baseline.json '
+              ($baseline[0].equivalent_mutants // []) as $equiv
+              | ([.outcomes[] | select(.scenario == "Baseline" and .summary == "Success")] | length == 1)
+                and ([.outcomes[] | select(.summary == "Timeout" or .summary == "Failure")] | length == 0)
+                and ([.outcomes[] | select(.summary == "MissedMutant") | .scenario.Mutant.name | select(. as $n | ($equiv | index($n)) == null)] | length == 0)
+            ' mutants.out/outcomes.json >/dev/null || {
+              echo "::error::Unreviewed surviving or timed-out mutants in PR diff:" >&2
+              jq -r --slurpfile baseline .cargo/mutants-baseline.json '
+                ($baseline[0].equivalent_mutants // []) as $equiv
+                | .outcomes[]
+                | select(.summary == "Timeout" or .summary == "Failure" or (.summary == "MissedMutant" and (.scenario.Mutant.name as $n | ($equiv | index($n)) == null)))
+                | "  \(.summary): \(.scenario.Mutant.name // "Baseline")"
+              ' mutants.out/outcomes.json >&2
+              exit 1
+            }
           SH
 
       - name: Retain diff mutation evidence

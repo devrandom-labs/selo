@@ -18,6 +18,7 @@ mod kit;
 mod kit_cipher;
 mod opened_kit;
 mod passphrase;
+mod prf;
 mod secret_key;
 
 use aes_gcm::Aes256Gcm;
@@ -32,6 +33,11 @@ pub use kit::RecoveryKit;
 pub use kit_cipher::{open_recovery_kit, seal_recovery_kit};
 pub use opened_kit::OpenedRecoveryKit;
 pub use passphrase::RecoveryPassphrase;
+pub use prf::{
+    BrowserRecoveryRoute, NonPrfFallbackPreference, PRF_RECOVERY_KIT_VERSION_V1, PrfAvailability,
+    PrfOutput, PrfRecoveryKit, open_prf_recovery_kit, passkey_prf_input, seal_prf_recovery_kit,
+    select_browser_recovery_route,
+};
 pub use secret_key::RecoverySecretKey;
 
 /// Wire format version for Tier 2 [`RecoveryKit`] artifacts.

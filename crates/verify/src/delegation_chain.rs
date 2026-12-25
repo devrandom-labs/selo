@@ -80,7 +80,7 @@ const fn refused(reason: DelegationError) -> VerifyError {
 
 /// The event of `delegator` that anchors the latest delegated establishment event of
 /// `subject`, once `delegator` is the identifier `subject` names and allows delegation.
-fn anchor_of<'a>(
+pub(crate) fn anchor_of<'a>(
     subject: &VerifiedKel,
     delegator: &'a VerifiedKel,
 ) -> Result<&'a VerifiedEvent, VerifyError> {

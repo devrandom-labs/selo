@@ -291,9 +291,9 @@ dependencies = [
 
 [[package]]
 name = "cesr-rs"
-version = "0.13.0"
+version = "0.14.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "6018de1a568134f7aa2c829add63b0c814a837ec9bc8fdcd16d671f9737f061f"
+checksum = "4a02e368a069ee88345368b1f161197a5bc22f7c519205c8ccae716cd2794a27"
 dependencies = [
  "argon2",
  "base64",
@@ -319,9 +319,9 @@ dependencies = [
 
 [[package]]
 name = "cesr-stream"
-version = "0.8.0"
+version = "0.9.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "3e916c91bae490de75d02b55acf5327af89a278823b680cb911ff5828c3b5a9a"
+checksum = "c0bff668b5d27ba6b2c3fbd2c8044106d11e0f2802550b3298e16434634672a2"
 dependencies = [
  "bytes",
  "cesr-rs",
@@ -1013,23 +1013,25 @@ dependencies = [
 
 [[package]]
 name = "keri-codec"
-version = "0.11.0"
+version = "0.12.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "502563c7efc35e859c5b3ee3f1ec0646b2bb3dd2771385c3488a9d67eeae6609"
+checksum = "05e543b6c6129a306af3f454f48b1c85dc9ea13099abfe46c8dfbfa4f23305c6"
 dependencies = [
  "bytes",
  "cesr-rs",
  "cesr-stream",
  "keri-events",
+ "serde",
+ "serde_json",
  "smallvec",
  "thiserror",
 ]
 
 [[package]]
 name = "keri-events"
-version = "0.7.0"
+version = "0.8.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "036b7f34b25f59bcfa3ba99177cb9323318f87ba24d60932d586beac607941df"
+checksum = "3fa8479a7d6f8a74521db9e9a1cccbe517b5000c2f8bd57f6e735515a7a9a33a"
 dependencies = [
  "cesr-rs",
  "thiserror",
@@ -1037,9 +1039,9 @@ dependencies = [
 
 [[package]]
 name = "keri-rs"
-version = "0.2.0"
+version = "0.3.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "10df91fe32e9a262539216f1845a85570875a635293b2077087153d53807e3cd"
+checksum = "5e50fba96df2d0aa0e8cb1e08d2886d82a2c97766b64f51cd045f802e5934e85"
 dependencies = [
  "cesr-rs",
  "keri-codec",
