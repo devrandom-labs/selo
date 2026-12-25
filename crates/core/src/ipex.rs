@@ -776,9 +776,7 @@ mod kani_proofs {
             Err(IpexMachineError::InvalidTransition) => TransitionVerdict::InvalidTransition,
             Err(_) => TransitionVerdict::UnexpectedVariant,
         };
-        if verdict != TransitionVerdict::UnexpectedVariant {
-            core::mem::forget(outcome);
-        }
+        core::mem::forget(outcome);
         verdict
     }
 
@@ -790,10 +788,7 @@ mod kani_proofs {
             IpexRoute::Spurn
         };
         let next = any_ipex_route();
-        assert_eq!(
-            judge_transition(Some(terminal), next),
-            TransitionVerdict::Closed
-        );
+        assert!(judge_transition(Some(terminal), next) == TransitionVerdict::Closed);
     }
 
     #[kani::proof]
@@ -802,9 +797,9 @@ mod kani_proofs {
         let verdict = judge_transition(None, next);
         let legal_opener = matches!(next, IpexRoute::Apply | IpexRoute::Offer | IpexRoute::Grant);
         if legal_opener {
-            assert_eq!(verdict, TransitionVerdict::Accepted);
+            assert!(verdict == TransitionVerdict::Accepted);
         } else {
-            assert_eq!(verdict, TransitionVerdict::InvalidTransition);
+            assert!(verdict == TransitionVerdict::InvalidTransition);
         }
     }
 
@@ -828,6 +823,6 @@ mod kani_proofs {
         } else {
             TransitionVerdict::InvalidTransition
         };
-        assert_eq!(verdict, expected);
+        assert!(verdict == expected);
     }
 }
