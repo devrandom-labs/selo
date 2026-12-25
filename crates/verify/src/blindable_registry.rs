@@ -34,10 +34,7 @@ pub(crate) fn sealing_event<'k>(
 ) -> Option<&'k KeriEvent<'static>> {
     let registry = Identifier::SelfAddressing(event.registry().clone());
     let sealed = EventCoordinate::from_seal(&registry, event.sn(), event.said());
-    issuer
-        .active_anchor_event_index(&sealed)
-        .and_then(|index| issuer.events().get(index))
-        .map(VerifiedEvent::event)
+    issuer.sealing_event(&sealed).map(VerifiedEvent::event)
 }
 
 pub(crate) fn incept(

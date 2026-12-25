@@ -18,11 +18,11 @@ use bombay::remote::{
 };
 use selo_bombay::{
     DelegationAuthority, HIGH_ASSURANCE_MESH_WIRE_LIMITS, InfraTrustStatus, KeyDirectory,
-    KeyLookupError, MeshAuthority, RELAY_WAKE_SIGNAL_TOPIC, ResolvedKeyAuthority,
-    SeloIdentityProvider, SeloMeshConfig, SeloMeshIdentity, SeloTopic, StaticDelegationSource,
-    TopicPublicationGrant, TopicSubscriberStatus, VerifiedKelDirectory, VerifiedWitnessReceipted,
-    WITNESS_RECEIPTED_TOPIC, WitnessNoticeRefusal, WitnessReceipted, bootstrap_infra_node_aid,
-    device_mesh_node, infra_mesh_node,
+    KeyLookupError, MeshAuthority, REGISTRAR_CUT_TOPIC, RELAY_WAKE_SIGNAL_TOPIC,
+    ResolvedKeyAuthority, SeloIdentityProvider, SeloMeshConfig, SeloMeshIdentity, SeloTopic,
+    StaticDelegationSource, TEL_REVOKED_TOPIC, TopicPublicationGrant, TopicSubscriberStatus,
+    VerifiedKelDirectory, VerifiedWitnessReceipted, WITNESS_RECEIPTED_TOPIC, WitnessNoticeRefusal,
+    WitnessReceipted, bootstrap_infra_node_aid, device_mesh_node, infra_mesh_node,
 };
 use selo_core::{
     ControllerAid, DeviceNodeAid, EventSaid, InceptionConfig, InfraNodeAid, KeyAlgorithm,
@@ -311,12 +311,21 @@ fn decide<D: KeyDirectory>(
 fn closed_topic_set_has_canonical_names() -> TestOutcome {
     assert_eq!(WITNESS_RECEIPTED_TOPIC, "selo/witness/receipted");
     assert_eq!(RELAY_WAKE_SIGNAL_TOPIC, "selo/relay/wake");
+    assert_eq!(TEL_REVOKED_TOPIC, "selo/tel/revoked");
+    assert_eq!(REGISTRAR_CUT_TOPIC, "selo/registrar/cut");
     assert_eq!(
         SeloTopic::ALL,
-        [SeloTopic::WitnessReceipted, SeloTopic::RelayWakeSignal]
+        [
+            SeloTopic::WitnessReceipted,
+            SeloTopic::RelayWakeSignal,
+            SeloTopic::TelRevoked,
+            SeloTopic::RegistrarCut,
+        ]
     );
     assert_eq!(SeloTopic::WitnessReceipted.path(), WITNESS_RECEIPTED_TOPIC);
     assert_eq!(SeloTopic::RelayWakeSignal.path(), RELAY_WAKE_SIGNAL_TOPIC);
+    assert_eq!(SeloTopic::TelRevoked.path(), TEL_REVOKED_TOPIC);
+    assert_eq!(SeloTopic::RegistrarCut.path(), REGISTRAR_CUT_TOPIC);
     for topic in SeloTopic::ALL {
         let name = TopicName::try_from(topic)?;
         assert_eq!(name.as_str(), topic.path());
@@ -327,6 +336,8 @@ fn closed_topic_set_has_canonical_names() -> TestOutcome {
         "selo/witness/receipted/extra",
         "selo/relay/wake2",
         "selo/relay",
+        "selo/tel/revoked/extra",
+        "selo/registrar/cut2",
         "events/orders",
         "SELO/RELAY/WAKE",
     ] {
@@ -541,8 +552,9 @@ fn register_controller_and_device(
 fn a_registered_controller_or_device_cannot_read_any_topic() -> TestOutcome {
     let mut directory = verified_directory()?;
     let edge = register_controller_and_device(&mut directory)?;
-    directory.grant_topic_subscriber(SeloTopic::RelayWakeSignal, infra_node(PUSH_SEED)?);
-    directory.grant_topic_subscriber(SeloTopic::WitnessReceipted, infra_node(PUSH_SEED)?);
+    for topic in SeloTopic::ALL {
+        directory.grant_topic_subscriber(topic, infra_node(PUSH_SEED)?);
+    }
     let identity = host_identity(directory)?;
 
     for topic in SeloTopic::ALL {

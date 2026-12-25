@@ -35,16 +35,16 @@ keri = { package = "keri-rs", version = "0.3.0", default-features = false }
 
 # Event-sourcing & storage (MIT OR Apache-2.0)
 mnesis = { version = "0.8.1", default-features = false, features = ["std"] }
-mnesis-store = { version = "0.8.1", default-features = false, features = ["std"] }
-mnesis-inmemory = "0.8.1"
-mnesis-fjall = "0.8.1"
+mnesis-store = { version = "0.8.1", default-features = false, features = ["std", "export"] }
+mnesis-inmemory = { version = "0.8.1", features = ["export"] }
+mnesis-fjall = { version = "0.8.1", features = ["export"] }
 fjall = { version = "3.1", features = ["bytes_1"] }
 tempfile = "3"
-mnesis-postgres = "0.8.1"
+mnesis-postgres = { version = "0.8.1", features = ["export"] }
 sqlx = { version = "0.9.1", default-features = false, features = ["runtime-tokio", "postgres", "tls-rustls-ring-native-roots"] }
 
 # Actor & mTLS Zenoh mesh runtime (AGPL-3.0-only)
-bombay = { package = "bombay-rs", version = "0.22.0" }
+bombay = { package = "bombay-rs", version = "0.24.0" }
 
 # Core utilities
 base64 = { version = "0.22.1", default-features = false, features = ["alloc"] }

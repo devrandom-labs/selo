@@ -5,14 +5,15 @@ use std::future::{Future, ready};
 use std::sync::Arc;
 
 use bombay::actors::external::{Outcome, Service};
-use cesr::crypto::verify;
-use selo_bombay::{SeloIdentityError, bootstrap_infra_node_aid};
+use selo_bombay::{SeloIdentityError, bootstrap_witness_infra_aid};
 use selo_core::{InfraNodeAid, Signer, SoftwareKeyPair};
 
-use super::receipt_frame::{WitnessEndorsement, receipt_frame};
-use super::{SignWitnessReceipt, SignedWitnessReceipt, SigningFault, WitnessSigningRefusal};
+use super::receipt_frame::WitnessEndorsement;
+use super::{
+    SignWitnessReceipt, SignedWitnessReceipt, SigningFault, WitnessSigningRefusal, proved_event,
+    signed_receipt, verify_under,
+};
 use crate::kel_commit_gate::CommittedKelProof;
-use crate::kel_entity::parse_key_event;
 
 /// A witness signer over a key custody that signs where the node runs: a software key, a
 /// secure enclave, a local hardware module.
@@ -49,8 +50,14 @@ where
     /// algorithm no witness is named by, and [`SeloIdentityError::SignerFailed`] if the
     /// custody does not answer with its key.
     pub fn new(custody: Custody) -> Result<Self, SeloIdentityError> {
+        let verifying_key =
+            custody
+                .current_verifying_key()
+                .map_err(|source| SeloIdentityError::SignerFailed {
+                    source: Box::new(source),
+                })?;
         Ok(Self {
-            witness: bootstrap_infra_node_aid(&custody)?,
+            witness: bootstrap_witness_infra_aid(&verifying_key)?,
             custody: Arc::new(custody),
         })
     }
@@ -65,25 +72,12 @@ where
         &self,
         proof: &CommittedKelProof,
     ) -> Result<SignedWitnessReceipt, WitnessSigningRefusal> {
-        if proof.witness() != &self.witness {
-            return Err(WitnessSigningRefusal::OtherWitness {
-                proved_for: proof.witness().clone(),
-            });
-        }
-        let event =
-            parse_key_event(proof.frame()).map_err(WitnessSigningRefusal::CommittedFrame)?;
+        let event = proved_event(proof, &self.witness)?;
         let endorsement = proof.witness_index().map_or_else(
             || self.unplaced_endorsement(event.body()),
             |place| self.placed_endorsement(event.body(), place),
         )?;
-        let receipt = receipt_frame(proof.coordinate(), &self.witness, &endorsement)
-            .map_err(WitnessSigningRefusal::Framing)?;
-        Ok(SignedWitnessReceipt {
-            coordinate: proof.coordinate().clone(),
-            branch_generation: proof.branch_generation(),
-            observed_log_generation: proof.log_branch_generation(),
-            receipt,
-        })
+        signed_receipt(proof, &self.witness, &endorsement)
     }
 
     /// Sign `event_body` at the witness's `place` in the witness set governing the event.
@@ -102,12 +96,7 @@ where
                 signed: signature.index(),
             });
         }
-        verify(
-            self.witness.as_basic_prefix().as_matter(),
-            event_body,
-            &signature,
-        )
-        .map_err(WitnessSigningRefusal::UnverifiedSignature)?;
+        verify_under(&self.witness, event_body, &signature)?;
         Ok(WitnessEndorsement::Placed(signature))
     }
 
@@ -120,12 +109,7 @@ where
             .custody
             .sign_unindexed(event_body)
             .map_err(|fault| WitnessSigningRefusal::Custody(SigningFault::new(fault)))?;
-        verify(
-            self.witness.as_basic_prefix().as_matter(),
-            event_body,
-            &signature,
-        )
-        .map_err(WitnessSigningRefusal::UnverifiedSignature)?;
+        verify_under(&self.witness, event_body, &signature)?;
         Ok(WitnessEndorsement::Unplaced(signature))
     }
 }

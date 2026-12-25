@@ -14,8 +14,9 @@ use bombay::behavior::{
 };
 use bombay::{Answer, CallReply, MailAddr, MailboxCapacity};
 use selo_bombay::{WitnessAck, WitnessRefusal};
-use selo_core::CesrFrame;
+use selo_core::{CesrFrame, HIGH_ASSURANCE_MAX_FRAME_BYTES};
 
+use crate::kel_entity::parse_key_event;
 use crate::store_instant::StoreInstant;
 use crate::witness_receipting::{
     WitnessKelEvent, WitnessTicket, WitnessedKelEvent, WitnessingUncertainty,
@@ -39,17 +40,27 @@ type Witnessed = Outcome<WitnessKelEvent, WitnessingUncertainty>;
 
 type WitnessEvent = EventLayer<Witnessed, User<MailAddr, WitnessSubmission>>;
 
-/// Numbers submissions, each number once.
+/// Numbers submissions, each number once, and holds the largest event body a number is given to.
 #[derive(Debug)]
 struct TicketSequence {
     next: Option<WitnessTicket>,
+    max_signable_body_bytes: usize,
 }
 
 impl TicketSequence {
     const fn starting_at(first: u64) -> Self {
         Self {
             next: Some(WitnessTicket::new(first)),
+            max_signable_body_bytes: HIGH_ASSURANCE_MAX_FRAME_BYTES,
         }
+    }
+
+    /// Whether the event body signed in `frame` is within the limit.
+    fn admits_body_of(&self, frame: &CesrFrame) -> bool {
+        // The body lies within its frame, so only a frame past the limit has to be parsed.
+        frame.as_bytes().len() <= self.max_signable_body_bytes
+            || parse_key_event(frame)
+                .is_ok_and(|event| event.body().len() <= self.max_signable_body_bytes)
     }
 
     /// The next ticket, or `None` once every number is issued.
@@ -66,10 +77,14 @@ impl TicketSequence {
 /// as `WitnessActor::new(capacity).stop_on_shutdown().with_interpreter(..)` with a factory
 /// of a [`Service`](bombay::actors::external::Service) for [`WitnessKelEvent`].
 ///
-/// A submission past the in-flight limit is answered [`WitnessRefusal::Unavailable`]. An
-/// answer is matched to its submitter by the ticket the operation hands back, so an answer
-/// whose ticket no submission holds reaches nobody. A witness that stops leaves the
-/// submitters it has not answered unanswered; the events it started still settle.
+/// A submission whose signed event body is larger than the key custody signs is answered
+/// [`WitnessRefusal::InvalidEvent`], and one past the in-flight limit
+/// [`WitnessRefusal::Unavailable`]. Only the body counts against the custody's limit: the
+/// signatures attached to it may carry the frame past that limit, up to
+/// [`HIGH_ASSURANCE_MAX_FRAME_BYTES`]. An answer is matched to its submitter by the ticket the
+/// operation hands back, so an answer whose ticket no submission holds reaches nobody. A
+/// witness that stops leaves the submitters it has not answered unanswered; the events it
+/// started still settle.
 #[derive(Debug)]
 pub struct WitnessActor {
     in_flight: MailboxCapacity,
@@ -92,6 +107,29 @@ impl WitnessActor {
         }
     }
 
+    /// This witness told that its key custody signs event bodies of at most
+    /// `max_signable_body_bytes`.
+    ///
+    /// The default is [`HIGH_ASSURANCE_MAX_FRAME_BYTES`], which every admitted frame fits.
+    /// A submission whose body is larger is refused before the log sees it: once committed,
+    /// an event the custody cannot sign would hold its place in the log without a receipt.
+    ///
+    /// The limit is on the signed body alone. A body within it is admitted and receipted even
+    /// when its controller signatures carry the whole frame past it, as one `MlDsa65`
+    /// signature of about 4.4 KiB can, provided the frame stays within
+    /// [`HIGH_ASSURANCE_MAX_FRAME_BYTES`].
+    #[must_use]
+    pub const fn with_max_signable_body_bytes(mut self, max_signable_body_bytes: usize) -> Self {
+        self.tickets.max_signable_body_bytes = max_signable_body_bytes;
+        self
+    }
+
+    /// Largest signed event body this witness admits, which is the largest its key custody signs.
+    #[must_use]
+    pub const fn max_signable_body_bytes(&self) -> usize {
+        self.tickets.max_signable_body_bytes
+    }
+
     /// The operation that witnesses `submission`, or the refusal its submitter is told.
     fn admit(&mut self, submission: WitnessSubmission) -> Result<WitnessKelEvent, Answer> {
         let WitnessSubmission {
@@ -99,6 +137,9 @@ impl WitnessActor {
             received_at,
             reply,
         } = submission;
+        if !self.tickets.admits_body_of(&frame) {
+            return Err(reply.respond(Err(WitnessRefusal::InvalidEvent)));
+        }
         let ticket = (self.awaiting.len() < self.in_flight.get())
             .then(|| self.tickets.issue())
             .flatten();

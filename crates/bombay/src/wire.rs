@@ -23,6 +23,9 @@ pub const MAX_KEL_RANGE_EVENTS: u16 = 64;
 /// Most queued envelopes one mailbox fetch may ask for.
 pub const MAX_MAILBOX_FETCH_ITEMS: u16 = 64;
 
+/// Most registry and credential events one TEL range query may ask for.
+pub const MAX_TEL_RANGE_ITEMS: u16 = 64;
+
 /// A contract value exceeded its wire bound.
 #[derive(Clone, Copy, Debug, Eq, PartialEq, thiserror::Error)]
 pub enum WireBoundError {
@@ -159,6 +162,13 @@ item_limit!(
     /// How many queued envelopes a mailbox fetch asks for (`1..=`[`MAX_MAILBOX_FETCH_ITEMS`]).
     MailboxFetchLimit,
     MAX_MAILBOX_FETCH_ITEMS
+);
+
+item_limit!(
+    /// How many registry and credential events a TEL range query asks for
+    /// (`1..=`[`MAX_TEL_RANGE_ITEMS`]).
+    TelRangeLimit,
+    MAX_TEL_RANGE_ITEMS
 );
 
 /// Position of one queued envelope in a device's mailbox, counted from 1.

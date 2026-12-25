@@ -11,9 +11,15 @@ description = "Portable conformance laws every Selo receipt store, escrow store 
 [dependencies]
 selo-actors = { workspace = true }
 selo-core = { workspace = true, features = ["std"] }
+selo-verify = { workspace = true, features = ["std"] }
 selo-bombay = { workspace = true }
+base64 = { workspace = true, features = ["std"] }
 bombay = { workspace = true, features = ["durable", "remote"] }
 bytes = { workspace = true }
+cesr = { workspace = true, features = ["core", "crypto", "std"] }
+futures-util = "0.3"
+keri-events = { workspace = true, features = ["std"] }
+sha2 = { version = "0.11.3", default-features = false, features = ["zeroize"] }
 thiserror = { workspace = true, features = ["std"] }
 
 [lints]

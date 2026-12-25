@@ -43,7 +43,11 @@ impl EventCoordinate {
         }
     }
 
-    pub(crate) fn from_seal(aid: &Identifier<'_>, sn: Number, said: &Said<'_>) -> Self {
+    /// The coordinate a seal of event `said` at `sn` of `aid` names.
+    ///
+    /// Nothing is checked: the coordinate is only as true as whoever states it.
+    #[must_use]
+    pub fn from_seal(aid: &Identifier<'_>, sn: Number, said: &Said<'_>) -> Self {
         Self {
             aid: aid.clone().into_static(),
             sn,

@@ -30,6 +30,12 @@ pub const DEVICE_MAILBOX_PROTOCOL: &str = "selo.relay";
 /// Protocol name of the watcher ingress actor.
 pub const WATCHER_PROTOCOL: &str = "selo.watcher";
 
+/// Protocol name of the transaction event log registry ingress actor.
+pub const TEL_REGISTRY_PROTOCOL: &str = "selo.tel";
+
+/// Protocol name of the short-lived authorization grant ingress actor.
+pub const OAUTH_GRANT_PROTOCOL: &str = "selo.oauth_grants";
+
 /// Endpoint role in which a controller's root keys list one of its devices in its directory.
 pub const DEVICE_DIRECTORY_ROLE: &str = "selo.device";
 
@@ -396,6 +402,29 @@ impl MailboxEnqueue {
     }
 }
 
+/// What proves the sender of an envelope that reached the mesh through a gateway.
+///
+/// The caller of such an enqueue is the gateway, so the sender is proven by a message it
+/// signed rather than by the call.
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ExternalSenderProof {
+    /// The `exn` message the sender signed over this delivery.
+    pub signed_exn: CesrFrame,
+    /// The sender's key event log, for a sender the relay's directory does not know.
+    pub inline_sender_kel: Option<FrameBatch>,
+}
+
+/// One sealed envelope a gateway offers to a device mailbox for a sender outside the mesh.
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ExternalMailboxEnqueue {
+    /// The envelope and the context its seal is bound to.
+    pub envelope: MailboxEnqueue,
+    /// What proves that `envelope.sender_aid` sent it.
+    pub proof: ExternalSenderProof,
+}
+
 /// Request for the envelopes queued after one mailbox position.
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -586,6 +615,18 @@ pub enum RelayRefusal {
     /// under another's SAID would take that envelope's place.
     #[error("the envelope's SAID is not the digest of its sealed bytes")]
     EnvelopeSaidMismatch,
+    /// The sender's signed `exn` does not verify, or proves a different delivery.
+    #[error("the external sender's proof does not verify for this envelope")]
+    InvalidExternalSenderProof,
+    /// The sender's signed `exn` is dated outside the relay's freshness window.
+    #[error("the external sender's signed message is stale or dated in the future")]
+    StaleOrFutureExternalExn,
+    /// The sender's signed `exn` already delivered another envelope to this device.
+    #[error("the external sender's signed message was already used")]
+    ReplayedExternalExn,
+    /// The relay cannot establish the sender's current keys.
+    #[error("the external sender's key state is unavailable")]
+    SenderKeyStateUnavailable,
     /// The relay hosts no mailbox for the recipient.
     #[error("the recipient has no mailbox on this relay")]
     UnknownRecipient,

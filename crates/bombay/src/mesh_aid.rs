@@ -6,18 +6,20 @@
 //! two share no type, only the canonical qualified Base64 text of an identifier,
 //! so that text is the bridge and each side re-validates it.
 
+use std::sync::Arc;
+
 use bombay::ports::identity::{CallContext, IdentifierError, NodeAid, PrincipalAid};
 use selo_core::{ControllerAid, DeviceNodeAid, InfraNodeAid, RoleIdentifierError};
 
 /// Failure converting an identifier across the mesh boundary.
-#[derive(Debug, thiserror::Error)]
+#[derive(Clone, Debug, Eq, PartialEq, thiserror::Error)]
 pub enum MeshAidError {
     /// Bombay refused the identifier's canonical text.
     #[error("mesh identifier refused: {source}")]
     Mesh {
-        /// Bombay's parse failure.
+        /// Bombay's parse failure, shared because Bombay's error is not itself cloneable.
         #[source]
-        source: IdentifierError,
+        source: Arc<IdentifierError>,
     },
     /// The mesh identifier does not satisfy the Selo role.
     #[error("mesh identifier does not satisfy the role: {source}")]
@@ -45,7 +47,13 @@ pub enum PrincipalRole {
 }
 
 fn mesh_node(qb64: &str) -> Result<NodeAid, MeshAidError> {
-    qb64.parse().map_err(|source| MeshAidError::Mesh { source })
+    qb64.parse().map_err(refused_by_mesh)
+}
+
+fn refused_by_mesh(source: IdentifierError) -> MeshAidError {
+    MeshAidError::Mesh {
+        source: Arc::new(source),
+    }
 }
 
 /// The mesh node an infrastructure identifier addresses.
@@ -69,9 +77,7 @@ pub fn device_mesh_node(aid: &DeviceNodeAid) -> Result<NodeAid, MeshAidError> {
 /// # Errors
 /// Returns [`MeshAidError::Mesh`] if Bombay refuses the identifier.
 pub fn controller_mesh_principal(aid: &ControllerAid) -> Result<PrincipalAid, MeshAidError> {
-    aid.to_qb64()
-        .parse()
-        .map_err(|source| MeshAidError::Mesh { source })
+    aid.to_qb64().parse().map_err(refused_by_mesh)
 }
 
 /// The mesh principal a device acts as when it calls under its own identifier.
@@ -79,9 +85,7 @@ pub fn controller_mesh_principal(aid: &ControllerAid) -> Result<PrincipalAid, Me
 /// # Errors
 /// Returns [`MeshAidError::Mesh`] if Bombay refuses the identifier.
 pub fn device_principal(aid: &DeviceNodeAid) -> Result<PrincipalAid, MeshAidError> {
-    aid.to_qb64()
-        .parse()
-        .map_err(|source| MeshAidError::Mesh { source })
+    aid.to_qb64().parse().map_err(refused_by_mesh)
 }
 
 /// The infrastructure identifier a mesh node carries.

@@ -37,6 +37,12 @@ mod laws {
     selo_store_conformance::relay_queue_laws!(running_table());
 }
 
+mod external_laws {
+    use super::running_table;
+
+    selo_store_conformance::external_relay_queue_laws!(running_table());
+}
+
 #[tokio::test]
 async fn retired_table_refuses_an_enqueue_as_unavailable_and_hands_it_back() -> TestOutcome {
     let mut fixture = running_table().await?;

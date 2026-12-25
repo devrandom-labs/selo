@@ -141,6 +141,18 @@ pub(crate) fn validate_infra_verkey_code(code: VerKeyCode) -> Result<(), SeloIde
     }
 }
 
+/// A witness signs receipts, not mesh proofs, so `ML-DSA-65` names one as well.
+pub(crate) fn validate_witness_verkey_code(code: VerKeyCode) -> Result<(), SeloIdentityError> {
+    if matches!(
+        code,
+        VerKeyCode::Ed25519N | VerKeyCode::ECDSA256r1N | VerKeyCode::MlDsa65N
+    ) {
+        Ok(())
+    } else {
+        Err(SeloIdentityError::UnsupportedInfraKey)
+    }
+}
+
 pub(crate) fn required_signer(
     subject: ProofSubject<'_>,
 ) -> Result<PrincipalAid, SeloIdentityError> {

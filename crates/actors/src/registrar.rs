@@ -29,8 +29,8 @@ use keri::KeyStateSnapshot;
 use mnesis_store::inbox::PolicyInbox;
 use selo_bombay::{
     BadaRevisionReceipt, DeviceDirectoryPublication, DeviceStanding, DeviceStandingQuery,
-    HandleClaim, HandleClaimReceipt, HandleResolution, NormalizedHandle, RegistrarRefusal,
-    VerifiedHandleRecord,
+    HandleClaim, HandleClaimReceipt, HandleResolution, NormalizedHandle, RegistrarCutNotice,
+    RegistrarRefusal, VerifiedHandleRecord,
 };
 use selo_core::{ControllerAid, DeviceNodeAid, SenderAid, SequenceNo};
 use selo_verify::{EndpointRoleStanding, VerificationPolicy, Verifier};
@@ -45,6 +45,7 @@ use crate::device_mailbox::ReadTrustedSenders;
 use crate::handle_entity::{
     ClaimHandleCommand, HandleAggregateId, HandleEntity, HandleRejection, HandleStanding,
 };
+use crate::registrar_cut::{AnnounceRegistrarCut, NoOpCutAnnouncer, RegistrarCutAnnouncer};
 use crate::store_fault::StoreFault;
 use crate::witness_quorum::WitnessTailStatus;
 
@@ -266,8 +267,12 @@ impl OwnedItem for RegistrarOperation {
 
 /// Hosted aggregate backend serving every operation of [`RegistrarIngress`].
 #[derive(Debug)]
-pub struct RegistrarBackend<Store, KeyStates, Revocations = NoOpRevocationSink>
-where
+pub struct RegistrarBackend<
+    Store,
+    KeyStates,
+    Revocations = NoOpRevocationSink,
+    CutAnnouncer = NoOpCutAnnouncer,
+> where
     Store: PolicyInbox + 'static,
 {
     /// Hosted [`HandleEntity`] aggregates.
@@ -280,13 +285,15 @@ where
     pub entry_limit: DirectoryEntryLimit,
     /// Post-commit sink enforcing durable device revocation and mesh eviction (`R2-M1`).
     pub revocations: Revocations,
+    /// Announces device withdrawals once they are recorded.
+    pub cut_announcer: CutAnnouncer,
 }
 
-impl<Store, KeyStates> RegistrarBackend<Store, KeyStates, NoOpRevocationSink>
+impl<Store, KeyStates> RegistrarBackend<Store, KeyStates>
 where
     Store: PolicyInbox + 'static,
 {
-    /// Construct a registrar backend with the default no-op revocation sink.
+    /// Construct a registrar backend with the default no-op revocation sink and announcer.
     #[must_use]
     pub const fn new(
         handles: Entities<HandleEntity, Store, KelCborCodec>,
@@ -300,28 +307,65 @@ where
             key_states,
             entry_limit,
             revocations: NoOpRevocationSink,
+            cut_announcer: NoOpCutAnnouncer,
         }
     }
+}
 
+impl<Store, KeyStates, CutAnnouncer>
+    RegistrarBackend<Store, KeyStates, NoOpRevocationSink, CutAnnouncer>
+where
+    Store: PolicyInbox + 'static,
+{
     /// Attach a durable mesh revocation sink enforced on every device `/end/role/cut`
     /// across `Changed`, `NoOp`, and recovered outcomes (`R2-M1`).
     #[must_use]
-    pub fn with_revocations<R>(self, revocations: R) -> RegistrarBackend<Store, KeyStates, R> {
+    pub fn with_revocations<R>(
+        self,
+        revocations: R,
+    ) -> RegistrarBackend<Store, KeyStates, R, CutAnnouncer> {
         RegistrarBackend {
             handles: self.handles,
             directories: self.directories,
             key_states: self.key_states,
             entry_limit: self.entry_limit,
             revocations,
+            cut_announcer: self.cut_announcer,
         }
     }
 }
 
-impl<Store, KeyStates, Revocations> Clone for RegistrarBackend<Store, KeyStates, Revocations>
+impl<Store, KeyStates, Revocations> RegistrarBackend<Store, KeyStates, Revocations>
+where
+    Store: PolicyInbox + 'static,
+{
+    /// Attach an announcer of device withdrawals.
+    ///
+    /// It is asked after each withdrawal is recorded. A withdrawal it could not announce stays
+    /// recorded, and publishing the same cut again announces it again.
+    #[must_use]
+    pub fn with_cut_announcer<Announcer>(
+        self,
+        cut_announcer: Announcer,
+    ) -> RegistrarBackend<Store, KeyStates, Revocations, Announcer> {
+        RegistrarBackend {
+            handles: self.handles,
+            directories: self.directories,
+            key_states: self.key_states,
+            entry_limit: self.entry_limit,
+            revocations: self.revocations,
+            cut_announcer,
+        }
+    }
+}
+
+impl<Store, KeyStates, Revocations, CutAnnouncer> Clone
+    for RegistrarBackend<Store, KeyStates, Revocations, CutAnnouncer>
 where
     Store: PolicyInbox + 'static,
     KeyStates: Clone,
     Revocations: Clone,
+    CutAnnouncer: Clone,
 {
     fn clone(&self) -> Self {
         Self {
@@ -330,17 +374,19 @@ where
             key_states: self.key_states.clone(),
             entry_limit: self.entry_limit,
             revocations: self.revocations.clone(),
+            cut_announcer: self.cut_announcer.clone(),
         }
     }
 }
 
-impl<Store, KeyStates, Revocations> Service<RegistrarOperation, Infallible>
-    for RegistrarBackend<Store, KeyStates, Revocations>
+impl<Store, KeyStates, Revocations, CutAnnouncer> Service<RegistrarOperation, Infallible>
+    for RegistrarBackend<Store, KeyStates, Revocations, CutAnnouncer>
 where
     Store: PolicyInbox + Send + Sync + 'static,
     Store::Error: std::error::Error + Send + Sync,
     KeyStates: Service<ResolveControllerKeyState, StoreFault> + Clone + 'static,
     Revocations: Service<RecordDeviceWithdrawal, StoreFault> + Clone + 'static,
+    CutAnnouncer: RegistrarCutAnnouncer + Clone + 'static,
 {
     type Runner = Self;
 
@@ -413,12 +459,14 @@ fn bada_rejection_to_wire(rejection: &BadaRejection) -> RegistrarRefusal {
     }
 }
 
-impl<Store, KeyStates, Revocations> RegistrarBackend<Store, KeyStates, Revocations>
+impl<Store, KeyStates, Revocations, CutAnnouncer>
+    RegistrarBackend<Store, KeyStates, Revocations, CutAnnouncer>
 where
     Store: PolicyInbox + Send + Sync + 'static,
     Store::Error: std::error::Error + Send + Sync,
     KeyStates: Service<ResolveControllerKeyState, StoreFault>,
     Revocations: Service<RecordDeviceWithdrawal, StoreFault>,
+    CutAnnouncer: RegistrarCutAnnouncer,
 {
     async fn fetch_root_key_state(
         &mut self,
@@ -530,7 +578,7 @@ where
         };
         // R2-M1: Enforce idempotent revocation on Changed, NoOp, AND recovered outcomes
         // before acknowledging success to the caller.
-        self.enforce_device_withdrawal(&publication, &committed_state)
+        self.enforce_device_withdrawal(&publication, &committed_state, kel_sn)
             .await?;
         Ok(receipt)
     }
@@ -562,6 +610,7 @@ where
         &mut self,
         publication: &DeviceDirectoryPublication,
         state: &BadaDirectoryState,
+        kel_sn: SequenceNo,
     ) -> Result<(), RegistrarRefusal> {
         let withdrawn_device = state.records().find_map(|record| {
             if record.root_signed_reply == publication.root_signed_reply
@@ -580,15 +629,30 @@ where
             &mut self.revocations,
             RecordDeviceWithdrawal {
                 controller: publication.controller.clone(),
-                device,
+                device: device.clone(),
             },
         )
         .await
         {
-            Outcome::Completed(()) => Ok(()),
+            Outcome::Completed(()) => {
+                let notice =
+                    RegistrarCutNotice::new(publication.controller.clone(), device, kel_sn);
+                self.announce_cut(notice).await;
+                Ok(())
+            }
             Outcome::Rejected { .. } | Outcome::Uncertain { .. } => {
                 Err(RegistrarRefusal::Unavailable)
             }
+        }
+    }
+
+    /// Announce a recorded withdrawal.
+    ///
+    /// The announcement carries no authority, so a lost one does not fail the withdrawal it
+    /// follows: the directory already answers that the device is withdrawn.
+    async fn announce_cut(&mut self, notice: RegistrarCutNotice) {
+        match asked(&mut self.cut_announcer, AnnounceRegistrarCut { notice }).await {
+            Outcome::Completed(()) | Outcome::Rejected { .. } | Outcome::Uncertain { .. } => {}
         }
     }
 

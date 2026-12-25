@@ -13,7 +13,7 @@ use bombay::behavior::{Never, OwnedItem};
 use selo_bombay::{
     MailboxBatch, MailboxEnqueue, MailboxFetch, MailboxSeq, RelayAckReceipt, RelayEnqueueReceipt,
 };
-use selo_core::DeviceNodeAid;
+use selo_core::{DeviceNodeAid, EventSaid};
 
 pub use self::in_memory::{InMemoryRelayQueue, InMemoryRelayTable, RelayTableCall};
 pub use self::quota::{
@@ -35,6 +35,66 @@ pub struct EnqueueEnvelope {
     pub sender_class: MailboxSenderClass,
 }
 
+/// What a sender proven by its own signed message, rather than by its call, is to the
+/// mailbox's owner.
+///
+/// It has no owner class, so an envelope delivered this way cannot reach the slice reserved
+/// for the owner's own controller.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum ExternalSenderClass {
+    /// A sender on the allowlist the owner's root keys signed.
+    TrustedAllowlisted,
+    /// Any other sender.
+    OpenExternal,
+}
+
+impl From<ExternalSenderClass> for MailboxSenderClass {
+    fn from(class: ExternalSenderClass) -> Self {
+        match class {
+            ExternalSenderClass::TrustedAllowlisted => Self::TrustedAllowlisted,
+            ExternalSenderClass::OpenExternal => Self::OpenExternal,
+        }
+    }
+}
+
+/// Queue an envelope whose sender is proven by a signed `exn`, and remember the `exn` so that
+/// it delivers no other envelope to the same device.
+///
+/// The memory of the `exn` outlives the envelope: acknowledging the envelope does not let the
+/// `exn` be used again before `replay_expires_at_unix_s`.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct EnqueueExternalEnvelope {
+    /// The envelope and its routing context.
+    pub envelope: MailboxEnqueue,
+    /// What the proven sender is to the mailbox's owner.
+    pub sender_class: ExternalSenderClass,
+    /// SAID of the signed `exn` that proves the sender.
+    pub exn_said: EventSaid,
+    /// When the relay judged the `exn`, in seconds since the Unix epoch.
+    pub evaluated_at_unix_s: u64,
+    /// When the `exn` may be forgotten, in seconds since the Unix epoch.
+    pub replay_expires_at_unix_s: u64,
+}
+
+impl OwnedItem for EnqueueExternalEnvelope {
+    type Accepted = RelayEnqueueReceipt;
+    type Rejection = RelayEnqueueRefusal;
+    type Prerequisite = Never;
+}
+
+/// Forget every `exn` whose time to be remembered has passed, answering how many.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct EvictExpiredExternalReplays {
+    /// The time to judge expiry at, in seconds since the Unix epoch.
+    pub evaluated_at_unix_s: u64,
+}
+
+impl OwnedItem for EvictExpiredExternalReplays {
+    type Accepted = u64;
+    type Rejection = StoreFault;
+    type Prerequisite = Never;
+}
+
 /// Why an envelope was not queued.
 #[derive(Debug, thiserror::Error)]
 pub enum RelayEnqueueRefusal {
@@ -44,6 +104,12 @@ pub enum RelayEnqueueRefusal {
     /// The mailbox has given out its last position.
     #[error("the mailbox has no position left to give")]
     PositionsExhausted,
+    /// The signed `exn` already delivered another envelope to this device.
+    #[error("the signed message {exn_said} already delivered another envelope")]
+    ReplayedExternalExn {
+        /// SAID of the `exn` that was used before.
+        exn_said: EventSaid,
+    },
     /// The backend failed before queueing anything.
     #[error("the relay queue failed before queueing the envelope")]
     Unavailable(#[source] StoreFault),
@@ -99,6 +165,7 @@ impl OwnedItem for AckEnvelopes {
 /// have taken effect, and repeating it is safe: every write is idempotent.
 pub trait RelayQueue:
     Service<EnqueueEnvelope, StoreFault>
+    + Service<EnqueueExternalEnvelope, StoreFault>
     + Service<FetchEnvelopes, StoreFault>
     + Service<AckEnvelopes, StoreFault>
 {
@@ -106,6 +173,7 @@ pub trait RelayQueue:
 
 impl<Backend> RelayQueue for Backend where
     Backend: Service<EnqueueEnvelope, StoreFault>
+        + Service<EnqueueExternalEnvelope, StoreFault>
         + Service<FetchEnvelopes, StoreFault>
         + Service<AckEnvelopes, StoreFault>
 {
