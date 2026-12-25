@@ -35,7 +35,9 @@ use base64::Engine as _;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use bombay::actors::external::{Outcome, Service};
 use bombay::behavior::OwnedItem;
-use bombay::durable::{AggregateHosting, ConfiguredStore, Decision, Entities, StoreConfig};
+use bombay::durable::{
+    AggregateHosting, BackendSnapshots, ConfiguredStore, Decision, Entities, StoreConfig,
+};
 use bombay::ports::identity::{
     CallContext, CallerSession, OperationPermission, PrincipalAid, ProtocolName, RuntimeSessionId,
 };
@@ -1686,6 +1688,33 @@ async fn verify_tel_registry_snapshot_stays_o1(
     ));
     let snap_initial = read_snapshot_bytes(&raw_store, &reg_id).await?;
 
+    let entities = snap_app.entities::<TelRegistryEntity, _>();
+    index_eight_synthetic_credentials(&entities, &reg_id, sample_record).await?;
+    verify_index_credential_frame_rejects_mismatched_saids(&entities, &reg_id, sample_record)
+        .await?;
+
+    let snap_after_eight = read_snapshot_bytes(&raw_store, &reg_id).await?;
+    assert_eq!(snap_after_eight.len(), snap_initial.len());
+
+    within(snap_app.entities::<TelRegistryEntity, _>().retire(&reg_id)).await??;
+    let reloaded = within(snap_app.entity::<TelRegistryEntity, _>(reg_id).state()).await??;
+    assert!(matches!(reloaded, TelRegistryState::Hosted(_)));
+    within(snap_app.shutdown()).await??;
+    Ok(())
+}
+
+async fn index_eight_synthetic_credentials(
+    entities: &Entities<
+        TelRegistryEntity,
+        InMemoryStore,
+        KelCborCodec,
+        Infallible,
+        BackendSnapshots,
+    >,
+    reg_id: &TelRegistryAggregateId,
+    sample_record: &TelCommittedRecord,
+) -> TestOutcome {
+    let entity = entities.get(reg_id.clone());
     for idx in 0_u8..8 {
         let mut synthetic = sample_record.clone();
         let digest_bytes = *blake3::hash(&[b"cred-idx-".as_slice(), &[idx]].concat()).as_bytes();
@@ -1702,13 +1731,58 @@ async fn verify_tel_registry_snapshot_stays_o1(
         }))
         .await??;
     }
-    let snap_after_eight = read_snapshot_bytes(&raw_store, &reg_id).await?;
-    assert_eq!(snap_after_eight.len(), snap_initial.len());
+    Ok(())
+}
 
-    within(snap_app.entities::<TelRegistryEntity, _>().retire(&reg_id)).await??;
-    let reloaded = within(snap_app.entity::<TelRegistryEntity, _>(reg_id).state()).await??;
-    assert!(matches!(reloaded, TelRegistryState::Hosted(_)));
-    within(snap_app.shutdown()).await??;
+async fn verify_index_credential_frame_rejects_mismatched_saids(
+    entities: &Entities<
+        TelRegistryEntity,
+        InMemoryStore,
+        KelCborCodec,
+        Infallible,
+        BackendSnapshots,
+    >,
+    reg_id: &TelRegistryAggregateId,
+    sample_record: &TelCommittedRecord,
+) -> TestOutcome {
+    let entity = entities.get(reg_id.clone());
+    let wrong_said_bytes = *blake3::hash(b"wrong-index-said").as_bytes();
+    let wrong_said = EventSaid::new(Said::from_matter(
+        MatterBuilder::new()
+            .with_code(DigestCode::Blake3_256)
+            .with_raw(wrong_said_bytes.to_vec())?
+            .build()?
+            .into_static(),
+    ));
+
+    let mut bad_registry = sample_record.clone();
+    bad_registry.registry_said = wrong_said.clone();
+    let bad_registry_cred = bad_registry.subject_said.clone();
+    let bad_registry_decision = within(entity.handle(IndexCredentialFrame {
+        credential_said: bad_registry_cred,
+        record: Box::new(bad_registry),
+    }))
+    .await??;
+    assert!(
+        matches!(
+            bad_registry_decision,
+            Decision::Rejected(TelRegistryRefusal::InvalidTelFrame)
+        ),
+        "mismatched record.registry_said must be rejected, got {bad_registry_decision:?}"
+    );
+
+    let bad_subject_decision = within(entity.handle(IndexCredentialFrame {
+        credential_said: wrong_said,
+        record: Box::new(sample_record.clone()),
+    }))
+    .await??;
+    assert!(
+        matches!(
+            bad_subject_decision,
+            Decision::Rejected(TelRegistryRefusal::InvalidTelFrame)
+        ),
+        "mismatched record.subject_said must be rejected, got {bad_subject_decision:?}"
+    );
     Ok(())
 }
 

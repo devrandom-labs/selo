@@ -134,6 +134,10 @@ fn kel_with_single_ixn_seals(
 }
 
 #[test]
+#[cfg_attr(
+    miri,
+    ignore = "heavy Ed25519 + BlindingSalt crypto verified under native nextest"
+)]
 fn opens_blindable_tel_frame_discriminates_acdc20_events_from_v1_tel_kel_and_acdc10() -> TestOutcome
 {
     let k0 = ed25519_key(0x10)?;
@@ -210,6 +214,10 @@ fn opens_blindable_tel_frame_discriminates_acdc20_events_from_v1_tel_kel_and_acd
 }
 
 #[test]
+#[cfg_attr(
+    miri,
+    ignore = "heavy Ed25519 + BlindingSalt crypto verified under native nextest"
+)]
 fn latest_sealed_after_returns_highest_later_sn_for_matching_aid_only() -> TestOutcome {
     let aids = ordered_target_aids()?;
     let saids = ordered_saids(&aids.mid)?;
@@ -272,6 +280,10 @@ fn latest_sealed_after_returns_highest_later_sn_for_matching_aid_only() -> TestO
 }
 
 #[test]
+#[cfg_attr(
+    miri,
+    ignore = "heavy Ed25519 + BlindingSalt crypto verified under native nextest"
+)]
 fn latest_sealed_after_and_replacement_seal_ignore_superseded_kel_events() -> TestOutcome {
     let aids = ordered_target_aids()?;
     let saids = ordered_saids(&aids.mid)?;
@@ -326,6 +338,10 @@ fn latest_sealed_after_and_replacement_seal_ignore_superseded_kel_events() -> Te
 }
 
 #[test]
+#[cfg_attr(
+    miri,
+    ignore = "heavy Ed25519 + BlindingSalt crypto verified under native nextest"
+)]
 fn replacement_seal_at_or_after_handles_standing_same_sn_both_directions_and_neighbor_aids()
 -> TestOutcome {
     let aids = ordered_target_aids()?;
