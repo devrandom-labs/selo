@@ -6,14 +6,7 @@ note: |-
   Source: AGENTS.md, Pure Bombay Actor Law & Zero Escape.
   Fix: Use `#[bombay::actor]` / `#[bombay::actor(remote)]` (`CallContext`, `ReplyHandle`), `Entities<A>`, `KeyedPool`, `FifoPool`, `DynamicSupervisor`, `Topic`, `MnesisReminders`, and `Service<Op, U>`. If `bombay-rs` lacks a primitive, implement it upstream in `devrandom-labs/bombay` first.
 files:
-  - crates/bombay/src/**/*.rs
-  - crates/actors/src/**/*.rs
-  - crates/node/src/**/*.rs
-  - crates/kms-pkcs11/src/**/*.rs
-  - crates/push/src/**/*.rs
-  - crates/gateway/src/**/*.rs
-  - crates/dev/src/**/*.rs
-  - crates/mobile/src/**/*.rs
+  - crates/*/src/**/*.rs
 utils:
   # Only pure `#[cfg(test)]`, `#[cfg(kani)]`, or `#[cfg(any(test, kani))]` modules are exempt;
   # mixed production modules like `#[cfg(any(test, unix))]` or `#[cfg(any(test, true))]` are scanned!
@@ -52,6 +45,10 @@ utils:
     any:
       - matches: cfg-test-mod
       - inside: {matches: cfg-test-mod, stopBy: end}
+  remote-actor-path:
+    any:
+      - {kind: type_identifier, regex: '^(r#)?(RemoteActor|RemoteFanOutActor)$'}
+      - {kind: scoped_type_identifier, has: {field: name, regex: '^(r#)?(RemoteActor|RemoteFanOutActor)$'}}
 rule:
   all:
     - not: {matches: in-cfg-test}
@@ -64,7 +61,17 @@ rule:
         - kind: impl_item
           has:
             field: trait
-            regex: '(^|::)(RemoteActor|RemoteFanOutActor)(<|$)'
+            any:
+              - matches: remote-actor-path
+              - {kind: generic_type, has: {field: type, matches: remote-actor-path}}
+        # Renaming an actor/runtime trait, builder, or map type hides it from these
+        # rules and the fitness counts; `use Trait as _;` stays legal.
+        - kind: use_as_clause
+          all:
+            - has: {field: alias, not: {regex: '^_$'}}
+            - has:
+                field: path
+                regex: '(^|::)\s*(r#)?(Behavior|RemoteActor|RemoteFanOutActor|AggregateHosting|VirtualActorsSpec|MethodCalls|ActorExt|App|BTreeMap|HashMap|IndexMap|VecDeque)$'
         - kind: call_expression
           has:
             field: function
@@ -96,6 +103,3 @@ rule:
             regex: '(^|::)(Mutex|RwLock|JoinSet)$'
         - kind: type_identifier
           regex: '^JoinSet$'
-        - kind: dynamic_type
-          not:
-            regex: '(^|[[:space:]])(::)?(std|core)::error::Error([[:space:]]|\+|$)'

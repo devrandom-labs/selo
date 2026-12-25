@@ -21,6 +21,17 @@
 #  13. `no-unsupervised-pool` (`.workers(n)` without `.supervise()`, `.unsupervised()`) and
 #      `require-aggregate-passivation` reject via `ast-grep` and `error[ast-rules]`; pure
 #      `#[cfg(test)]` modules stay exempt
+#  14. R2 evasion vectors: `error[step-internal]` when fitness.sh omits a hard signal; mixed
+#      `#[cfg(any(test, unix))]` modules scanned by both pool/passivation rules and fitness.sh;
+#      receiver-spine `unsupervised-app-actor` evasions (supervision inside constructor arguments,
+#      `kel_host` inside arguments, unaudited `*_host` bindings, decoy block statements, `if`
+#      without a supervised `else`, early `return`, UFCS `App::actor`, `.every` field reads);
+#      `use .. Behavior as Raw` aliasing; `impl Behavior <Scope>` / `impl RemoteActor <X>`
+#      spacing; renamed-trait `Protocol` + `transition` impls; `HashMap<*Ticket, ..>`,
+#      `BTreeMap<u64, CallReply<..>>`, and tuple-struct `VecDeque<*Command>`; UFCS
+#      `MethodCalls::workers`, `Pooled::unsupervised`, and `<AggregateHosting<E>>::new`
+#  15. No false positives: parenthesized supervised pools / passivated hostings, `use Trait as _;`,
+#      `impl RetryBehavior for Policy`, and pure `#[cfg(kani)]` / `#[cfg(any(test, kani))]` modules
 set -euo pipefail
 export LC_ALL=C GIT_PAGER=cat
 
@@ -113,7 +124,7 @@ cat <<'EOF' > "$REPO/crates/node/src/lib.rs"
 //! Bombay-shaped registration fixture for OTP supervision probes.
 
 /// Registration builder methods that Bombay offers on every actor.
-pub trait Registration: Sized {
+pub trait MethodCalls: Sized {
     /// Restart on failure.
     #[must_use]
     fn supervise(self) -> Self {
@@ -156,7 +167,7 @@ pub trait Registration: Sized {
     }
 }
 
-impl<T> Registration for T {}
+impl<T> MethodCalls for T {}
 
 /// Application builder.
 #[derive(Clone, Copy, Debug, Default)]
@@ -189,13 +200,13 @@ impl VirtualActorsSpec {
 
 /// Hosted aggregate registration.
 #[derive(Clone, Copy, Debug)]
-pub struct AggregateHosting;
+pub struct AggregateHosting<E>(core::marker::PhantomData<E>);
 
-impl AggregateHosting {
+impl<E> AggregateHosting<E> {
     /// Host one aggregate.
     #[must_use]
-    pub fn new<E>(_entity: E) -> Self {
-        Self
+    pub fn new(_entity: E) -> Self {
+        Self(core::marker::PhantomData)
     }
 }
 
@@ -857,7 +868,9 @@ git commit -q -m "feat(node): register unsupervised actor_with closure" -m $'Reu
 expect_hard_fail "unsupervised app.actor_with closure tail is unbypassable even with Design:" "unsupervised-app-actor" \
   env STEP_BASE="$BASE_SHA" bash architecture/step.sh
 
-# 12. Canonical supervised registrations PASS step.sh and ast-grep.
+# 12. Canonical supervised registrations (incl. UFCS `App::actor(app, X.supervise())`, an audited
+#     `kel_host` binding, parenthesized pools, and an `if`/`else` whose branches are both supervised)
+#     PASS step.sh and ast-grep.
 reset_branch
 cat <<'EOF' >> crates/node/src/lib.rs
 
@@ -876,12 +889,17 @@ pub struct MyEntity;
 /// Canonical supervised topology.
 #[must_use]
 pub fn canonical_topology(app: App, policy: u8) -> App {
+    let kel_host = AggregateHosting::new(MyEntity).idle_passivate_after(30);
+    let app = App::actor(app, MyActor.supervise());
     app.actor(MyActor.supervise())
         .actor(MyActor.supervise().expose())
         .actor(MyActor.workers(4).supervise().expose())
+        .actor((MyActor.workers(4)).supervise())
         .actor(MyActor.keyed_workers(4).restart_limit(3).expose_keyed())
         .actor(VirtualActorsSpec::with_factory(policy, |_key: &u8| MyMailbox).expose_keyed())
         .actor(AggregateHosting::new(MyEntity).idle_passivate_after(30))
+        .actor(kel_host)
+        .actor(if policy == 0 { MyActor.supervise() } else { MyActor.restart_limit(3) })
         .actor_with(|_ctx: u8| MyActor.supervise().expose())
 }
 EOF
@@ -942,7 +960,7 @@ pub struct MyEntity;
 
 /// Hosting that never passivates idle entities.
 #[must_use]
-pub fn unbounded_hosting() -> AggregateHosting {
+pub fn unbounded_hosting() -> AggregateHosting<MyEntity> {
     AggregateHosting::new(MyEntity)
 }
 EOF
@@ -959,7 +977,7 @@ cat <<'EOF' >> crates/node/src/lib.rs
 
 #[cfg(test)]
 mod tests {
-    use super::{AggregateHosting, Registration, WitnessActor};
+    use super::{AggregateHosting, MethodCalls, WitnessActor};
 
     #[test]
     fn builds_test_only_pool_and_hosting() {
@@ -973,8 +991,437 @@ git commit -q -m "test(node): build test-only pool and hosting" -m "Reuse: cesr-
 expect_pass "pure #[cfg(test)] pool and hosting are exempt from ast-grep OTP rules" \
   ast-grep scan --config architecture/sgconfig.yml --error crates
 
-EXPECTED_FAILS=36
-EXPECTED_PASSES=10
+# 14a. `fitness.sh` silently omitting a hard signal fails closed with `error[step-internal]`.
+reset_branch
+cat <<'EOF' >> crates/node/src/lib.rs
+
+/// Production marker that makes step.sh run the fitness ratchet.
+pub const FITNESS_PROBE: u8 = 1;
+EOF
+git add .
+git commit -q -m "feat(node): touch production code for fitness ratchet" -m "Reuse: cesr-rs"
+awk '!index($0, "\"raw-behavior-impl")' architecture/design/fitness.sh > "$TMP/fitness-omit.sh"
+if cmp -s architecture/design/fitness.sh "$TMP/fitness-omit.sh"; then
+  echo "ANTIBLOAT SELFTEST FAIL [fitness omits hard signal]: could not drop raw-behavior-impl from fitness.sh" >&2
+  exit 1
+fi
+cat "$TMP/fitness-omit.sh" > architecture/design/fitness.sh
+expect_fail "fitness.sh omitting a hard signal fails closed" "error[step-internal]" \
+  env STEP_BASE="$BASE_SHA" bash architecture/step.sh
+git checkout -q -- architecture/design/fitness.sh
+
+# 14b. A mixed `#[cfg(any(test, unix))]` production module is scanned by `no-unsupervised-pool`.
+reset_branch
+cat <<'EOF' >> crates/node/src/lib.rs
+
+#[cfg(any(test, unix))]
+mod mixed_pool {
+    use super::{MethodCalls, WitnessActor};
+
+    /// Pool built in a module that also compiles into unix production builds.
+    #[must_use]
+    pub fn pool() -> WitnessActor {
+        WitnessActor.workers(2)
+    }
+}
+EOF
+git add .
+git commit -q -m "feat(node): build pool in mixed cfg module" -m "Reuse: cesr-rs"
+expect_fail "#[cfg(any(test, unix))] workers(n) fails no-unsupervised-pool" "no-unsupervised-pool" \
+  ast-grep scan --config architecture/sgconfig.yml --error crates
+
+# 14c. A mixed `#[cfg(any(test, unix))]` production module is scanned by `require-aggregate-passivation`.
+reset_branch
+cat <<'EOF' >> crates/node/src/lib.rs
+
+#[cfg(any(test, unix))]
+mod mixed_hosting {
+    use super::{AggregateHosting, WitnessActor};
+
+    /// Hosting built in a module that also compiles into unix production builds.
+    #[must_use]
+    pub fn hosting() -> AggregateHosting<WitnessActor> {
+        AggregateHosting::new(WitnessActor)
+    }
+}
+EOF
+git add .
+git commit -q -m "feat(node): host aggregate in mixed cfg module" -m "Reuse: cesr-rs"
+expect_fail "#[cfg(any(test, unix))] AggregateHosting::new fails require-aggregate-passivation" "require-aggregate-passivation" \
+  ast-grep scan --config architecture/sgconfig.yml --error crates
+
+# 14d-14k. Receiver-spine evasions of `unsupervised-app-actor` (each EVEN WITH `Design:`).
+INGRESS_FIXTURE='
+/// Ingress actor that wraps another registration.
+#[derive(Clone, Copy, Debug)]
+pub struct MyIngress;
+
+impl MyIngress {
+    /// Wrap an inner value.
+    #[must_use]
+    pub fn new<T>(_inner: T) -> Self {
+        Self
+    }
+}
+
+/// Unsupervised method actor.
+#[derive(Clone, Copy, Debug)]
+pub struct MyActor;
+
+/// Hosted aggregate.
+#[derive(Clone, Copy, Debug)]
+pub struct MyEntity;
+
+/// Timer cadence configuration.
+#[derive(Clone, Copy, Debug)]
+pub struct Cadence {
+    /// Period in seconds.
+    pub every: u64,
+}
+'
+app_actor_probe() {
+  local label="$1" body="$2"
+  reset_branch
+  printf '%s\n/// Evasive topology.\n#[must_use]\npub fn evasive_topology(app: App, flag: u8, cfg: Cadence) -> App {\n    let _ = (flag, cfg.every);\n%s\n}\n' \
+    "$INGRESS_FIXTURE" "$body" >> crates/node/src/lib.rs
+  git add .
+  git commit -q -m "feat(node): register evasive actor" -m $'Reuse: cesr-rs\nDesign: try to hide an unsupervised registration'
+  expect_hard_fail "$label" "unsupervised-app-actor" \
+    env STEP_BASE="$BASE_SHA" bash architecture/step.sh
+}
+app_actor_probe "supervise() inside a constructor argument is not supervision" \
+  '    app.actor(MyIngress::new(WitnessActor.supervise()))'
+app_actor_probe "audited kel_host inside a constructor argument is not supervision" \
+  '    let kel_host = AggregateHosting::new(MyEntity).idle_passivate_after(30);
+    app.actor(MyIngress::new(kel_host))'
+app_actor_probe "an unaudited *_host binding is not supervision" \
+  '    let fake_host = MyActor;
+    app.actor(fake_host)'
+app_actor_probe "a supervised decoy statement inside a receiver block is not supervision" \
+  '    app.actor({ let _d = WitnessActor.supervise(); MyIngress }.expose())'
+app_actor_probe "an if whose else branch is unsupervised is not supervision" \
+  '    app.actor(if flag == 0 { WitnessActor.supervise() } else { WitnessActor })'
+app_actor_probe "an early return before a supervised closure tail is not supervision" \
+  '    app.actor_with(|_ctx: u8| { return MyIngress.expose(); MyIngress.supervise() })'
+app_actor_probe "UFCS App::actor(app, MyActor) is checked" \
+  '    App::actor(app, MyActor)'
+app_actor_probe "a .every field read inside a constructor argument is not supervision" \
+  '    app.actor(MyIngress::new(cfg.every))'
+
+# 14l. Renaming `Behavior` with `use .. as Raw` fails `no-actor-escape`.
+reset_branch
+cat <<'EOF' >> crates/node/src/lib.rs
+
+#[cfg(any())]
+mod raw_alias {
+    use bombay::behavior::Behavior as Raw;
+}
+EOF
+git add .
+git commit -q -m "feat(node): alias raw Behavior trait" -m "Reuse: cesr-rs"
+expect_fail "use bombay::behavior::Behavior as Raw fails no-actor-escape" "no-actor-escape" \
+  ast-grep scan --config architecture/sgconfig.yml --error crates
+
+# 14m. `impl Behavior <Scope> for W<Scope>` (space before the generics) is a raw Behavior impl.
+reset_branch
+cat <<'EOF' >> crates/verify/src/lib.rs
+
+/// Raw mailbox behavior trait stand-in.
+pub trait Behavior<Scope> {}
+
+/// Ad-hoc scoped worker.
+pub struct W<Scope>(core::marker::PhantomData<Scope>);
+
+impl<Scope> Behavior <Scope> for W<Scope> {}
+EOF
+git add .
+git commit -q -m "feat(verify): add spaced raw Behavior worker" -m $'Reuse: cesr-rs\nDesign: try a space before the trait generics'
+expect_hard_fail "impl Behavior <Scope> with a space is unbypassable even with Design:" "raw-behavior-impl" \
+  env STEP_BASE="$BASE_SHA" bash architecture/step.sh
+
+# 14n. A renamed trait impl declaring `type Protocol` and `fn transition` is a raw Behavior impl.
+reset_branch
+cat <<'EOF' >> crates/verify/src/lib.rs
+
+/// Re-exported mailbox trait stand-in.
+pub trait Mailbox {
+    /// Messages the mailbox accepts.
+    type Protocol;
+    /// Handle one message.
+    fn transition(&mut self, message: Self::Protocol);
+}
+
+/// Worker behind a renamed trait path.
+pub struct WrappedWorker;
+
+impl Mailbox for WrappedWorker {
+    type Protocol = u8;
+    fn transition(&mut self, _message: u8) {}
+}
+EOF
+git add .
+git commit -q -m "feat(verify): add Behavior-shaped impl under another trait name" -m $'Reuse: cesr-rs\nDesign: try a re-exported trait path'
+expect_hard_fail "Protocol + transition impl under a renamed trait is unbypassable even with Design:" "raw-behavior-impl" \
+  env STEP_BASE="$BASE_SHA" bash architecture/step.sh
+
+# 14o. `HashMap<MyTicket, u64>` is a ticket-map worker.
+reset_branch
+cat <<'EOF' >> crates/node/src/lib.rs
+
+use std::collections::HashMap;
+
+/// Ticket type.
+#[derive(Hash, PartialEq, Eq)]
+pub struct MyTicket(pub u64);
+
+/// Ticket-map worker on a hash map.
+pub struct HashTicketWorker {
+    /// Pending replies keyed by ticket.
+    pub pending: HashMap<MyTicket, u64>,
+}
+EOF
+git add .
+git commit -q -m "feat(node): add hash ticket-map worker" -m $'Reuse: cesr-rs\nDesign: try HashMap instead of BTreeMap'
+expect_hard_fail "HashMap<MyTicket, u64> is unbypassable even with Design:" "ticket-map-worker" \
+  env STEP_BASE="$BASE_SHA" bash architecture/step.sh
+
+# 14p. `BTreeMap<u64, CallReply<u64>>` (reply-valued, untyped key) is a ticket-map worker.
+reset_branch
+cat <<'EOF' >> crates/verify/src/lib.rs
+
+extern crate alloc;
+use alloc::collections::BTreeMap;
+
+/// Reply handle stand-in.
+pub struct CallReply<T>(pub T);
+
+/// Reply map keyed by a raw counter.
+pub struct ReplyMapWorker {
+    /// Pending replies keyed by counter.
+    pub pending: BTreeMap<u64, CallReply<u64>>,
+}
+EOF
+git add .
+git commit -q -m "feat(verify): add reply-valued map worker" -m $'Reuse: cesr-rs\nDesign: try a u64 key with CallReply values'
+expect_hard_fail "BTreeMap<u64, CallReply<u64>> is unbypassable even with Design:" "ticket-map-worker" \
+  env STEP_BASE="$BASE_SHA" bash architecture/step.sh
+
+# 14q. A tuple-struct `VecDeque<MyCommand>` field is an in-actor command queue.
+reset_branch
+cat <<'EOF' >> crates/verify/src/lib.rs
+
+extern crate alloc;
+use alloc::collections::VecDeque;
+
+/// Command type.
+pub struct MyCommand;
+
+/// Tuple struct that buffers commands.
+pub struct TupleQueue(pub VecDeque<MyCommand>);
+EOF
+git add .
+git commit -q -m "feat(verify): add tuple command queue" -m $'Reuse: cesr-rs\nDesign: try a tuple struct field'
+expect_hard_fail "struct TupleQueue(VecDeque<MyCommand>) is unbypassable even with Design:" "in-actor-command-queue" \
+  env STEP_BASE="$BASE_SHA" bash architecture/step.sh
+
+# 14r. UFCS `MethodCalls::workers(MyActor, 4)` without supervision fails `no-unsupervised-pool`.
+reset_branch
+cat <<'EOF' >> crates/node/src/lib.rs
+
+/// Pool actor.
+#[derive(Clone, Copy, Debug)]
+pub struct MyActor;
+
+/// UFCS pool registration without supervision.
+#[must_use]
+pub fn ufcs_pool() -> MyActor {
+    MethodCalls::workers(MyActor, 4)
+}
+EOF
+git add .
+git commit -q -m "feat(node): build UFCS pool" -m "Reuse: cesr-rs"
+expect_fail "UFCS MethodCalls::workers(MyActor, 4) fails ast-grep" "no-unsupervised-pool" \
+  ast-grep scan --config architecture/sgconfig.yml --error crates
+
+# 14s. UFCS `Pooled::unsupervised(pool)` fails `no-unsupervised-pool`.
+reset_branch
+cat <<'EOF' >> crates/node/src/lib.rs
+
+/// Pool registration.
+#[derive(Clone, Copy, Debug)]
+pub struct Pooled;
+
+/// UFCS opt-out of restarts.
+#[must_use]
+pub fn ufcs_opt_out(pool: Pooled) -> Pooled {
+    Pooled::unsupervised(pool)
+}
+EOF
+git add .
+git commit -q -m "feat(node): opt out of supervision via UFCS" -m "Reuse: cesr-rs"
+expect_fail "UFCS Pooled::unsupervised(pool) fails ast-grep" "no-unsupervised-pool" \
+  ast-grep scan --config architecture/sgconfig.yml --error crates
+
+# 14t. Qualified `<AggregateHosting<E>>::new(E)` without passivation fails `require-aggregate-passivation`.
+reset_branch
+cat <<'EOF' >> crates/node/src/lib.rs
+
+/// Hosted aggregate.
+#[derive(Clone, Copy, Debug)]
+pub struct MyEntity;
+
+/// Qualified-path hosting that never passivates idle entities.
+#[must_use]
+pub fn qualified_hosting() -> AggregateHosting<MyEntity> {
+    <AggregateHosting<MyEntity>>::new(MyEntity)
+}
+EOF
+git add .
+git commit -q -m "feat(node): host aggregate via qualified path" -m "Reuse: cesr-rs"
+expect_fail "<AggregateHosting<E>>::new(E) without idle_passivate_after fails ast-grep" "require-aggregate-passivation" \
+  ast-grep scan --config architecture/sgconfig.yml --error crates
+
+# 14u. `impl RemoteActor <X> for W` (space before the generics) fails `no-actor-escape`.
+reset_branch
+cat <<'EOF' >> crates/node/src/lib.rs
+
+/// Remote actor trait stand-in.
+pub trait RemoteActor<Message> {}
+
+/// Hand-written remote actor.
+pub struct HandRemote;
+
+impl RemoteActor <u8> for HandRemote {}
+EOF
+git add .
+git commit -q -m "feat(node): hand-write spaced RemoteActor impl" -m "Reuse: cesr-rs"
+expect_fail "impl RemoteActor <u8> with a space fails no-actor-escape" "no-actor-escape" \
+  ast-grep scan --config architecture/sgconfig.yml --error crates
+
+# 14v. A raw Behavior impl inside a mixed `#[cfg(any(test, unix))]` module still counts.
+reset_branch
+cat <<'EOF' >> crates/verify/src/lib.rs
+
+#[cfg(any(test, unix))]
+mod mixed_worker {
+    /// Raw mailbox behavior trait stand-in.
+    pub trait Behavior {}
+
+    /// Worker compiled into unix production builds.
+    pub struct MixedWorker;
+
+    impl Behavior for MixedWorker {}
+}
+EOF
+git add .
+git commit -q -m "feat(verify): add raw Behavior in mixed cfg module" -m $'Reuse: cesr-rs\nDesign: try to hide behind cfg(any(test, unix))'
+expect_hard_fail "raw Behavior in #[cfg(any(test, unix))] module is unbypassable even with Design:" "raw-behavior-impl" \
+  env STEP_BASE="$BASE_SHA" bash architecture/step.sh
+
+# 15a. Parenthesized supervised pools and passivated hostings PASS (no false positives); `use Trait as _;` stays legal.
+reset_branch
+cat <<'EOF' >> crates/node/src/lib.rs
+
+/// Pool actor.
+#[derive(Clone, Copy, Debug)]
+pub struct ParenActor;
+
+/// Hosted aggregate.
+#[derive(Clone, Copy, Debug)]
+pub struct ParenEntity;
+
+/// Parenthesized supervised pool.
+#[must_use]
+pub fn paren_pool() -> ParenActor {
+    (ParenActor.workers(4)).supervise()
+}
+
+/// Parenthesized passivated hosting.
+#[must_use]
+pub fn paren_hosting() -> AggregateHosting<ParenEntity> {
+    (AggregateHosting::new(ParenEntity)).idle_passivate_after(30)
+}
+
+#[cfg(any())]
+mod trait_import {
+    use core::fmt::Write as _;
+}
+EOF
+git add .
+git commit -q -m "feat(node): build parenthesized supervised pool and hosting" -m "Reuse: cesr-rs"
+expect_pass "(MyActor.workers(4)).supervise() and (AggregateHosting::new(E)).idle_passivate_after(d) pass ast-grep" \
+  ast-grep scan --config architecture/sgconfig.yml --error crates
+expect_pass "parenthesized supervised pool and hosting pass step.sh" \
+  env STEP_BASE="$BASE_SHA" bash architecture/step.sh
+
+# 15b. `impl RetryBehavior for Policy {}` is NOT a raw Behavior impl.
+reset_branch
+cat <<'EOF' >> crates/verify/src/lib.rs
+
+/// Retry policy trait whose name merely ends in Behavior.
+pub trait RetryBehavior {}
+
+/// Retry policy.
+pub struct Policy;
+
+impl RetryBehavior for Policy {}
+EOF
+git add .
+git commit -q -m "feat(verify): add retry policy trait" -m "Reuse: cesr-rs"
+expect_pass "impl RetryBehavior for Policy is not a raw-behavior-impl" \
+  env STEP_BASE="$BASE_SHA" bash architecture/step.sh
+
+# 15c. Pure `#[cfg(any(test, kani))]` and `#[cfg(kani)]` modules stay exempt from both OTP rules.
+reset_branch
+cat <<'EOF' >> crates/node/src/lib.rs
+
+#[cfg(any(test, kani))]
+mod proof_support {
+    use super::{AggregateHosting, MethodCalls, WitnessActor};
+
+    fn build() {
+        let _pool = WitnessActor.workers(2);
+        let _hosting = AggregateHosting::new(WitnessActor);
+    }
+}
+
+#[cfg(kani)]
+mod proofs {
+    use super::{AggregateHosting, MethodCalls, WitnessActor};
+
+    fn build() {
+        let _pool = WitnessActor.workers(2);
+        let _hosting = AggregateHosting::new(WitnessActor);
+    }
+}
+EOF
+git add .
+git commit -q -m "test(node): build proof-only pool and hosting" -m "Reuse: cesr-rs"
+expect_pass "pure #[cfg(any(test, kani))] / #[cfg(kani)] pool and hosting are exempt from ast-grep OTP rules" \
+  ast-grep scan --config architecture/sgconfig.yml --error crates
+
+# 15d. fitness.sh blanks pure `#[cfg(kani)]` modules like `#[cfg(test)]` ones (test-module parity).
+reset_branch
+cat <<'EOF' >> crates/verify/src/lib.rs
+
+#[cfg(kani)]
+mod proofs {
+    /// Raw mailbox behavior trait stand-in.
+    pub trait Behavior {}
+
+    /// Proof-only worker.
+    pub struct ProofWorker;
+
+    impl Behavior for ProofWorker {}
+}
+EOF
+git add .
+git commit -q -m "test(verify): add proof-only Behavior impl" -m "Reuse: cesr-rs"
+expect_pass "raw Behavior inside a pure #[cfg(kani)] module is not counted by fitness.sh" \
+  env STEP_BASE="$BASE_SHA" bash architecture/step.sh
+
+EXPECTED_FAILS=58
+EXPECTED_PASSES=15
 if (( FAILS != EXPECTED_FAILS || PASSES != EXPECTED_PASSES )); then
   echo "ANTIBLOAT SELFTEST FAIL: exact probe count mismatch (got fails=$FAILS passes=$PASSES, expected $EXPECTED_FAILS & $EXPECTED_PASSES)" >&2
   exit 1

@@ -8,12 +8,7 @@ note: |-
   `.retention(KeyRetentionPolicy::EvictIdleLru)` and `.expose_keyed()` (keyed pool). Keep `.supervise()`
   explicit even where a bombay-rs release supervises pools by default, so the policy stays visible in code.
 files:
-  - crates/actors/src/**/*.rs
-  - crates/node/src/**/*.rs
-  - crates/gateway/src/**/*.rs
-  - crates/push/src/**/*.rs
-  - crates/dev/src/**/*.rs
-  - crates/mobile/src/**/*.rs
+  - crates/*/src/**/*.rs
 utils:
   # Only pure `#[cfg(test)]`, `#[cfg(kani)]`, or `#[cfg(any(test, kani))]` modules are exempt;
   # mixed production modules like `#[cfg(any(test, unix))]` or `#[cfg(any(test, true))]` are scanned!
@@ -52,23 +47,31 @@ utils:
     any:
       - matches: cfg-test-mod
       - inside: {matches: cfg-test-mod, stopBy: end}
-  # `.name(..)` or `.name::<..>(..)` method calls; `field_identifier` is the method name.
+  # `.name(..)` / `.name::<..>(..)` method calls (`field_identifier` is the method
+  # name) and UFCS `Path::name(recv, ..)` / `Path::name::<..>(recv, ..)` calls such
+  # as `MethodCalls::workers(actor, n)` or `KeyedPooled::unsupervised(pool)`.
+  unsupervised-callee:
+    any:
+      - {kind: field_expression, has: {field: field, regex: '^(r#)?unsupervised$'}}
+      - {kind: scoped_identifier, has: {field: name, regex: '^(r#)?unsupervised$'}}
   unsupervised-call:
     kind: call_expression
     has:
       field: function
       any:
-        - {kind: field_expression, has: {field: field, regex: '^(r#)?unsupervised$'}}
-        - kind: generic_function
-          has: {field: function, kind: field_expression, has: {field: field, regex: '^(r#)?unsupervised$'}}
+        - matches: unsupervised-callee
+        - {kind: generic_function, has: {field: function, matches: unsupervised-callee}}
+  pool-callee:
+    any:
+      - {kind: field_expression, has: {field: field, regex: '^(r#)?(workers|keyed_workers)$'}}
+      - {kind: scoped_identifier, has: {field: name, regex: '^(r#)?(workers|keyed_workers)$'}}
   pool-call:
     kind: call_expression
     has:
       field: function
       any:
-        - {kind: field_expression, has: {field: field, regex: '^(r#)?(workers|keyed_workers)$'}}
-        - kind: generic_function
-          has: {field: function, kind: field_expression, has: {field: field, regex: '^(r#)?(workers|keyed_workers)$'}}
+        - matches: pool-callee
+        - {kind: generic_function, has: {field: function, matches: pool-callee}}
   supervise-call:
     kind: call_expression
     has:
@@ -82,7 +85,7 @@ utils:
     inside:
       matches: supervise-call
       stopBy:
-        not: {kind: 'call_expression, field_expression, generic_function, try_expression'}
+        not: {kind: 'call_expression, field_expression, generic_function, try_expression, parenthesized_expression'}
 rule:
   all:
     - not: {matches: in-cfg-test}

@@ -146,20 +146,20 @@ hand_rolled_endian=$(awk '
 
 # OTP anti-ad-hoc actor signals (AGENTS.md rule #10), counted with the otp-*
 # rules in rust.yml so multi-line headers and generics cannot evade a line regex:
-# raw `impl Behavior` mailbox loops, `BTreeMap<*Ticket, ..>` ticket-map workers,
-# unbounded `VecDeque<*Command>` struct fields, and App `.actor(..)` /
-# `.actor_with(..)` registrations without a supervision marker in the app crates.
+# raw `impl Behavior` mailbox loops, `*Ticket`-keyed or reply-valued map workers,
+# unbounded `VecDeque<*Command>` fields, and App `.actor(..)` / `.actor_with(..)` /
+# `App::actor(app, ..)` registrations without a receiver-spine supervision marker,
+# across every crates/*/src production file.
 otp_signals() {
   ast-grep scan --config "$work/sgconfig.yml" \
     --filter '^otp-(raw-behavior-impl|ticket-map-worker|in-actor-command-queue|unsupervised-app-actor)$' \
     --json=stream -- "${files[@]}" |
-    jq -rs --arg root "$work/tree/" '
+    jq -rs '
       def rule($id): map(select(.ruleId == $id));
-      def app_crate: (.file | ltrimstr($root)) | test("^crates/(node|gateway|push|dev|mobile)/src/");
       "in-actor-command-queue\t\(rule("otp-in-actor-command-queue") | length)",
       "raw-behavior-impl\t\(rule("otp-raw-behavior-impl") | length)",
       "ticket-map-worker\t\(rule("otp-ticket-map-worker") | length)",
-      "unsupervised-app-actor\t\(rule("otp-unsupervised-app-actor") | map(select(app_crate)) | length)"'
+      "unsupervised-app-actor\t\(rule("otp-unsupervised-app-actor") | length)"'
 }
 
 dto=$(hidden_dto)

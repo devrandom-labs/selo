@@ -757,7 +757,7 @@ if [ -f "$here/design/fitness.sh" ] && printf '%s\n' "$changed_files" | grep -Eq
     echo '           or VirtualActorsSpec::with_factory(policy, ..)'
     echo '        5. dynamic session/ceremony supervisor: App::dynamic_supervisor(DynamicSupervisorPolicy::standard())'
     echo '      .every(..) / .with_periodic(..) only for periodic timer actors, never request/reply RPC workers.'
-    echo '      Never add a raw impl Behavior, a BTreeMap<*Ticket, ..> ticket-map worker, an in-actor VecDeque<*Command>'
+    echo '      Never add a raw impl Behavior, a *Ticket-keyed / CallReply-valued map worker, an in-actor VecDeque<*Command>'
     echo '      queue, or an unsupervised .actor(..) / .actor_with(..) registration; use cesr::crypto::jwk / JOSE crates for JWKs.'
     echo '      Upstream first: if bombay-rs lacks a primitive, file an upstream-request in devrandom-labs/bombay and exit STEP blocked devrandom-labs/bombay#N.'
     failed=1

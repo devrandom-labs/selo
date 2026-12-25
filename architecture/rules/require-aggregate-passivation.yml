@@ -7,12 +7,7 @@ note: |-
   Fix: build the hosting in one chain, e.g. `AggregateHosting::new(Entity).family(..).idle_passivate_after(idle)`,
   as `crates/node/src/storage.rs` does, and escalate store faults with `StoreFaultEscalation`.
 files:
-  - crates/actors/src/**/*.rs
-  - crates/node/src/**/*.rs
-  - crates/gateway/src/**/*.rs
-  - crates/push/src/**/*.rs
-  - crates/dev/src/**/*.rs
-  - crates/mobile/src/**/*.rs
+  - crates/*/src/**/*.rs
 utils:
   # Only pure `#[cfg(test)]`, `#[cfg(kani)]`, or `#[cfg(any(test, kani))]` modules are exempt;
   # mixed production modules like `#[cfg(any(test, unix))]` or `#[cfg(any(test, true))]` are scanned!
@@ -51,34 +46,41 @@ utils:
     any:
       - matches: cfg-test-mod
       - inside: {matches: cfg-test-mod, stopBy: end}
+  # `AggregateHosting`, `bombay::AggregateHosting`, `AggregateHosting::<E>`,
+  # `<AggregateHosting<E>>`, or `<AggregateHosting<E> as Trait>` as a path.
+  hosting-type:
+    any:
+      - {kind: 'identifier, type_identifier', regex: '^(r#)?AggregateHosting$'}
+      - {kind: 'scoped_identifier, scoped_type_identifier', has: {field: name, regex: '^(r#)?AggregateHosting$'}}
+      - {kind: generic_type, has: {field: type, matches: hosting-type}}
+      - {kind: bracketed_type, has: {matches: hosting-type}}
+      - {kind: qualified_type, has: {field: type, matches: hosting-type}}
+  hosting-new-callee:
+    kind: scoped_identifier
+    all:
+      - has: {field: name, regex: '^(r#)?new$'}
+      - has: {field: path, matches: hosting-type}
   hosting-new:
     kind: call_expression
     has:
       field: function
       any:
-        - kind: scoped_identifier
-          all:
-            - has: {field: name, regex: '^(r#)?new$'}
-            - has: {field: path, regex: '(^|::)AggregateHosting(\s*::\s*<[\s\S]*>)?$'}
-        - kind: generic_function
-          has:
-            field: function
-            kind: scoped_identifier
-            all:
-              - has: {field: name, regex: '^(r#)?new$'}
-              - has: {field: path, regex: '(^|::)AggregateHosting(\s*::\s*<[\s\S]*>)?$'}
+        - matches: hosting-new-callee
+        - {kind: generic_function, has: {field: function, matches: hosting-new-callee}}
   passivate-call:
     kind: call_expression
     has:
       field: function
-      kind: field_expression
-      has: {field: field, regex: '^(r#)?idle_passivate_after$'}
+      any:
+        - {kind: field_expression, has: {field: field, regex: '^(r#)?idle_passivate_after$'}}
+        - kind: generic_function
+          has: {field: function, kind: field_expression, has: {field: field, regex: '^(r#)?idle_passivate_after$'}}
   # Walk up the same builder chain only: an argument list, block, or statement ends it.
   in-passivating-chain:
     inside:
       matches: passivate-call
       stopBy:
-        not: {kind: 'call_expression, field_expression, generic_function, try_expression'}
+        not: {kind: 'call_expression, field_expression, generic_function, try_expression, parenthesized_expression'}
 rule:
   all:
     - not: {matches: in-cfg-test}
