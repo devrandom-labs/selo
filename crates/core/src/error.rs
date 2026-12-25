@@ -8,6 +8,7 @@ use alloc::boxed::Box;
 
 use cesr::core::indexer::error::IndexerValidationError;
 use cesr::core::matter::error::MatterBuildError;
+use cesr::core::primitives::PatherError;
 use cesr::crypto::{DigestError, KeyError, SaltError, SignatureError};
 use cesr_stream::ParseError;
 use hpke::HpkeError;
@@ -43,6 +44,35 @@ pub enum FrameValidationError {
         genus_1: Box<EventMessageError>,
         /// Why the frame does not read under the genus 2.00 code table.
         genus_2: Box<EventMessageError>,
+    },
+    /// The frame is one peer exchange (`exn`) message under neither CESR code table.
+    #[error("frame is not one exn message in CESR genus 1.00 ({genus_1}) or 2.00 ({genus_2})")]
+    ExchangeWire {
+        /// Why the frame does not read under the genus 1.00 code table.
+        genus_1: Box<EventMessageError>,
+        /// Why the frame does not read under the genus 2.00 code table.
+        genus_2: Box<EventMessageError>,
+    },
+    /// Attachments could not be framed behind a message body.
+    #[error("CESR attachment framing failed: {source}")]
+    Framing {
+        /// Authoritative frame error.
+        #[source]
+        source: FrameError,
+    },
+    /// Controller indexed signatures could not be encoded as one CESR group.
+    #[error("controller signature group encoding failed: {source}")]
+    SignatureGroup {
+        /// Underlying stream encode error.
+        #[source]
+        source: ParseError,
+    },
+    /// The SAD path of an embedded document has no CESR form.
+    #[error("embedded SAD path encoding failed: {source}")]
+    EmbedPath {
+        /// Underlying path encoding failure.
+        #[source]
+        source: PatherError,
     },
     /// Parsed event was not a rotation (`rot` or `drt`).
     #[error("pending rotation frame must contain a rot or drt event")]
@@ -367,6 +397,14 @@ pub enum ControllerError<E: core::error::Error> {
     /// with conflicting anchors or predecessor SAID.
     #[error("conflicting uncommitted interaction event is already pending at this sequence number")]
     ConflictingPendingInteraction,
+    /// A registry event batch held no event, or more than one interaction may anchor.
+    #[error("registry event batch holds {count} events, expected 1..={max}")]
+    TelBatchSize {
+        /// Number of events in the refused batch.
+        count: usize,
+        /// Largest number of events one interaction may anchor.
+        max: usize,
+    },
     /// Rehydration inputs (`VerifiedKel`, `PendingRotation`, `LastPromotedRotation`) are inconsistent.
     #[error("controller rehydration inputs are inconsistent with verified KEL")]
     InvalidRehydrationState,

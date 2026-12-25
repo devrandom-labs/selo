@@ -168,9 +168,19 @@ pub(crate) fn verify_signed_message_against_kel(
     kel: &VerifiedKel,
     signed_envelope: &[u8],
 ) -> Result<VerifiedEnvelope, VerifyError> {
-    let envelope = parse_single_envelope(signed_envelope, policy)?;
     let mut budget = SignatureBudget::new(policy.max_signature_verification_count());
-    authenticate_parsed_envelope(policy, kel, &envelope, &mut budget)
+    verify_signed_message_within(policy, kel, signed_envelope, &mut budget)
+}
+
+/// [`verify_signed_message_against_kel`], charging `budget` instead of a fresh one.
+pub(crate) fn verify_signed_message_within(
+    policy: VerificationPolicy,
+    kel: &VerifiedKel,
+    signed_envelope: &[u8],
+    budget: &mut SignatureBudget,
+) -> Result<VerifiedEnvelope, VerifyError> {
+    let envelope = parse_single_envelope(signed_envelope, policy)?;
+    authenticate_parsed_envelope(policy, kel, &envelope, budget)
 }
 
 fn parse_single_envelope(
@@ -327,6 +337,11 @@ fn parse_grouped_aid_streams<'a>(
                     kind: tel.event().message_type(),
                 });
             }
+            Message::BlindableTel(btel) => {
+                return Err(VerifyError::UnexpectedBlindableTel {
+                    ilk: btel.event().ilk(),
+                });
+            }
             Message::Exn(_) => {
                 return Err(VerifyError::UnexpectedMessageKind {
                     kind: MessageType::Exn,
@@ -362,7 +377,7 @@ fn parse_grouped_aid_streams<'a>(
     Ok(ordered)
 }
 
-fn genesis_delegator(events: &[PendingEvent<'_>]) -> Option<Identifier<'static>> {
+pub(crate) fn genesis_delegator(events: &[PendingEvent<'_>]) -> Option<Identifier<'static>> {
     match events.first().map(|ev| &ev.event) {
         Some(KeriEvent::DelegatedInception(dip)) => Some(dip.delegator().clone()),
         _ => None,

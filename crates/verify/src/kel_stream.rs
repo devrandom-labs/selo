@@ -59,6 +59,11 @@ pub(crate) fn parse_single_aid_stream<'a>(
                     kind: tel.event().message_type(),
                 });
             }
+            Message::BlindableTel(btel) => {
+                return Err(VerifyError::UnexpectedBlindableTel {
+                    ilk: btel.event().ilk(),
+                });
+            }
             Message::Exn(_) => {
                 return Err(VerifyError::UnexpectedMessageKind {
                     kind: MessageType::Exn,

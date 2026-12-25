@@ -26,7 +26,7 @@ use bombay::remote::TopicRecv;
 use bytes::{Bytes, BytesMut};
 use cesr::core::counter::CounterCodeV1;
 use cesr::core::matter::builder::MatterBuilder;
-use cesr::core::matter::code::{DigestCode, NumberCode};
+use cesr::core::matter::code::{DigestCode, MatterCode};
 use cesr::crypto::digest;
 use cesr_stream::encode::EncodeCount;
 use cesr_stream::group::{ControllerIdxSigs, TransIdxSigGroups};
@@ -153,8 +153,8 @@ struct ReplySigner<'a> {
 fn sign_reply(signer: &ReplySigner<'_>, body: &[u8]) -> Fallible<CesrFrame> {
     let signature = signer.custody.sign_indexed(body, 0, None)?;
     let sequence = MatterBuilder::new()
-        .with_code(NumberCode::Short)
-        .with_raw(signer.establishment_sn.to_be_bytes().to_vec())?
+        .with_code(MatterCode::Salt128)
+        .with_raw(u128::from(signer.establishment_sn).to_be_bytes().to_vec())?
         .build()?;
     let group = TransIdxSigGroups::from_groups(&[(
         MatterBuilder::new().from_qualified_base64(signer.controller.to_qb64().as_bytes())?,

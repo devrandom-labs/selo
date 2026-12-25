@@ -17,6 +17,7 @@ std = [
     "keri-events/std",
     "keri/std",
     "serde/std",
+    "serde_json/std",
     "thiserror/std",
 ]
 
@@ -26,7 +27,7 @@ cesr = { workspace = true, features = ["core", "crypto", "alloc"] }
 cesr-stream = { workspace = true, features = ["alloc"] }
 keri-events = { workspace = true, features = ["alloc"] }
 keri-codec = { workspace = true, features = ["alloc"] }
-keri = { workspace = true, features = ["alloc"] }
+keri = { workspace = true, features = ["alloc", "wire"] }
 blake3 = { version = "1.8.7", default-features = false, features = ["zeroize"] }
 # `cesr` signs Ed25519 by rebuilding the signing key from its seed for every signature. It
 # gets `ed25519-dalek/zeroize` only as a side effect of `ed25519-dalek/alloc`; declaring it
@@ -47,6 +48,7 @@ base64 = { workspace = true }
 bytes = { workspace = true }
 serde = { workspace = true }
 serde_bytes = { workspace = true }
+serde_json = { version = "1", default-features = false, features = ["alloc"] }
 smallvec = { workspace = true }
 thiserror = { workspace = true }
 

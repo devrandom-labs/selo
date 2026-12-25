@@ -173,7 +173,7 @@ impl RecoverySecretKey {
     }
 }
 
-fn is_weak_secret_key(bytes: &[u8; RECOVERY_SECRET_KEY_BYTES]) -> bool {
+pub(super) fn is_weak_secret_key(bytes: &[u8; RECOVERY_SECRET_KEY_BYTES]) -> bool {
     let mut distinct: u32 = 0;
     for (i, byte_i) in bytes.iter().enumerate() {
         let mut seen_before = Choice::from(0u8);

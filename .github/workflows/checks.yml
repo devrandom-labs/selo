@@ -305,10 +305,14 @@ jobs:
           '
 
   mutants_in_diff:
-    name: Diff Mutation Gate
+    name: Diff Mutation Gate (${{ matrix.shard }})
     if: github.event_name == 'pull_request'
     runs-on: ubuntu-latest
-    timeout-minutes: 60
+    timeout-minutes: 150
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: ["0/8", "1/8", "2/8", "3/8", "4/8", "5/8", "6/8", "7/8"]
     permissions:
       actions: write
       contents: read
@@ -330,14 +334,17 @@ jobs:
       - name: Restore and save Nix store
         uses: nix-community/cache-nix-action@7df957e333c1e5da7721f60227dbba6d06080569 # v7
         with:
-          primary-key: nix-mutants-indiff-${{ runner.os }}-${{ hashFiles('Cargo.toml', 'crates/*/Cargo.toml', 'Cargo.lock', 'flake.nix', 'flake.lock') }}
+          primary-key: nix-mutants-indiff-${{ runner.os }}-${{ strategy.job-index }}-${{ hashFiles('Cargo.toml', 'crates/*/Cargo.toml', 'Cargo.lock', 'flake.nix', 'flake.lock') }}
           restore-prefixes-first-match: |
+            nix-mutants-indiff-${{ runner.os }}-${{ strategy.job-index }}-
             nix-mutants-indiff-${{ runner.os }}-
             nix-checks-${{ runner.os }}-
           gc-max-store-size-linux: 1G
 
-      - name: Run cargo-mutants on PR production diff
+      - name: Run cargo-mutants shard on PR production diff
         shell: bash
+        env:
+          MUTANTS_SHARD: ${{ matrix.shard }}
         run: |
           set -euo pipefail
           git fetch --no-tags origin "${{ github.base_ref }}"
@@ -351,18 +358,47 @@ jobs:
             exit 0
           fi
           nix develop -c bash -euo pipefail <<'SH'
+            shard_count=$(cargo-mutants mutants --in-diff pr.diff --shard "$MUTANTS_SHARD" --sharding slice --list | wc -l)
+            echo "Shard ${MUTANTS_SHARD} assigned ${shard_count} mutant(s)."
+            if (( shard_count == 0 )); then
+              echo "No mutants assigned to shard ${MUTANTS_SHARD} — skipping."
+              exit 0
+            fi
+            status=0
+            CARGO_PROFILE_DEV_DEBUG=0 CARGO_PROFILE_TEST_DEBUG=0 \
             PROPTEST_CASES=64 cargo-mutants mutants \
               --in-diff pr.diff \
-              --test-tool nextest \
+              --shard "$MUTANTS_SHARD" \
+              --sharding slice \
+              --test-tool nextest --test-workspace false --jobs 2 \
               --no-shuffle --colors never \
-              --minimum-test-timeout 60
+              --minimum-test-timeout 60 \
+              -- --test-threads 2 || status=$?
+            if [[ "$status" -ne 0 && "$status" -ne 2 ]]; then
+              exit "$status"
+            fi
+            jq -e --slurpfile baseline .cargo/mutants-baseline.json '
+              ($baseline[0].equivalent_mutants // []) as $equiv
+              | ([.outcomes[] | select(.scenario == "Baseline" and .summary == "Success")] | length == 1)
+                and ([.outcomes[] | select(.summary == "Timeout" or .summary == "Failure")] | length == 0)
+                and ([.outcomes[] | select(.summary == "MissedMutant") | .scenario.Mutant.name | select(. as $n | ($equiv | index($n)) == null)] | length == 0)
+            ' mutants.out/outcomes.json >/dev/null || {
+              echo "::error::Unreviewed surviving or timed-out mutants in PR diff (shard ${MUTANTS_SHARD}):" >&2
+              jq -r --slurpfile baseline .cargo/mutants-baseline.json '
+                ($baseline[0].equivalent_mutants // []) as $equiv
+                | .outcomes[]
+                | select(.summary == "Timeout" or .summary == "Failure" or (.summary == "MissedMutant" and (.scenario.Mutant.name as $n | ($equiv | index($n)) == null)))
+                | "  \(.summary): \(.scenario.Mutant.name // "Baseline")"
+              ' mutants.out/outcomes.json >&2
+              exit 1
+            }
           SH
 
       - name: Retain diff mutation evidence
         if: always()
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
-          name: mutants-indiff-${{ github.run_id }}-${{ github.run_attempt }}
+          name: mutants-indiff-shard-${{ strategy.job-index }}-${{ github.run_id }}-${{ github.run_attempt }}
           path: mutants.out/
           if-no-files-found: ignore
           retention-days: 14

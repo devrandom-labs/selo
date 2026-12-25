@@ -11,7 +11,9 @@ use keri::{
 };
 use keri_codec::error::CodecError;
 use keri_codec::{EventMessageError, MessageError, ParsedFrameError, ReceiptMessageError};
-use keri_events::{MessageType, Said};
+use keri_events::{BlindableIlk, MessageType, Said};
+
+pub use crate::blinded_opening::BlindedOpeningError;
 
 /// A signed request whose framing cannot name one signing sender, so its
 /// timeliness cannot be judged.
@@ -129,6 +131,10 @@ pub enum VerifyError {
     /// its seal in the verified issuer key event log.
     #[error(transparent)]
     BlindableRegistry(Box<BlindableRegistryRejection>),
+    /// An opening attached to a blinded registry update states no transaction. One that states
+    /// a transaction but does not fit the update is [`Self::BlindableRegistry`].
+    #[error(transparent)]
+    BlindedOpening(Box<BlindedOpeningError>),
     /// A transaction event log registry message failed framing, canonical
     /// decoding, or SAID verification.
     #[error(transparent)]
@@ -145,6 +151,12 @@ pub enum VerifyError {
     UnexpectedMessageKind {
         /// Unsupported KERI message ilk encountered in the stream.
         kind: MessageType,
+    },
+    /// Stream contained an ACDC v2 blindable TEL message unsupported in KEL-only verification.
+    #[error("unexpected blindable TEL message ilk in KEL stream: {ilk:?}")]
+    UnexpectedBlindableTel {
+        /// Blindable registry event ilk encountered in the KEL stream.
+        ilk: BlindableIlk,
     },
     /// Signed exchange envelope carried unverified `-L` pathed attachments.
     #[error("signed exchange envelope contains unverified pathed attachments")]

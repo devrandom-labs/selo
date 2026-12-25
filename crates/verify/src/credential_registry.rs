@@ -64,6 +64,47 @@ fn rejected(source: RegistryRejection) -> VerifyError {
     VerifyError::CredentialRegistry(Box::new(source))
 }
 
+/// Seed a registry from its parsed inception message.
+pub(crate) fn incept_registry(
+    message: &TelMessage<'_>,
+    issuer: &VerifiedKel,
+) -> Result<RegistryState, VerifyError> {
+    RegistryState::incept(&anchored(message, issuer), &issuer.state()).map_err(rejected)
+}
+
+/// Seed a credential's state from its parsed issuance message.
+pub(crate) fn incept_credential(
+    registry: &RegistryState,
+    message: &TelMessage<'_>,
+    issuer: &VerifiedKel,
+) -> Result<CredentialState, VerifyError> {
+    let state = issuer.state();
+    let evidence = TelEvidence::Issuer {
+        state: &state,
+        anchor: None,
+    };
+    CredentialState::incept(registry, &anchored(message, issuer), &evidence).map_err(rejected)
+}
+
+/// The state that follows `credential` once `message` is accepted.
+pub(crate) fn extend_credential(
+    registry: &RegistryState,
+    credential: &CredentialState,
+    message: &TelMessage<'_>,
+    issuer: &VerifiedKel,
+) -> Result<CredentialState, VerifyError> {
+    let state = issuer.state();
+    let evidence = TelEvidence::Issuer {
+        state: &state,
+        anchor: None,
+    };
+    let mut extended = credential.clone();
+    extended
+        .ingest_mut(registry, &anchored(message, issuer), &evidence)
+        .map_err(rejected)?;
+    Ok(extended)
+}
+
 pub(crate) fn incept(
     policy: VerificationPolicy,
     signed_inception: &[u8],
@@ -71,7 +112,7 @@ pub(crate) fn incept(
 ) -> Result<RegistryState, VerifyError> {
     issuer.require_witness_floor(policy)?;
     let message = parse_single_registry_event(policy, signed_inception)?;
-    RegistryState::incept(&anchored(&message, issuer), &issuer.state()).map_err(rejected)
+    incept_registry(&message, issuer)
 }
 
 pub(crate) fn issue(
@@ -82,12 +123,7 @@ pub(crate) fn issue(
 ) -> Result<CredentialState, VerifyError> {
     issuer.require_witness_floor(policy)?;
     let message = parse_single_registry_event(policy, signed_issuance)?;
-    let state = issuer.state();
-    let evidence = TelEvidence::Issuer {
-        state: &state,
-        anchor: None,
-    };
-    CredentialState::incept(registry, &anchored(&message, issuer), &evidence).map_err(rejected)
+    incept_credential(registry, &message, issuer)
 }
 
 pub(crate) fn revoke(
@@ -99,14 +135,5 @@ pub(crate) fn revoke(
 ) -> Result<CredentialState, VerifyError> {
     issuer.require_witness_floor(policy)?;
     let message = parse_single_registry_event(policy, signed_revocation)?;
-    let state = issuer.state();
-    let evidence = TelEvidence::Issuer {
-        state: &state,
-        anchor: None,
-    };
-    let mut revoked = credential.clone();
-    revoked
-        .ingest_mut(registry, &anchored(&message, issuer), &evidence)
-        .map_err(rejected)?;
-    Ok(revoked)
+    extend_credential(registry, credential, &message, issuer)
 }

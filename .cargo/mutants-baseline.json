@@ -1,6 +1,7 @@
 {
   "equivalent_mutants": [
     "crates/core/src/recovery/kit.rs:66:9: replace RecoveryKit::version -> u8 with 1",
+    "crates/core/src/recovery/prf.rs:167:9: replace PrfRecoveryKit::version -> u8 with 1",
     "crates/verify/src/kel.rs:698:9: replace || with && in validate_event_onto_snapshot"
   ],
   "floors": {

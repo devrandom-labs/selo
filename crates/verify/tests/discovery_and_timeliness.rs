@@ -14,7 +14,7 @@ use bytes::BytesMut;
 use cesr::core::counter::CounterCodeV1;
 use cesr::core::indexer::code::IndexMode;
 use cesr::core::matter::builder::MatterBuilder;
-use cesr::core::matter::code::{DigestCode, NumberCode};
+use cesr::core::matter::code::{DigestCode, MatterCode};
 use cesr::core::version::CesrVersion;
 use cesr::crypto::digest;
 use cesr_stream::encode::EncodeCount;
@@ -681,8 +681,8 @@ impl SigningEstablishment<'_> {
             .map(|(key, index)| key.signing.sign_indexed(body, index, IndexMode::Both))
             .collect::<Result<Vec<_>, _>>()?;
         let sequence = MatterBuilder::new()
-            .with_code(NumberCode::Short)
-            .with_raw(self.sn.to_be_bytes().to_vec())?
+            .with_code(MatterCode::Salt128)
+            .with_raw(u128::from(self.sn).to_be_bytes().to_vec())?
             .build()?;
         Ok(TransIdxSigGroups::from_groups(&[(
             MatterBuilder::new().from_qualified_base64(self.prefix.to_qb64b())?,

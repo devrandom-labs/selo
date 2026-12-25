@@ -859,6 +859,9 @@ fn lift_infallible_error<E: core::error::Error>(
         ControllerError::ConflictingPendingInteraction => {
             ControllerError::ConflictingPendingInteraction
         }
+        ControllerError::TelBatchSize { count, max } => {
+            ControllerError::TelBatchSize { count, max }
+        }
         ControllerError::InvalidRehydrationState => ControllerError::InvalidRehydrationState,
         ControllerError::SignerPositionUnaddressable { source } => {
             ControllerError::SignerPositionUnaddressable { source }
@@ -907,7 +910,7 @@ fn sole_signer_reach<E: core::error::Error>(
         .map_err(|source| ControllerError::SignerPositionUnaddressable { source })
 }
 
-fn locate_active_key_index<E: core::error::Error>(
+pub(crate) fn locate_active_key_index<E: core::error::Error>(
     keys: &[VerifyingKey<'_>],
     target: &VerifyingKey<'_>,
 ) -> Result<u32, ControllerError<E>> {

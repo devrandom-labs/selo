@@ -10,6 +10,7 @@ use aes_gcm::{Aes256Gcm, KeyInit};
 use argon2::{Algorithm, Argon2, Block, Version};
 use hkdf::{HkdfExtract, InvalidLength};
 use hpke::rand_core::CryptoRng;
+use keri_events::Digest;
 use secrecy::{ExposeSecret, ExposeSecretMut, SecretBox};
 use sha2::Sha512;
 use subtle::ConstantTimeEq;
@@ -122,7 +123,11 @@ pub fn open_recovery_kit(
     }
     let aad = build_aead_aad(&header, &kit.key_commitment);
     let plaintext = decrypt_recovery_payload(&derived.kek, &kit.nonce, &aad, &kit.ciphertext)?;
-    let card = verify_decrypted_recovery_card(kit, &plaintext)?;
+    let card = verify_decrypted_recovery_card(
+        kit.key_algorithm,
+        &kit.pre_rotation_commitment,
+        &plaintext,
+    )?;
     Ok(OpenedRecoveryKit {
         aid: kit.aid.clone(),
         card,
@@ -153,13 +158,6 @@ pub(super) fn derive_recovery_keys(
         .map_err(|reason| RecoveryError::Argon2 { reason })?;
     drop(blocks);
 
-    let mut extract = HkdfExtract::<Sha512>::new(Some(header.salt));
-    extract.input_ikm(argon2_out.expose_secret());
-    extract.input_ikm(secret_key.expose());
-    let (prk, hkdf) = extract.finalize();
-    let prk_guard = Zeroizing::new(prk);
-    drop(argon2_out);
-
     let aid_qb64 = header.aid.to_qb64();
     let commit_qb64 = header.pre_rotation_commitment.to_qb64();
     let Ok(aid_len_u16) = u16::try_from(aid_qb64.len()) else {
@@ -187,11 +185,32 @@ pub(super) fn derive_recovery_keys(
         commit_qb64.as_bytes(),
     ];
 
+    expand_recovery_secret(
+        header.salt,
+        &[argon2_out.expose_secret(), secret_key.expose()],
+        &info_parts,
+    )
+}
+
+/// Derive a KEK and the commitment that binds it with `HKDF-SHA512`.
+///
+/// `ikm_parts` and `info_parts` are each read as one concatenated input. The extracted key is
+/// wiped before this returns, which `Hkdf::new` would not do.
+pub(super) fn expand_recovery_secret(
+    salt: &[u8; RECOVERY_SALT_BYTES],
+    ikm_parts: &[&[u8]],
+    info_parts: &[&[u8]],
+) -> Result<DerivedRecoveryKeys, RecoveryError> {
+    let mut extract = HkdfExtract::<Sha512>::new(Some(salt));
+    for part in ikm_parts {
+        extract.input_ikm(part);
+    }
+    let (prk, hkdf) = extract.finalize();
+    let _prk = Zeroizing::new(prk);
     let mut okm = SecretBox::new(Box::new([0u8; RECOVERY_HKDF_OKM_BYTES]));
-    if let Err(InvalidLength) = hkdf.expand_multi_info(&info_parts, okm.expose_secret_mut()) {
+    if let Err(InvalidLength) = hkdf.expand_multi_info(info_parts, okm.expose_secret_mut()) {
         return Err(RecoveryError::HkdfLength);
     }
-    drop(prk_guard);
 
     let kek = SecretBox::init_with_mut(|dst: &mut [u8; RECOVERY_SEED_BYTES]| {
         dst.copy_from_slice(&okm.expose_secret()[..RECOVERY_SEED_BYTES]);
@@ -298,12 +317,13 @@ pub(super) fn decrypt_recovery_payload(
     }
 }
 
-fn verify_decrypted_recovery_card(
-    kit: &RecoveryKit,
+pub(super) fn verify_decrypted_recovery_card(
+    key_algorithm: KeyAlgorithm,
+    pre_rotation_commitment: &Digest<'_>,
     plaintext: &SecretBox<[u8; RECOVERY_PLAINTEXT_BYTES]>,
 ) -> Result<RecoveryCard, RecoveryError> {
     let raw = plaintext.expose_secret();
-    if raw[0] != RECOVERY_CARD_VERSION_V1 || raw[1] != kit.key_algorithm.domain_tag() {
+    if raw[0] != RECOVERY_CARD_VERSION_V1 || raw[1] != key_algorithm.domain_tag() {
         return Err(RecoveryError::DecryptionFailed);
     }
     let seed_box = SecretBox::init_with_mut(|dst: &mut [u8; RECOVERY_SEED_BYTES]| {
@@ -312,11 +332,11 @@ fn verify_decrypted_recovery_card(
     let Ok(seed) = SecretSeed::from_secret_box(seed_box) else {
         return Err(RecoveryError::DecryptionFailed);
     };
-    let Ok(card) = RecoveryCard::from_seed(kit.key_algorithm, seed) else {
+    let Ok(card) = RecoveryCard::from_seed(key_algorithm, seed) else {
         return Err(RecoveryError::DecryptionFailed);
     };
     let Ok(commit_match) =
-        verify_pre_rotation_commitment(&card.verifying_key(), &kit.pre_rotation_commitment)
+        verify_pre_rotation_commitment(&card.verifying_key(), pre_rotation_commitment)
     else {
         return Err(RecoveryError::DecryptionFailed);
     };
