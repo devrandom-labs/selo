@@ -1,0 +1,62 @@
+name: mutants-sweep
+
+# Scheduled / manual full-crate mutation sweep (`nix build .#mutants -L`) against
+# `.cargo/mutants-baseline.json` (`mutants-gate`). Per-PR diff mutation gating runs
+# directly inside the required `Nix Flake Check` gate in `.github/workflows/checks.yml`.
+on:
+  schedule:
+    - cron: '17 4 * * *'
+  workflow_dispatch:
+
+concurrency:
+  group: mutants-sweep-${{ github.ref }}
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+
+jobs:
+  mutants-sweep:
+    runs-on: ubuntu-latest
+    timeout-minutes: 240
+    permissions:
+      actions: write
+      contents: read
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+
+      - name: Install Nix
+        uses: nixbuild/nix-quick-install-action@9f63be77f412a248c9d9a65a4c82cf066cdf8f0c # v35
+        with:
+          nix_conf: |
+            experimental-features = nix-command flakes
+            accept-flake-config = true
+            keep-env-derivations = true
+            keep-outputs = true
+
+      - name: Restore and save Nix store
+        uses: nix-community/cache-nix-action@7df957e333c1e5da7721f60227dbba6d06080569 # v7
+        with:
+          primary-key: nix-mutants-sweep-${{ runner.os }}-${{ hashFiles('Cargo.toml', 'crates/*/Cargo.toml', 'Cargo.lock', 'flake.nix', 'flake.lock') }}
+          restore-prefixes-first-match: |
+            nix-mutants-sweep-${{ runner.os }}-
+            nix-checks-${{ runner.os }}-
+          gc-max-store-size-linux: 1G
+
+      - name: Run full selo-verify and selo-core mutation baseline gate
+        shell: bash
+        run: nix build .#mutants -L
+
+      - name: Publish mutation summary
+        if: always()
+        shell: bash
+        run: |
+          if [[ -f ./result/mutants-gate-report.txt ]]; then
+            {
+              echo "### Mutation coverage (selo-verify & selo-core)"
+              echo '```'
+              cat ./result/mutants-gate-report.txt
+              echo '```'
+            } >> "$GITHUB_STEP_SUMMARY"
+          fi

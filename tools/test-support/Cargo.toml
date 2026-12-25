@@ -1,0 +1,11 @@
+[package]
+name = "selo-test-support"
+version = "0.1.0"
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish = false
+description = "Adversarial torture harnesses for Selo verification (BoundedAllocTracker, StepwiseCancelRunner, CanonicalBfsExplorer)"
+
+[lints]
+workspace = true

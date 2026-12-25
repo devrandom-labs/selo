@@ -11,6 +11,7 @@ members = [
     "crates/push",
     "crates/gateway",
     "tools/mutants-gate",
+    "tools/test-support",
 ]
 exclude = [
     "fuzz",
@@ -67,6 +68,7 @@ selo-core = { version = "0.1.0", path = "crates/core", default-features = false 
 selo-bombay = { version = "0.1.0", path = "crates/bombay" }
 selo-actors = { version = "0.1.0", path = "crates/actors" }
 selo-store-conformance = { version = "0.1.0", path = "crates/store-conformance" }
+selo-test-support = { version = "0.1.0", path = "tools/test-support" }
 
 [workspace.lints.rust]
 unsafe_code = "deny"
@@ -97,4 +99,10 @@ opt-level = 3
 opt-level = 3
 
 [profile.dev.package.keccak]
+opt-level = 3
+
+[profile.dev.package.argon2]
+opt-level = 3
+
+[profile.dev.package.blake2]
 opt-level = 3

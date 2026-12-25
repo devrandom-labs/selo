@@ -289,7 +289,14 @@ fn delegation_lifecycle_dip_ixn_anchor_drt_and_establishment_only_anchor() -> Te
     )?;
     // `interact` latches `PendingInteraction` without advancing `committed_sn` before KEL commit.
     assert_eq!(root_ctrl.committed_sn(), SequenceNo::ZERO);
-    assert!(root_ctrl.pending_interaction().is_some());
+    let latched = root_ctrl
+        .pending_interaction()
+        .ok_or("expected pending_interaction")?;
+    assert_eq!(latched.aid(), root_ctrl.aid());
+    assert_eq!(latched.prior_said(), root_ctrl.latest_said());
+    assert_eq!(latched.interaction_said(), &anchor_ixn1.interaction_said);
+    assert_eq!(latched.sn(), SequenceNo::new(1));
+    assert_eq!(latched.interaction_frame(), &anchor_ixn1.interaction_frame);
     root_stream.extend_from_slice(anchor_ixn1.interaction_frame.as_bytes());
     let root_kel1 = verifier().verify_kel_stream(&root_stream)?;
     root_ctrl.observe_kel(&root_kel1)?;
@@ -321,8 +328,13 @@ fn delegation_lifecycle_dip_ixn_anchor_drt_and_establishment_only_anchor() -> Te
     let del_kel1 = verifier().verify_delegated_kel_stream(&del_stream, &root_kel2)?;
     let del_fin = finalize_rotation(&mut del_ctrl, &mut del_custody, &del_kel1, del_cmd)?;
     assert_eq!(del_fin.active_generation, 1);
+    Ok(())
+}
 
-    // 2. EstablishmentOnly Root AID forbids `interact` and anchors child `dip` via Root `rot`.
+#[test]
+#[cfg_attr(miri, ignore)]
+fn establishment_only_root_forbids_interact_and_anchors_child_via_rot() -> TestOutcome {
+    // EstablishmentOnly Root AID forbids `interact` and anchors child `dip` via Root `rot`.
     let mut eo_custody = SoftwareCustody::from_seed(KeyAlgorithm::Ed25519, seed_from_byte(45)?)?;
     let eo_cfg =
         InceptionConfig::from_custody(&eo_custody)?.with_config_traits(vec![ConfigTrait::EstOnly]);

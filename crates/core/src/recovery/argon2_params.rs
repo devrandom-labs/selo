@@ -117,13 +117,4 @@ impl Argon2Params {
         )
         .map_err(|reason| RecoveryError::Argon2 { reason })
     }
-
-    #[cfg(test)]
-    pub(super) const fn fast_test() -> Self {
-        Self {
-            memory_kib: 8,
-            iterations: 1,
-            parallelism: 1,
-        }
-    }
 }

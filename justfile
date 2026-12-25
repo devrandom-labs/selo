@@ -10,13 +10,7 @@ local-gate:
     cargo test --locked -p selo-node --features postgres --test postgres_store_conformance
     cargo clippy --locked --workspace --all-targets --all-features -- -D warnings
     RUSTDOCFLAGS="-D warnings" cargo doc --locked --workspace --no-deps
-    ! cargo tree -p selo-verify --no-default-features | grep -E "mnesis|tokio|bombay|zenoh|axum|fjall|sqlx|jsonschema"
-    ! cargo tree -p selo-core --no-default-features | grep -E "mnesis|tokio|bombay|zenoh|axum|fjall|sqlx|jsonschema"
-    ! cargo tree -p selo-bombay | grep -E "axum|fjall|mnesis-postgres|sqlx"
-    ! cargo tree -p selo-actors --edges normal,build | grep -E "axum|fjall|mnesis-postgres|sqlx|kms"
-    ! cargo tree -p selo-node | grep -E "axum"
-    ! cargo tree -p selo-push --edges normal,build | grep -E "axum|fjall|mnesis-fjall|mnesis-postgres|sqlx"
-    ! cargo tree -p selo-gateway --edges normal,build | grep -E "fjall|mnesis-fjall|mnesis-postgres|sqlx"
+    bash architecture/layer-isolation.sh
 
 # Full Nix CI gate.
 gate:

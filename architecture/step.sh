@@ -16,8 +16,8 @@ repo_root=$(git rev-parse --show-toplevel)
 cd -- "$repo_root"
 
 if ! git rev-parse --verify --quiet "$base^{commit}" > /dev/null; then
-  echo "step: base $base not found; skipped"
-  exit 0
+  echo "error[step-base]: base revision '$base' not found (failing closed)" >&2
+  exit 1
 fi
 
 changed_files=$(git diff --no-renames --name-only "$base...HEAD")
@@ -27,7 +27,7 @@ failed=0
 # 1. Rule files and code change in separate steps.
 mixed=$(printf '%s\n' "$changed_files" | awk '
   /^(AGENTS\.md|CLAUDE\.md|\.agents\/|\.claude\/|\.githooks\/|architecture\/)/ { rules = 1 }
-  /^(crates|tools|fuzz)\// { code = 1 }
+  /^(crates|tools|fuzz|packages|apps)\// { code = 1 }
   END { print (rules && code) + 0 }')
 
 if [ "$mixed" -eq 1 ]; then
@@ -70,10 +70,14 @@ elif [ "$attributed_status" -ne 0 ]; then
 fi
 
 # 3b. Run Selo AST rules (`architecture/sgconfig.yml`, including `no-actor-escape`)
-#     when Rust source or AST rules change.
-if printf '%s\n' "$changed_files" | grep -Eq '^(crates|tools|fuzz)/.*\.rs$|^architecture/(sgconfig\.yml|rules/.*\.yml)$'; then
+#     and static anti-gaming locks (`architecture/verify-antigame.sh`) when Rust, rules, or mutants config change.
+if printf '%s\n' "$changed_files" | grep -Eq '^(crates|tools|fuzz)/.*\.rs$|^architecture/(sgconfig\.yml|verify-antigame\.sh|rules/.*\.yml)$|^\.cargo/mutants'; then
   if ! ast-grep scan --config "$here/sgconfig.yml" --error crates tools fuzz; then
     echo "error[ast-rules]: ast-grep architecture rules failed"
+    failed=1
+  fi
+  if ! HARNESS_ROLE=check STEP_BASE="$base" bash "$here/verify-antigame.sh"; then
+    echo "error[antigame]: anti-gaming checks failed"
     failed=1
   fi
 fi
@@ -314,38 +318,11 @@ if [ "$oracle_edits" -gt 0 ]; then
   fi
 fi
 
-# 8. HLD §3.1 crate dependency isolation when manifests or lockfile change.
-check_forbidden() {
-  local crate=$1 pattern=$2
-  shift 2
-  local tree
-  if ! tree=$(cargo tree --locked -p "$crate" --edges normal,build --target all "$@"); then
-    echo "error[layer-isolation]: cargo tree failed for $crate ($*)"
-    failed=1
-    return 0
-  fi
-  if printf '%s\n' "$tree" | grep -Eq "$pattern"; then
-    echo "error[layer-isolation]: HLD §3.1 crate isolation violated for $crate ($*)"
-    printf '%s\n' "$tree" | grep -E "$pattern"
+# 8. Selo v3.2 §3.1 14-crate dependency isolation when manifests, lockfile, or isolation script change.
+if printf '%s\n' "$changed_files" | grep -Eq '^(Cargo\.toml|Cargo\.lock|crates/[^/]+/Cargo\.toml|architecture/layer-isolation\.sh)$'; then
+  if ! bash "$here/layer-isolation.sh"; then
     failed=1
   fi
-}
-
-if printf '%s\n' "$changed_files" | grep -Eq '^(Cargo\.toml|Cargo\.lock|crates/[^/]+/Cargo\.toml)$'; then
-  verify_core_banned='(^|[[:space:]])(mnesis|tokio|bombay|zenoh|axum|fjall|sqlx|jsonschema)([-_][a-z0-9_-]+)? v'
-  bombay_banned='(^|[[:space:]])(axum|fjall|mnesis[-_]postgres|sqlx)([-_][a-z0-9_-]+)? v'
-  node_banned='(^|[[:space:]])axum([-_][a-z0-9_-]+)? v'
-
-  check_forbidden selo-verify "$verify_core_banned" --no-default-features
-  check_forbidden selo-verify "$verify_core_banned"
-  check_forbidden selo-verify "$verify_core_banned" --all-features
-  check_forbidden selo-core "$verify_core_banned" --no-default-features
-  check_forbidden selo-core "$verify_core_banned"
-  check_forbidden selo-core "$verify_core_banned" --all-features
-  check_forbidden selo-bombay "$bombay_banned"
-  check_forbidden selo-bombay "$bombay_banned" --all-features
-  check_forbidden selo-node "$node_banned"
-  check_forbidden selo-node "$node_banned" --all-features
 fi
 
 [ "$failed" -eq 0 ] || exit 1

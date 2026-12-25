@@ -11,9 +11,10 @@ Selo follows [Patstack](skills/patstack/SKILL.md) and [`docs/high-level-design.m
 
 | Lane | Board Workstreams | Owns |
 | --- | --- | --- |
-| `identity` | `Identity`, `Shared` | `crates/verify/`, `crates/core/` (`#![no_std]` + `alloc` / `wasm32`) |
-| `network` | `Network` | `crates/bombay/`, `crates/node/` (pure meshed Bombay, zero HTTP/Axum) |
-| `nix` | `DevOps` | `flake.nix`, `flake.lock`, `justfile`, `.github/`, `deny.toml`, `ops/` |
+| `identity` | `Identity`, `Shared` | `crates/verify/`, `crates/core/`, `crates/schemas/`, `fuzz/` (`#![no_std]` + `alloc` / `wasm32` + SAID schemas) |
+| `network` | `Network` | `crates/bombay/`, `crates/actors/`, `crates/store-conformance/`, `crates/node/`, `crates/kms-pkcs11/`, `crates/push/` (pure meshed Bombay, zero HTTP/Axum) |
+| `edge` | `Edge` | `crates/gateway/`, `crates/dev/`, `crates/ffi/`, `crates/mobile/`, `crates/wasm/`, `packages/`, `apps/` |
+| `nix` | `DevOps` | `flake.nix`, `flake.lock`, `nix/`, `justfile`, `.github/`, `deny.toml`, `ops/`, `rust-toolchain.toml`, `tools/` |
 
 ## Models
 
@@ -25,4 +26,4 @@ Selo shares the host's two-family model policy (`architecture/budget.sh`):
 ## Verification Gates
 
 1. `nix develop -c just local-gate` (`fmt`, `no_std`, `cargo test --workspace --all-targets`, `clippy -D warnings`, `rustdoc -D warnings`, and HLD §3.1 `cargo tree` dependency-isolation checks).
-2. PR CI: `Nix Flake Check` (`.github/workflows/checks.yml`) and `cargo-deny` (`.github/workflows/deny.yml`).
+2. PR CI: `Nix Flake Check` (`.github/workflows/checks.yml` — aggregating `flake_shards` incl. `selo-antigame-selftest`, `fuzz_and_miri`, `kani`, and `mutants_in_diff`), `cargo-deny` (`.github/workflows/deny.yml`), and nightly full-baseline `mutants-sweep` (`.github/workflows/mutants.yml`).
