@@ -137,13 +137,6 @@ hand_rolled_dot_split=$(awk '
   END { print c + 0 }
 ' "${files[@]}")
 
-# Duplicate ticket-map worker actors (`BTreeMap<*Ticket, ...>`; extract one shared `TicketedServiceActor` instead of copy-pasting).
-ticket_map_worker=$(awk '
-  /^[[:space:]]*\/\// { next }
-  /BTreeMap<[[:space:]]*[A-Za-z0-9_:]*Ticket[[:space:]]*,/ { c++ }
-  END { print c + 0 }
-' "${files[@]}")
-
 # Manual big/little-endian TLV byte packing (`(from|to)_(be|le)_bytes(`; prefer `ciborium`, `postcard`, or `LengthDelimitedCodec`).
 hand_rolled_endian=$(awk '
   /^[[:space:]]*\/\// { next }
@@ -151,7 +144,26 @@ hand_rolled_endian=$(awk '
   END { print c + 0 }
 ' "${files[@]}")
 
+# OTP anti-ad-hoc actor signals (AGENTS.md rule #10), counted with the otp-*
+# rules in rust.yml so multi-line headers and generics cannot evade a line regex:
+# raw `impl Behavior` mailbox loops, `BTreeMap<*Ticket, ..>` ticket-map workers,
+# unbounded `VecDeque<*Command>` struct fields, and App `.actor(..)` /
+# `.actor_with(..)` registrations without a supervision marker in the app crates.
+otp_signals() {
+  ast-grep scan --config "$work/sgconfig.yml" \
+    --filter '^otp-(raw-behavior-impl|ticket-map-worker|in-actor-command-queue|unsupervised-app-actor)$' \
+    --json=stream -- "${files[@]}" |
+    jq -rs --arg root "$work/tree/" '
+      def rule($id): map(select(.ruleId == $id));
+      def app_crate: (.file | ltrimstr($root)) | test("^crates/(node|gateway|push|dev|mobile)/src/");
+      "in-actor-command-queue\t\(rule("otp-in-actor-command-queue") | length)",
+      "raw-behavior-impl\t\(rule("otp-raw-behavior-impl") | length)",
+      "ticket-map-worker\t\(rule("otp-ticket-map-worker") | length)",
+      "unsupervised-app-actor\t\(rule("otp-unsupervised-app-actor") | map(select(app_crate)) | length)"'
+}
+
 dto=$(hidden_dto)
+otp=$(otp_signals)
 
 {
 printf 'seqcst-ordering\t%s\n' "$seqcst"
@@ -163,7 +175,7 @@ printf 'manual-remote-actor\t%s\n' "$manual_remote"
 printf 'ball-of-mud-error\t%s\n' "$bom"
 printf 'hand-rolled-jwk-json\t%s\n' "$hand_rolled_jwk_json"
 printf 'hand-rolled-dot-token-split\t%s\n' "$hand_rolled_dot_split"
-printf 'ticket-map-worker\t%s\n' "$ticket_map_worker"
 printf 'hand-rolled-endian-codec\t%s\n' "$hand_rolled_endian"
 printf '%s\n' "$dto"
+printf '%s\n' "$otp"
 } | sort

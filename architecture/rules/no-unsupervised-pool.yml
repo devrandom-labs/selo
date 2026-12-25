@@ -1,0 +1,93 @@
+id: no-unsupervised-pool
+language: Rust
+severity: error
+message: Selo worker pools must state their supervision at the registration site; `.workers(n)` / `.keyed_workers(n)` must chain `.supervise()` or `.restart_limit(..)`, and `.unsupervised()` is forbidden in production code.
+note: |-
+  Source: AGENTS.md rule #10, Canonical OTP Supervision & Zero-Ad-Hoc Actor Law.
+  Fix: register `Actor.workers(n).supervise()` (FIFO pool) or `Actor.keyed_workers(n).supervise()` with
+  `.retention(KeyRetentionPolicy::EvictIdleLru)` and `.expose_keyed()` (keyed pool). Keep `.supervise()`
+  explicit even where a bombay-rs release supervises pools by default, so the policy stays visible in code.
+files:
+  - crates/actors/src/**/*.rs
+  - crates/node/src/**/*.rs
+  - crates/gateway/src/**/*.rs
+  - crates/push/src/**/*.rs
+  - crates/dev/src/**/*.rs
+  - crates/mobile/src/**/*.rs
+utils:
+  # Only pure `#[cfg(test)]`, `#[cfg(kani)]`, or `#[cfg(any(test, kani))]` modules are exempt;
+  # mixed production modules like `#[cfg(any(test, unix))]` or `#[cfg(any(test, true))]` are scanned!
+  cfg-test-attr:
+    kind: attribute_item
+    has:
+      kind: attribute
+      all:
+        - has: {kind: identifier, regex: '^(r#)?cfg$'}
+        - has:
+            field: arguments
+            kind: token_tree
+            all:
+              - has: {kind: identifier, regex: '^(r#)?(test|kani)$', stopBy: end}
+              - not:
+                  has:
+                    stopBy: end
+                    not:
+                      any:
+                        - {regex: '^(\(|\)|,)$'}
+                        - {kind: token_tree}
+                        - {kind: line_comment}
+                        - {kind: block_comment}
+                        - {kind: identifier, regex: '^(r#)?(test|kani|any)$'}
+  cfg-test-mod:
+    kind: mod_item
+    follows:
+      matches: cfg-test-attr
+      stopBy:
+        not:
+          any:
+            - {kind: attribute_item}
+            - {kind: line_comment}
+            - {kind: block_comment}
+  in-cfg-test:
+    any:
+      - matches: cfg-test-mod
+      - inside: {matches: cfg-test-mod, stopBy: end}
+  # `.name(..)` or `.name::<..>(..)` method calls; `field_identifier` is the method name.
+  unsupervised-call:
+    kind: call_expression
+    has:
+      field: function
+      any:
+        - {kind: field_expression, has: {field: field, regex: '^(r#)?unsupervised$'}}
+        - kind: generic_function
+          has: {field: function, kind: field_expression, has: {field: field, regex: '^(r#)?unsupervised$'}}
+  pool-call:
+    kind: call_expression
+    has:
+      field: function
+      any:
+        - {kind: field_expression, has: {field: field, regex: '^(r#)?(workers|keyed_workers)$'}}
+        - kind: generic_function
+          has: {field: function, kind: field_expression, has: {field: field, regex: '^(r#)?(workers|keyed_workers)$'}}
+  supervise-call:
+    kind: call_expression
+    has:
+      field: function
+      any:
+        - {kind: field_expression, has: {field: field, regex: '^(r#)?(supervise|restart_limit)$'}}
+        - kind: generic_function
+          has: {field: function, kind: field_expression, has: {field: field, regex: '^(r#)?(supervise|restart_limit)$'}}
+  # Walk up the same builder chain only: an argument list, block, or statement ends it.
+  in-supervised-chain:
+    inside:
+      matches: supervise-call
+      stopBy:
+        not: {kind: 'call_expression, field_expression, generic_function, try_expression'}
+rule:
+  all:
+    - not: {matches: in-cfg-test}
+    - any:
+        - matches: unsupervised-call
+        - all:
+            - matches: pool-call
+            - not: {matches: in-supervised-chain}

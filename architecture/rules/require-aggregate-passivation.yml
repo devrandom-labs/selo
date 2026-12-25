@@ -1,0 +1,86 @@
+id: require-aggregate-passivation
+language: Rust
+severity: error
+message: Every `AggregateHosting::new(..)` registration must chain `.idle_passivate_after(..)` so hosted entities stay bounded in memory.
+note: |-
+  Source: AGENTS.md rule #10, Canonical OTP Supervision & Zero-Ad-Hoc Actor Law (bounded hosted entities).
+  Fix: build the hosting in one chain, e.g. `AggregateHosting::new(Entity).family(..).idle_passivate_after(idle)`,
+  as `crates/node/src/storage.rs` does, and escalate store faults with `StoreFaultEscalation`.
+files:
+  - crates/actors/src/**/*.rs
+  - crates/node/src/**/*.rs
+  - crates/gateway/src/**/*.rs
+  - crates/push/src/**/*.rs
+  - crates/dev/src/**/*.rs
+  - crates/mobile/src/**/*.rs
+utils:
+  # Only pure `#[cfg(test)]`, `#[cfg(kani)]`, or `#[cfg(any(test, kani))]` modules are exempt;
+  # mixed production modules like `#[cfg(any(test, unix))]` or `#[cfg(any(test, true))]` are scanned!
+  cfg-test-attr:
+    kind: attribute_item
+    has:
+      kind: attribute
+      all:
+        - has: {kind: identifier, regex: '^(r#)?cfg$'}
+        - has:
+            field: arguments
+            kind: token_tree
+            all:
+              - has: {kind: identifier, regex: '^(r#)?(test|kani)$', stopBy: end}
+              - not:
+                  has:
+                    stopBy: end
+                    not:
+                      any:
+                        - {regex: '^(\(|\)|,)$'}
+                        - {kind: token_tree}
+                        - {kind: line_comment}
+                        - {kind: block_comment}
+                        - {kind: identifier, regex: '^(r#)?(test|kani|any)$'}
+  cfg-test-mod:
+    kind: mod_item
+    follows:
+      matches: cfg-test-attr
+      stopBy:
+        not:
+          any:
+            - {kind: attribute_item}
+            - {kind: line_comment}
+            - {kind: block_comment}
+  in-cfg-test:
+    any:
+      - matches: cfg-test-mod
+      - inside: {matches: cfg-test-mod, stopBy: end}
+  hosting-new:
+    kind: call_expression
+    has:
+      field: function
+      any:
+        - kind: scoped_identifier
+          all:
+            - has: {field: name, regex: '^(r#)?new$'}
+            - has: {field: path, regex: '(^|::)AggregateHosting(\s*::\s*<[\s\S]*>)?$'}
+        - kind: generic_function
+          has:
+            field: function
+            kind: scoped_identifier
+            all:
+              - has: {field: name, regex: '^(r#)?new$'}
+              - has: {field: path, regex: '(^|::)AggregateHosting(\s*::\s*<[\s\S]*>)?$'}
+  passivate-call:
+    kind: call_expression
+    has:
+      field: function
+      kind: field_expression
+      has: {field: field, regex: '^(r#)?idle_passivate_after$'}
+  # Walk up the same builder chain only: an argument list, block, or statement ends it.
+  in-passivating-chain:
+    inside:
+      matches: passivate-call
+      stopBy:
+        not: {kind: 'call_expression, field_expression, generic_function, try_expression'}
+rule:
+  all:
+    - not: {matches: in-cfg-test}
+    - matches: hosting-new
+    - not: {matches: in-passivating-chain}

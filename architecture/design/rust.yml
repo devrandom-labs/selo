@@ -458,3 +458,119 @@ rule:
   any:
     - inside: {kind: function_item, stopBy: end, has: {field: name, pattern: $SCOPE}}
     - kind: field_expression
+---
+# OTP anti-ad-hoc signals (AGENTS.md rule #10). fitness.sh counts each one and
+# step.sh ratchets them under error[actor-purity-ratchet] with no Design: bypass.
+# A hand-written mailbox loop: `impl Behavior for X`, including multi-line
+# `impl<Scope>\n    Behavior for X<Scope>` headers that line-based awk misses.
+id: otp-raw-behavior-impl
+language: Rust
+rule:
+  kind: impl_item
+  has:
+    field: trait
+    regex: 'Behavior(<[\s\S]*>)?$'
+---
+# A copy-pasted ticket-map worker: `BTreeMap<*Ticket, ...>` keyed by a reply ticket.
+id: otp-ticket-map-worker
+language: Rust
+rule:
+  kind: generic_type
+  all:
+    - has:
+        field: type
+        any:
+          - {kind: type_identifier, regex: '^(r#)?BTreeMap$'}
+          - {kind: scoped_type_identifier, has: {field: name, regex: '^(r#)?BTreeMap$'}}
+    - has:
+        field: type_arguments
+        has:
+          nthChild:
+            position: 1
+            ofRule: {not: {kind: 'line_comment, block_comment'}}
+          any:
+            - {kind: type_identifier, regex: 'Ticket$'}
+            - {kind: scoped_type_identifier, has: {field: name, regex: 'Ticket$'}}
+            - kind: generic_type
+              has:
+                field: type
+                any:
+                  - {kind: type_identifier, regex: 'Ticket$'}
+                  - {kind: scoped_type_identifier, has: {field: name, regex: 'Ticket$'}}
+---
+# An unbounded in-actor command queue: a struct field holding
+# `VecDeque<..Command|Submission|Request|Call|Reply..>`. Sliding-window history
+# such as `VecDeque<StoreInstant>` or `VecDeque<CommandSaid>` does not match.
+id: otp-in-actor-command-queue
+language: Rust
+utils:
+  command-deque:
+    kind: generic_type
+    all:
+      - has:
+          field: type
+          any:
+            - {kind: type_identifier, regex: '^(r#)?VecDeque$'}
+            - {kind: scoped_type_identifier, has: {field: name, regex: '^(r#)?VecDeque$'}}
+      - has:
+          field: type_arguments
+          has:
+            stopBy: end
+            kind: type_identifier
+            regex: '(Command|Submission|Request|Call|Reply|CallReply)$'
+rule:
+  kind: field_declaration
+  has:
+    field: type
+    any:
+      - matches: command-deque
+      - has: {matches: command-deque, stopBy: end}
+---
+# An App registration `.actor(reg)` / `.actor_with(|ctx| reg)` whose registered
+# expression (a block's or closure's tail) carries no supervision marker. The
+# zero-argument lookup `ctx.actor::<A, _>()` never matches. fitness.sh keeps only
+# matches under crates/{node,gateway,push,dev,mobile}/src.
+id: otp-unsupervised-app-actor
+language: Rust
+utils:
+  non-comment: {not: {kind: 'line_comment, block_comment'}}
+  marker:
+    any:
+      - kind: field_expression
+        has: {field: field, regex: '^(r#)?(supervise|restart_limit|with_periodic|every)$'}
+      - {kind: 'identifier, type_identifier', regex: '^(VirtualActorsSpec|AggregateHosting)$'}
+      - {kind: identifier, regex: '_host$'}
+  supervised-expression:
+    not: {kind: 'block, closure_expression'}
+    any:
+      - matches: marker
+      - has: {matches: marker, stopBy: end}
+  supervised-value:
+    any:
+      - matches: supervised-expression
+      - kind: block
+        has:
+          matches: supervised-expression
+          nthChild: {position: 1, reverse: true, ofRule: {matches: non-comment}}
+  supervised-registration:
+    any:
+      - matches: supervised-value
+      - kind: closure_expression
+        has: {field: body, matches: supervised-value}
+  registration-method:
+    kind: field_expression
+    has: {field: field, regex: '^(r#)?(actor|actor_with)$'}
+rule:
+  kind: call_expression
+  all:
+    - has:
+        field: function
+        any:
+          - matches: registration-method
+          - {kind: generic_function, has: {field: function, matches: registration-method}}
+    - has:
+        field: arguments
+        all:
+          - has: {nthChild: {position: 1, ofRule: {matches: non-comment}}}
+          - not: {has: {nthChild: {position: 2, ofRule: {matches: non-comment}}}}
+          - not: {has: {matches: supervised-registration}}
