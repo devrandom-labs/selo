@@ -122,6 +122,35 @@ bom=$(awk '
   /#\[from\]/ { c++ }
   END { if (c >= 6) total++; print total + 0 }
 ' "${files[@]}")
+
+# Hand-rolled JWK JSON key-material string formatting (use `cesr::crypto::jwk` / JOSE crates; unbypassable, zero new occurrences).
+hand_rolled_jwk_json=$(awk '
+  /^[[:space:]]*\/\// { next }
+  /\\?"(crv|kty)\\?"[[:space:]]*:[[:space:]]*\\?"/ { c++ }
+  END { print c + 0 }
+' "${files[@]}")
+
+# Dotted-token splitting (`.split('.')`, `.split(".")`, `.splitn(3, '.')`, `.split_once('.')`, etc.; prefer JOSE crates for JWS/JWE, justify non-JOSE DNS/label splits via `Design:`).
+hand_rolled_dot_split=$(awk '
+  /^[[:space:]]*\/\// { next }
+  /\.(r)?split(n|_once)?\(([0-9]+,[[:space:]]*)?('\''\.'\''|"\.")\)/ { c++ }
+  END { print c + 0 }
+' "${files[@]}")
+
+# Duplicate ticket-map worker actors (`BTreeMap<*Ticket, ...>`; extract one shared `TicketedServiceActor` instead of copy-pasting).
+ticket_map_worker=$(awk '
+  /^[[:space:]]*\/\// { next }
+  /BTreeMap<[[:space:]]*[A-Za-z0-9_:]*Ticket[[:space:]]*,/ { c++ }
+  END { print c + 0 }
+' "${files[@]}")
+
+# Manual big/little-endian TLV byte packing (`(from|to)_(be|le)_bytes(`; prefer `ciborium`, `postcard`, or `LengthDelimitedCodec`).
+hand_rolled_endian=$(awk '
+  /^[[:space:]]*\/\// { next }
+  /(^|[^[:alnum:]_])(from|to)_(be|le)_bytes\(/ { c++ }
+  END { print c + 0 }
+' "${files[@]}")
+
 dto=$(hidden_dto)
 
 {
@@ -132,5 +161,9 @@ printf 'raw-lock\t%s\n' "$raw_lock"
 printf 'raw-tokio-spawn\t%s\n' "$raw_spawn"
 printf 'manual-remote-actor\t%s\n' "$manual_remote"
 printf 'ball-of-mud-error\t%s\n' "$bom"
+printf 'hand-rolled-jwk-json\t%s\n' "$hand_rolled_jwk_json"
+printf 'hand-rolled-dot-token-split\t%s\n' "$hand_rolled_dot_split"
+printf 'ticket-map-worker\t%s\n' "$ticket_map_worker"
+printf 'hand-rolled-endian-codec\t%s\n' "$hand_rolled_endian"
 printf '%s\n' "$dto"
 } | sort
