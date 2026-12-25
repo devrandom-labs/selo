@@ -123,6 +123,7 @@ fn delegated_device(
 
 #[cfg(test)]
 mod tests {
+    use alloc::boxed::Box;
     use keri_events::Identifier;
 
     use super::{DelegationChainRoleError, delegated_device, delegating_controller};
@@ -171,6 +172,34 @@ mod tests {
             delegated_device(self_addressing.as_identifier()),
             Ok(self_addressing)
         );
+        Ok(())
+    }
+
+    #[test]
+    fn branded_chain_accessors_preserve_all_fields_including_expiry()
+    -> Result<(), Box<dyn core::error::Error>> {
+        let delegator = ControllerAid::parse(TRANSFERABLE_BASIC)?;
+        let delegatee = DeviceNodeAid::parse(SELF_ADDRESSING)?;
+        let anchor_said = crate::identifiers::EventSaid::parse(SELF_ADDRESSING)?;
+        let expiry = keri::UtcTimestamp::parse("2026-10-01T12:00:00.000000+00:00")?;
+        let chain = super::VerifiedDelegationChain {
+            delegator: delegator.clone(),
+            delegatee: delegatee.clone(),
+            authority_chain_saids: smallvec::smallvec![anchor_said.clone()],
+            anchoring_kel_sn: crate::identifiers::SequenceNo::new(3),
+            min_expires_at: Some(expiry),
+        };
+        assert_eq!(chain.delegator(), &delegator);
+        assert_eq!(chain.delegatee(), &delegatee);
+        assert_eq!(
+            chain.authority_chain_saids(),
+            core::slice::from_ref(&anchor_said)
+        );
+        assert_eq!(
+            chain.anchoring_kel_sn(),
+            crate::identifiers::SequenceNo::new(3)
+        );
+        assert_eq!(chain.min_expires_at(), Some(expiry));
         Ok(())
     }
 }

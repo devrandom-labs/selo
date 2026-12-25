@@ -61,10 +61,20 @@
               nativeBuildInputs = (previous.nativeBuildInputs or [ ]) ++ compilerTools;
             });
 
+        kaniBundle = import ./nix/kani.nix {
+          inherit
+            pkgs
+            fenix
+            system
+            compilerTools
+            ;
+        };
+
         src = pkgs.lib.fileset.toSource {
           root = ./.;
           fileset = pkgs.lib.fileset.difference (pkgs.lib.fileset.unions [
             (craneLib.fileset.commonCargoSources ./.)
+            ./architecture/layer-isolation.sh
             ./crates/verify/tests/corpus
             ./crates/core/tests/corpus
             ./.cargo/mutants.toml
@@ -160,6 +170,27 @@
                 ast-grep scan --config architecture/sgconfig.yml --error crates tools fuzz
                 touch "$out"
               '';
+          selo-antigame-selftest =
+            pkgs.runCommandCC "selo-antigame-selftest"
+              {
+                nativeBuildInputs = [
+                  toolchain
+                  pkgs.ast-grep
+                  pkgs.bash
+                  pkgs.git
+                  pkgs.jq
+                ]
+                ++ compilerTools;
+                src = pkgs.lib.fileset.toSource {
+                  root = ./.;
+                  fileset = ./architecture;
+                };
+              }
+              ''
+                export HOME="$TMPDIR"
+                bash "$src/architecture/tests/antigame_selftest.sh"
+                touch "$out"
+              '';
           selo-build = craneLib.cargoBuild (
             commonArgs
             // {
@@ -198,43 +229,9 @@
               cargoArtifacts = null;
               pnameSuffix = "-layer-isolation";
               doInstallCargoArtifacts = false;
+              nativeBuildInputs = (commonArgs.nativeBuildInputs or [ ]) ++ [ pkgs.jq ];
               buildPhaseCargoCommand = ''
-                check_forbidden() {
-                  local crate="$1"
-                  local pattern="$2"
-                  shift 2
-                  local tree
-                  tree="$(cargo tree --locked --offline -p "$crate" --edges normal,build --target all "$@")"
-                  if printf '%s\n' "$tree" | grep -Eq "$pattern"; then
-                    echo "error: HLD §3.1 layer isolation violated for $crate ($*)" >&2
-                    printf '%s\n' "$tree" | grep -E "$pattern" >&2
-                    exit 1
-                  fi
-                }
-
-                verify_core_banned='(^|[[:space:]])(mnesis|tokio|bombay|zenoh|axum|fjall|sqlx|jsonschema)([-_][a-z0-9_-]+)? v'
-                bombay_banned='(^|[[:space:]])(axum|fjall|mnesis[-_]postgres|sqlx)([-_][a-z0-9_-]+)? v'
-                actors_banned='(^|[[:space:]])((axum|fjall|mnesis[-_]fjall|mnesis[-_]postgres|sqlx)([-_][a-z0-9_-]+)?|[a-z0-9_-]*kms[a-z0-9_-]*) v'
-                node_banned='(^|[[:space:]])axum([-_][a-z0-9_-]+)? v'
-                push_banned='(^|[[:space:]])(axum|fjall|mnesis[-_]fjall|mnesis[-_]postgres|sqlx)([-_][a-z0-9_-]+)? v'
-                gateway_banned='(^|[[:space:]])(fjall|mnesis[-_]fjall|mnesis[-_]postgres|sqlx)([-_][a-z0-9_-]+)? v'
-
-                check_forbidden selo-verify "$verify_core_banned" --no-default-features
-                check_forbidden selo-verify "$verify_core_banned"
-                check_forbidden selo-verify "$verify_core_banned" --all-features
-                check_forbidden selo-core "$verify_core_banned" --no-default-features
-                check_forbidden selo-core "$verify_core_banned"
-                check_forbidden selo-core "$verify_core_banned" --all-features
-                check_forbidden selo-bombay "$bombay_banned"
-                check_forbidden selo-bombay "$bombay_banned" --all-features
-                check_forbidden selo-actors "$actors_banned"
-                check_forbidden selo-actors "$actors_banned" --all-features
-                check_forbidden selo-node "$node_banned"
-                check_forbidden selo-node "$node_banned" --all-features
-                check_forbidden selo-push "$push_banned"
-                check_forbidden selo-push "$push_banned" --all-features
-                check_forbidden selo-gateway "$gateway_banned"
-                check_forbidden selo-gateway "$gateway_banned" --all-features
+                bash architecture/layer-isolation.sh --offline
               '';
             }
           );
@@ -336,7 +333,7 @@
                 campaign_status=0
                 PROPTEST_CASES=64 cargo-mutants mutants \
                   --package selo-verify --package selo-core \
-                  --test-tool nextest --test-workspace false --jobs 2 \
+                  --test-tool nextest --test-workspace false --jobs "''${NIX_BUILD_CORES:-4}" \
                   --no-shuffle --colors never \
                   --minimum-test-timeout 60 \
                   --output "$out" || campaign_status=$?
@@ -365,7 +362,7 @@
               buildPhaseCargoCommand = ''
                 PROPTEST_CASES=64 cargo-mutants mutants \
                   --package selo-verify --package selo-core \
-                  --test-tool nextest --test-workspace false --jobs 2 \
+                  --test-tool nextest --test-workspace false --jobs "''${NIX_BUILD_CORES:-4}" \
                   --no-shuffle --colors never \
                   --minimum-test-timeout 60 \
                   --output "$out" || true
@@ -399,10 +396,27 @@
             jq
             just
             nixfmt
+            nodejs_22
             pkg-config
+            pnpm
             postgresql
+            softhsm
             fenix.packages.${system}.rust-analyzer
           ];
+        };
+
+        # `nix develop .#kani` — pinned Kani 0.68.0 CBMC model-checking bundle.
+        devShells.kani = pkgs.mkShell {
+          packages = [
+            kaniBundle.kani
+            kaniBundle.kaniToolchain
+          ]
+          ++ compilerTools;
+          shellHook = ''
+            echo "selo Kani 0.68.0 shell — hermetic CBMC bit-vector verifier."
+            echo "  cargo kani --version"
+            echo "  cargo kani -p selo-verify -p selo-core --no-default-features"
+          '';
         };
 
         # `nix develop .#miri` — pinned nightly toolchain for Miri verification.
@@ -432,7 +446,7 @@
           );
           shellHook = ''
             echo "selo fuzz shell — nightly-2026-10-02, on-demand only."
-            echo "  cd fuzz && cargo test --locked --no-fail-fast"
+            echo "  cd fuzz && cargo test --locked --no-fail-fast -- --test-threads=1"
             echo "  cd fuzz && cargo bolero test verify_kel_stream_never_panics --engine libfuzzer --sanitizer address"
           '';
         };

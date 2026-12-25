@@ -18,6 +18,7 @@ bytes = "1.12"
 serde_json = "1"
 selo-verify = { path = "../crates/verify" }
 selo-core = { path = "../crates/core" }
+selo-test-support = { path = "../tools/test-support" }
 
 # bolero requires a `fuzz` profile to exist.
 [profile.fuzz]

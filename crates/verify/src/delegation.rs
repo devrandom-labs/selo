@@ -2,16 +2,16 @@
 //! and verified multi-level Rule B/C contest chain assembly.
 
 use alloc::vec::Vec;
+use cesr::core::matter::code::CesrCode;
 use keri::{DelegationContest, DelegationError, Rejection};
-use keri_events::{ConfigTrait, Identifier, KeriEvent};
+use keri_events::{ConfigTrait, Identifier, KeriEvent, Seal};
 
 use crate::VerificationPolicy;
 use crate::error::VerifyError;
 use crate::event_coordinate::EventCoordinate;
 use crate::kel::{VerifiedEvent, VerifiedKel};
 
-/// Borrowed zero-allocation coordinate fields for heap-free seal-anchoring proofs.
-#[cfg(any(test, kani))]
+/// Borrowed zero-allocation coordinate fields for heap-free seal-anchoring checks and Kani proofs.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) struct CoordinateSlice<'a> {
     /// CESR derivation code string of the identifier prefix.
@@ -26,6 +26,51 @@ pub(crate) struct CoordinateSlice<'a> {
     pub(crate) said_raw: &'a [u8],
 }
 
+impl<'a> CoordinateSlice<'a> {
+    #[must_use]
+    fn from_event(event: &'a KeriEvent<'a>) -> Self {
+        let (aid_code, aid_raw) = match event.prefix() {
+            Identifier::Basic(basic) => {
+                (basic.as_matter().code().as_str(), basic.as_matter().raw())
+            }
+            Identifier::SelfAddressing(said) => {
+                (said.as_matter().code().as_str(), said.as_matter().raw())
+            }
+        };
+        let said_matter = event.said().as_matter();
+        Self {
+            aid_code,
+            aid_raw,
+            sn: event.sn().value(),
+            said_code: said_matter.code().as_str(),
+            said_raw: said_matter.raw(),
+        }
+    }
+
+    #[must_use]
+    fn from_seal(seal: &'a Seal<'a>) -> Option<Self> {
+        let Seal::Event { i, s, d } = seal else {
+            return None;
+        };
+        let (aid_code, aid_raw) = match i {
+            Identifier::Basic(basic) => {
+                (basic.as_matter().code().as_str(), basic.as_matter().raw())
+            }
+            Identifier::SelfAddressing(said) => {
+                (said.as_matter().code().as_str(), said.as_matter().raw())
+            }
+        };
+        let said_matter = d.as_matter();
+        Some(Self {
+            aid_code,
+            aid_raw,
+            sn: s.value(),
+            said_code: said_matter.code().as_str(),
+            said_raw: said_matter.raw(),
+        })
+    }
+}
+
 /// Pure verdict returned by heap-free delegation seal coordinate comparison.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) enum SealMatchVerdict {
@@ -35,8 +80,7 @@ pub(crate) enum SealMatchVerdict {
     NotMatched,
 }
 
-/// Pure, heap-free seal coordinate check shared across verification and Kani proofs.
-#[cfg(any(test, kani))]
+/// Pure, heap-free seal coordinate check executed by live delegation verification and Kani proofs.
 #[must_use]
 pub(crate) fn seal_matches_coordinate(
     seal: CoordinateSlice<'_>,
@@ -52,6 +96,23 @@ pub(crate) fn seal_matches_coordinate(
     } else {
         SealMatchVerdict::NotMatched
     }
+}
+
+/// Pure, heap-free first-matching event-seal scan executed by live delegation verification and Kani proofs.
+///
+/// Callers pass the filtered subsequence of [`Seal::Event`] coordinates
+/// (`anchors.iter().filter_map(CoordinateSlice::from_seal)`), preserving `keripy` and
+/// [`KeriEvent::anchor_position`] filtered-subsequence indexing semantics.
+pub(crate) fn first_matching_anchor<'a>(
+    event_seals: impl IntoIterator<Item = CoordinateSlice<'a>>,
+    target: CoordinateSlice<'_>,
+) -> Option<usize> {
+    for (index, coord) in event_seals.into_iter().enumerate() {
+        if seal_matches_coordinate(coord, target) == SealMatchVerdict::Matched {
+            return Some(index);
+        }
+    }
+    None
 }
 
 /// Refuse a delegator chain deeper than `policy` allows, or one in which `kel` or any
@@ -98,7 +159,7 @@ pub(crate) fn check_delegator_policy(
 }
 
 /// Locate the first-seen active event in `delegator` that anchors `delegated` in $O(\log N)$
-/// using `delegator`'s active event-seal index, confirmed via [`seal_matches_coordinate`].
+/// using `delegator`'s active event-seal index, confirmed via `event_anchors_delegated`.
 ///
 /// Only active (non-superseded) events in `delegator.events()` can authorize a new
 /// delegated inception or rotation.
@@ -201,27 +262,16 @@ pub(crate) fn anchor_coordinate_of(anchor: &VerifiedEvent) -> EventCoordinate {
     anchor.coordinate().clone()
 }
 
-/// Pure, heap-free first-matching anchor scan shared across tests and Kani proofs.
-#[cfg(any(test, kani))]
-pub(crate) fn first_matching_anchor<'a>(
-    anchors: impl IntoIterator<Item = Option<CoordinateSlice<'a>>>,
-    target: CoordinateSlice<'_>,
-) -> Option<usize> {
-    for (index, slot) in anchors.into_iter().enumerate() {
-        if let Some(coord) = slot
-            && seal_matches_coordinate(coord, target) == SealMatchVerdict::Matched
-        {
-            return Some(index);
-        }
-    }
-    None
-}
-
 fn event_anchors_delegated(
     delegating: &KeriEvent<'_>,
     delegated: &KeriEvent<'_>,
 ) -> SealMatchVerdict {
-    if delegating.anchor_position(delegated).is_some() {
+    let target = CoordinateSlice::from_event(delegated);
+    let event_seals = delegating
+        .anchors()
+        .iter()
+        .filter_map(CoordinateSlice::from_seal);
+    if first_matching_anchor(event_seals, target).is_some() {
         SealMatchVerdict::Matched
     } else {
         SealMatchVerdict::NotMatched
@@ -230,10 +280,71 @@ fn event_anchors_delegated(
 
 #[cfg(test)]
 mod tests {
-    use super::{CoordinateSlice, first_matching_anchor};
+    use alloc::vec;
+    use alloc::vec::Vec;
+    use cesr::core::matter::builder::MatterBuilder;
+    use cesr::core::matter::code::{DigestCode, VerKeyCode};
+    use cesr::core::primitives::Number;
+    use keri_events::{BasicPrefix, Identifier, InteractionEvent, KeriEvent, Said, Seal};
+    use proptest::prelude::*;
+
+    use super::{
+        CoordinateSlice, SealMatchVerdict, event_anchors_delegated, first_matching_anchor,
+    };
+
+    fn make_basic(code: VerKeyCode, byte: u8) -> Result<BasicPrefix<'static>, TestCaseError> {
+        let len = match code {
+            VerKeyCode::ECDSA256r1 | VerKeyCode::ECDSA256r1N => 33,
+            _ => 32,
+        };
+        let mut raw = vec![byte; len];
+        if len == 33 {
+            raw[0] = 0x02;
+        }
+        let matter = MatterBuilder::new()
+            .with_code(code)
+            .with_raw(raw)
+            .map_err(|err| TestCaseError::fail(alloc::format!("{err}")))?
+            .build()
+            .map_err(|err| TestCaseError::fail(alloc::format!("{err}")))?
+            .into_static();
+        Ok(BasicPrefix::from_matter(matter))
+    }
+
+    fn make_said(code: DigestCode, byte: u8) -> Result<Said<'static>, TestCaseError> {
+        let len = match code {
+            DigestCode::Blake3_512 => 64,
+            _ => 32,
+        };
+        let matter = MatterBuilder::new()
+            .with_code(code)
+            .with_raw(vec![byte; len])
+            .map_err(|err| TestCaseError::fail(alloc::format!("{err}")))?
+            .build()
+            .map_err(|err| TestCaseError::fail(alloc::format!("{err}")))?
+            .into_static();
+        Ok(Said::from_matter(matter))
+    }
+
+    fn make_identifier(selector: u8, byte: u8) -> Result<Identifier<'static>, TestCaseError> {
+        Ok(match selector % 4 {
+            0 => Identifier::Basic(make_basic(VerKeyCode::Ed25519, byte)?),
+            1 => Identifier::Basic(make_basic(VerKeyCode::ECDSA256r1, byte)?),
+            2 => Identifier::SelfAddressing(make_said(DigestCode::Blake3_256, byte)?),
+            _ => Identifier::SelfAddressing(make_said(DigestCode::SHA2_256, byte)?),
+        })
+    }
+
+    fn make_said_choice(selector: u8, byte: u8) -> Result<Said<'static>, TestCaseError> {
+        match selector % 3 {
+            0 => make_said(DigestCode::Blake3_256, byte),
+            1 => make_said(DigestCode::SHA2_256, byte),
+            _ => make_said(DigestCode::Blake3_512, byte),
+        }
+    }
 
     #[test]
-    fn first_matching_anchor_finds_earliest_match_and_skips_none_or_mismatch() {
+    fn first_matching_anchor_finds_earliest_match_and_skips_mismatches() {
         let target = CoordinateSlice {
             aid_code: "E",
             aid_raw: b"aid",
@@ -244,11 +355,101 @@ mod tests {
         let other = CoordinateSlice { sn: 3, ..target };
 
         assert_eq!(first_matching_anchor([], target), None);
-        assert_eq!(first_matching_anchor([None, Some(other)], target), None);
+        assert_eq!(first_matching_anchor([other], target), None);
         assert_eq!(
-            first_matching_anchor([None, Some(other), Some(target), Some(target)], target),
-            Some(2)
+            first_matching_anchor([other, target, target], target),
+            Some(1)
         );
+    }
+
+    proptest! {
+        #![proptest_config(ProptestConfig::with_cases(256))]
+
+        #[test]
+        #[cfg_attr(miri, ignore = "256-case proptest runs natively; Kani proves exhaustive bounds")]
+        fn coordinate_slice_anchor_scan_matches_upstream_anchor_position(
+            target_id_sel in 0u8..4,
+            target_id_byte in any::<u8>(),
+            target_sn in 0u128..64,
+            target_said_sel in 0u8..3,
+            target_said_byte in any::<u8>(),
+            seal_specs in prop::collection::vec(
+                (0u8..8, 0u8..4, any::<u8>(), 0u128..64, 0u8..3, any::<u8>()),
+                0..10,
+            ),
+        ) {
+            let delegated_prefix = make_identifier(target_id_sel, target_id_byte)?;
+            let delegated_said = make_said_choice(target_said_sel, target_said_byte)?;
+            let prior = make_said(DigestCode::Blake3_256, 0xEE)?;
+            let delegated = KeriEvent::Interaction(InteractionEvent::new(
+                delegated_prefix.clone(),
+                Number::new(target_sn),
+                delegated_said.clone(),
+                prior.clone(),
+                Vec::new(),
+            ));
+
+            let mut seals = Vec::with_capacity(seal_specs.len());
+            for (kind, id_sel, id_byte, sn_val, said_sel, said_byte) in seal_specs {
+                let seal = match kind {
+                    0 => Seal::Event {
+                        i: delegated_prefix.clone(),
+                        s: Number::new(target_sn),
+                        d: delegated_said.clone(),
+                    },
+                    1 => Seal::Event {
+                        i: make_identifier(id_sel, id_byte)?,
+                        s: Number::new(sn_val),
+                        d: make_said_choice(said_sel, said_byte)?,
+                    },
+                    2 => Seal::Event {
+                        i: delegated_prefix.clone(),
+                        s: Number::new(sn_val),
+                        d: delegated_said.clone(),
+                    },
+                    3 => Seal::Digest {
+                        d: make_said_choice(said_sel, said_byte)?,
+                    },
+                    4 => Seal::Root {
+                        rd: make_said_choice(said_sel, said_byte)?,
+                    },
+                    5 => Seal::Source {
+                        s: Number::new(sn_val),
+                        d: make_said_choice(said_sel, said_byte)?,
+                    },
+                    6 => Seal::Last {
+                        i: make_identifier(id_sel, id_byte)?,
+                    },
+                    _ => Seal::Back {
+                        bi: make_basic(VerKeyCode::Ed25519N, id_byte)?,
+                        d: make_said_choice(said_sel, said_byte)?,
+                    },
+                };
+                seals.push(seal);
+            }
+
+            let delegating = KeriEvent::Interaction(InteractionEvent::new(
+                make_identifier(0, 0xAA)?,
+                Number::new(1),
+                make_said(DigestCode::Blake3_256, 0xBB)?,
+                prior,
+                seals,
+            ));
+
+            let expected = delegating.anchor_position(&delegated);
+            let actual = first_matching_anchor(
+                delegating
+                    .anchors()
+                    .iter()
+                    .filter_map(CoordinateSlice::from_seal),
+                CoordinateSlice::from_event(&delegated),
+            );
+            prop_assert_eq!(actual, expected);
+            prop_assert_eq!(
+                event_anchors_delegated(&delegating, &delegated) == SealMatchVerdict::Matched,
+                expected.is_some(),
+            );
+        }
     }
 }
 
@@ -390,44 +591,41 @@ mod kani_proofs {
             said_raw: &target_said,
         };
 
-        let s0_present: bool = kani::any();
         let s0_aid: [u8; 2] = kani::any();
         let s0_said: [u8; 2] = kani::any();
-        let slot0 = s0_present.then_some(CoordinateSlice {
+        let slot0 = CoordinateSlice {
             aid_code: pick_code(),
             aid_raw: &s0_aid,
             sn: kani::any(),
             said_code: pick_code(),
             said_raw: &s0_said,
-        });
+        };
 
-        let s1_present: bool = kani::any();
         let s1_aid: [u8; 2] = kani::any();
         let s1_said: [u8; 2] = kani::any();
-        let slot1 = s1_present.then_some(CoordinateSlice {
+        let slot1 = CoordinateSlice {
             aid_code: pick_code(),
             aid_raw: &s1_aid,
             sn: kani::any(),
             said_code: pick_code(),
             said_raw: &s1_said,
-        });
+        };
 
-        let s2_present: bool = kani::any();
         let s2_aid: [u8; 2] = kani::any();
         let s2_said: [u8; 2] = kani::any();
-        let slot2 = s2_present.then_some(CoordinateSlice {
+        let slot2 = CoordinateSlice {
             aid_code: pick_code(),
             aid_raw: &s2_aid,
             sn: kani::any(),
             said_code: pick_code(),
             said_raw: &s2_said,
-        });
+        };
 
         let slots = [slot0, slot1, slot2];
         let matched = [
-            slot0.is_some_and(|c| seal_matches_coordinate(c, target) == SealMatchVerdict::Matched),
-            slot1.is_some_and(|c| seal_matches_coordinate(c, target) == SealMatchVerdict::Matched),
-            slot2.is_some_and(|c| seal_matches_coordinate(c, target) == SealMatchVerdict::Matched),
+            seal_matches_coordinate(slot0, target) == SealMatchVerdict::Matched,
+            seal_matches_coordinate(slot1, target) == SealMatchVerdict::Matched,
+            seal_matches_coordinate(slot2, target) == SealMatchVerdict::Matched,
         ];
 
         match first_matching_anchor(slots, target) {

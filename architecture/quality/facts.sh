@@ -55,7 +55,7 @@ die() { printf 'facts: %s\n' "$*" >&2; exit 2; }
 usage() { die 'usage: facts.sh [--commits <rev range>] [--window <since> <until>] <scope>... | facts.sh --oracle <base> <tip>'; }
 
 code=$(cd -- "$(dirname -- "$0")" && pwd)
-test_path='(^|/)tests/|(^|/)(tests|test)[.]rs$'
+test_path='^(crates/store-conformance|tools/test-support)/src/|(^|/)tests/|(^|/)(tests|test)[.]rs$'
 snapshot=apps/server/tests/requests/snapshots/application__requests__health__openapi.snap
 
 git_read() {

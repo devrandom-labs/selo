@@ -238,6 +238,16 @@ mod tests {
         RecoveryPassphrase::from_utf8_bytes(&mut buf)
     }
 
+    impl Argon2Params {
+        const fn fast_test() -> Self {
+            Self {
+                memory_kib: 8,
+                iterations: 1,
+                parallelism: 1,
+            }
+        }
+    }
+
     /// End-to-end Miri-safe smoke test exercising Argon2id (`Zeroizing<Vec<Block>>`),
     /// HKDF-SHA512, CMT-4 key commitment, AES-256-GCM, `SecretBox`, and `ZeroizeOnDrop`.
     #[test]

@@ -1,17 +1,22 @@
 id: no-actor-escape
 language: Rust
 severity: error
-message: Selo node code must run strictly on pure Bombay actors, entities, pools, and Service interpreters; escaping actor mailboxes via `Pin<Box<dyn Future>>`, `Arc<dyn ...>`, manual `impl RemoteActor`, raw `tokio::spawn`, or `Mutex`/`RwLock`/`mpsc` concurrency is forbidden.
+message: Selo runtime code must run strictly on pure Bombay actors, entities, pools, and Service interpreters; escaping actor mailboxes via `Pin<Box<dyn Future>>`, `Arc<dyn ...>`, manual `impl RemoteActor`, raw `tokio::spawn` / `JoinSet`, or `Mutex`/`RwLock`/`mpsc`/`oneshot` concurrency is forbidden.
 note: |-
   Source: AGENTS.md, Pure Bombay Actor Law & Zero Escape.
-  Fix: Use `#[bombay::actor]` / `#[bombay::actor(remote)]` (`CallContext`, `ReplyHandle`), `Entities<A>`, `KeyedPool`, `FifoPool`, `DynamicSupervisor`, `Topic`, `MnesisReminders`, and `Service<Op, U>`. If `bombay-rs` lacks a primitive, file an `upstream-request` in `devrandom-labs/bombay` and block on it.
+  Fix: Use `#[bombay::actor]` / `#[bombay::actor(remote)]` (`CallContext`, `ReplyHandle`), `Entities<A>`, `KeyedPool`, `FifoPool`, `DynamicSupervisor`, `Topic`, `MnesisReminders`, and `Service<Op, U>`. If `bombay-rs` lacks a primitive, implement it upstream in `devrandom-labs/bombay` first.
 files:
   - crates/bombay/src/**/*.rs
   - crates/actors/src/**/*.rs
   - crates/node/src/**/*.rs
+  - crates/kms-pkcs11/src/**/*.rs
   - crates/push/src/**/*.rs
   - crates/gateway/src/**/*.rs
+  - crates/dev/src/**/*.rs
+  - crates/mobile/src/**/*.rs
 utils:
+  # Only pure `#[cfg(test)]`, `#[cfg(kani)]`, or `#[cfg(any(test, kani))]` modules are exempt;
+  # mixed production modules like `#[cfg(any(test, unix))]` or `#[cfg(any(test, true))]` are scanned!
   cfg-test-attr:
     kind: attribute_item
     has:
@@ -21,19 +26,41 @@ utils:
         - has:
             field: arguments
             kind: token_tree
-            has: {kind: identifier, regex: '^(r#)?test$'}
-  cfg-test-item:
+            all:
+              - has: {kind: identifier, regex: '^(r#)?(test|kani)$', stopBy: end}
+              - not:
+                  has:
+                    stopBy: end
+                    not:
+                      any:
+                        - {regex: '^(\(|\)|,)$'}
+                        - {kind: token_tree}
+                        - {kind: line_comment}
+                        - {kind: block_comment}
+                        - {kind: identifier, regex: '^(r#)?(test|kani|any)$'}
+  cfg-test-mod:
+    kind: mod_item
     follows:
       matches: cfg-test-attr
-      stopBy: {not: {kind: 'attribute_item, line_comment, block_comment'}}
+      stopBy:
+        not:
+          any:
+            - {kind: attribute_item}
+            - {kind: line_comment}
+            - {kind: block_comment}
   in-cfg-test:
     any:
-      - matches: cfg-test-item
-      - inside: {matches: cfg-test-item, stopBy: end}
+      - matches: cfg-test-mod
+      - inside: {matches: cfg-test-mod, stopBy: end}
 rule:
   all:
     - not: {matches: in-cfg-test}
     - any:
+        - kind: use_declaration
+          has:
+            kind: identifier
+            regex: '^(r#)?(mpsc|oneshot|Mutex|RwLock|JoinSet|spawn|spawn_local)$'
+            stopBy: end
         - kind: impl_item
           has:
             field: trait
@@ -41,15 +68,34 @@ rule:
         - kind: call_expression
           has:
             field: function
-            regex: '(^|::)tokio::(task::)?spawn$'
-        - kind: call_expression
-          has:
-            field: function
-            regex: '(^|::)(mpsc|oneshot)::channel$'
+            any:
+              - kind: identifier
+                regex: '^(r#)?(spawn|spawn_local)$'
+              - kind: scoped_identifier
+                has:
+                  field: name
+                  kind: identifier
+                  regex: '^(r#)?(spawn|spawn_local)$'
+              - kind: generic_function
+                has:
+                  field: function
+                  any:
+                    - kind: identifier
+                      regex: '^(r#)?(spawn|spawn_local)$'
+                    - kind: scoped_identifier
+                      has:
+                        field: name
+                        kind: identifier
+                        regex: '^(r#)?(spawn|spawn_local)$'
+              - regex: '(^|::)Handle::current\(\)\.spawn(::<.*>)?$'
+              - regex: '(^|::)JoinSet(::.*)?::new$'
+              - regex: '(^|::)(mpsc|oneshot)::(channel|sync_channel|unbounded_channel)(::<.*>)?$'
         - kind: generic_type
           has:
             field: type
-            regex: '(^|::)(Mutex|RwLock)$'
+            regex: '(^|::)(Mutex|RwLock|JoinSet)$'
+        - kind: type_identifier
+          regex: '^JoinSet$'
         - kind: dynamic_type
           not:
             regex: '(^|[[:space:]])(::)?(std|core)::error::Error([[:space:]]|\+|$)'

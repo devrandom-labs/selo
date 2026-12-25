@@ -1,0 +1,86 @@
+id: no-cfg-test-in-prod
+language: Rust
+severity: error
+message: "`#[cfg(...test|miri|kani...)]`, `#![cfg(...test|miri|kani...)]`, and `cfg!/cfg_if!/cfg_select!(...test|miri|kani...)` branching in production items/functions is forbidden (Zero-Gaming Lock G6)."
+note: |-
+  Source: DevRandom Formal Verification & Zero-Gaming Spec §2 (G6) & canon.md §7.
+  Fix: Keep production items and functions identical across release, test, Miri, and Kani builds; place test/Kani/Miri harnesses inside dedicated `#[cfg(test)] mod ...` or `#[cfg(kani)] mod ...` modules.
+files:
+  - crates/*/src/**/*.rs
+utils:
+  # Only pure outer `#[cfg(test)]`, `#[cfg(kani)]`, or `#[cfg(any(test, kani))]` attributes qualify.
+  # Mixed attributes such as `#[cfg(any(test, unix))]`, `#[cfg(any(test, true))]`, or
+  # `#[cfg(not(test))]` contain tokens outside `{test, kani, any, (, ), ,}` and are rejected.
+  dedicated-test-mod-attr:
+    kind: attribute_item
+    has:
+      kind: attribute
+      all:
+        - has: {kind: identifier, regex: '^(r#)?cfg$'}
+        - has:
+            field: arguments
+            kind: token_tree
+            all:
+              - has: {kind: identifier, regex: '^(r#)?(test|kani)$', stopBy: end}
+              - not:
+                  has:
+                    stopBy: end
+                    not:
+                      any:
+                        - {regex: '^(\(|\)|,)$'}
+                        - {kind: token_tree}
+                        - {kind: line_comment}
+                        - {kind: block_comment}
+                        - {kind: identifier, regex: '^(r#)?(test|kani|any)$'}
+  dedicated-test-mod:
+    any:
+      - kind: mod_item
+      - kind: extern_crate_declaration
+    follows:
+      matches: dedicated-test-mod-attr
+      stopBy:
+        not:
+          any:
+            - {kind: attribute_item}
+            - {kind: line_comment}
+            - {kind: block_comment}
+  on-or-in-dedicated-test-mod:
+    any:
+      - matches: dedicated-test-mod
+      - inside: {matches: dedicated-test-mod, stopBy: end}
+      - all:
+          - matches: dedicated-test-mod-attr
+          - precedes:
+              matches: dedicated-test-mod
+              stopBy:
+                not:
+                  any:
+                    - {kind: attribute_item}
+                    - {kind: line_comment}
+                    - {kind: block_comment}
+rule:
+  all:
+    - not: {matches: on-or-in-dedicated-test-mod}
+    - any:
+        - all:
+            - any:
+                - {kind: attribute_item}
+                - {kind: inner_attribute_item}
+            - has:
+                kind: attribute
+                all:
+                  - has: {kind: identifier, regex: '^(r#)?(cfg|cfg_attr)$'}
+                  - has:
+                      field: arguments
+                      kind: token_tree
+                      has: {kind: identifier, regex: '^(r#)?(test|miri|kani|debug_assertions|fuzzing)$', stopBy: end}
+        - all:
+            - kind: macro_invocation
+            - has:
+                field: macro
+                any:
+                  - {kind: identifier, regex: '^(r#)?(cfg|cfg_if|cfg_select)$'}
+                  - {kind: scoped_identifier, has: {field: name, regex: '^(r#)?(cfg|cfg_if|cfg_select)$'}}
+            - has:
+                kind: token_tree
+                has: {kind: identifier, regex: '^(r#)?(test|miri|kani|debug_assertions|fuzzing)$', stopBy: end}

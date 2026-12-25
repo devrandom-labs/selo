@@ -1624,9 +1624,14 @@ dependencies = [
  "bolero",
  "bytes",
  "selo-core",
+ "selo-test-support",
  "selo-verify",
  "serde_json",
 ]
+
+[[package]]
+name = "selo-test-support"
+version = "0.1.0"
 
 [[package]]
 name = "selo-verify"

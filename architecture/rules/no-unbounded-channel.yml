@@ -1,0 +1,35 @@
+id: no-unbounded-channel
+language: Rust
+severity: error
+message: Unbounded channels (`unbounded_channel`, `flume::unbounded`) are forbidden in production crates (`canon.md` §6).
+note: |-
+  Source: canon.md §6 ("Every queue is bounded and has a stated backpressure or drop rule. No unbounded channels.")
+  Fix: Use Bombay actor mailboxes (`MailboxCapacity`) or explicitly bounded `watch` / bounded queues.
+files:
+  - crates/*/src/**/*.rs
+utils:
+  cfg-test-attr:
+    kind: attribute_item
+    has:
+      kind: attribute
+      all:
+        - has: {kind: identifier, regex: '^(r#)?cfg$'}
+        - has:
+            field: arguments
+            kind: token_tree
+            has: {kind: identifier, regex: '^(r#)?test$'}
+  cfg-test-item:
+    follows:
+      matches: cfg-test-attr
+      stopBy: {not: {kind: 'attribute_item, line_comment, block_comment'}}
+  in-cfg-test:
+    any:
+      - matches: cfg-test-item
+      - inside: {matches: cfg-test-item, stopBy: end}
+rule:
+  all:
+    - not: {matches: in-cfg-test}
+    - kind: call_expression
+      has:
+        field: function
+        regex: '(^|::)(unbounded_channel|unbounded)(::<.*>)?$'

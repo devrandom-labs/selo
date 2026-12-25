@@ -7,19 +7,20 @@ use cesr::core::matter::code::DigestCode;
 use cesr::core::primitives::Number;
 use cesr::crypto::digest;
 use cesr_stream::group::ControllerIdxSigs;
-use keri_codec::{InceptionBuilder, RotationBuilder, Serialize as _};
+use keri_codec::{InceptionBuilder, InteractionBuilder, RotationBuilder, Serialize as _};
 use keri_events::{
-    Digest, Identifier, KeriEvent, RotationEvent, RotationFields, SigningThreshold, ThresholdForm,
-    Toad,
+    Digest, Identifier, KeriEvent, OpaqueSeal, RotationEvent, RotationFields, Seal,
+    SigningThreshold, ThresholdForm, Toad, Weight, WeightedThreshold,
 };
 use selo_core::{
     AbandonOrder, AbandonReceipt, CesrFrame, ControllerError, ControllerLedger, CustodyError,
     CustodyPhase, EventSaid, FrameValidationError, InceptionConfig, KelCommitProof, KeyAlgorithm,
-    KeyTransferability, LastPromotedRotation, LedgerPromotionRecord, PendingRotation,
-    PromotionOrder, PromotionReceipt, PromotionTicket, RotationCommandId, RotationCustody,
-    RotationLedger, RotationPhase, RotationPlan, RotationTransitionError, SecretSeed, SequenceNo,
-    SignStagedOrder, Signer, SoftwareCustody, SoftwareKeyPair, StageRotationOrder,
-    abandon_orphaned_rotation, finalize_rotation, incept, interact, prepare_rotation,
+    KeyTransferability, LastPromotedRotation, LedgerPromotionRecord, PendingInteraction,
+    PendingRotation, PromotionOrder, PromotionReceipt, PromotionTicket, ReservePolicy,
+    RotationCommandId, RotationCustody, RotationLedger, RotationPhase, RotationPlan,
+    RotationTransitionError, SecretSeed, SequenceNo, SignStagedOrder, Signer, SoftwareCustody,
+    SoftwareKeyPair, StageRotationOrder, StagedKeyMaterial, abandon_orphaned_rotation,
+    finalize_rotation, incept, interact, prepare_rotation,
 };
 use selo_verify::{VerificationPolicy, Verifier};
 
@@ -1588,5 +1589,262 @@ fn interact_rejects_unsatisfied_multisig_threshold() -> TestOutcome {
         res,
         Err(ControllerError::SigningThresholdUnsatisfied)
     ));
+    Ok(())
+}
+
+#[test]
+fn rehydrate_with_pending_interaction_preserves_uncommitted_and_checks_both_bounds() -> TestOutcome
+{
+    let custody = SoftwareCustody::from_seed(KeyAlgorithm::Ed25519, seed_from_byte(103)?)?;
+    let icp = incept(&custody, &InceptionConfig::from_custody(&custody)?)?;
+    let kel0 = verifier().verify_kel_stream(icp.inception_frame.as_bytes())?;
+    let mut ctrl0 = icp.controller;
+    let first_seal = Seal::Opaque(OpaqueSeal::verbatim(r#"{"ixn":1}"#.to_owned()));
+    let _anchored1 = interact(&mut ctrl0, &custody, &kel0, vec![first_seal.clone()])?;
+    let pending1 = ctrl0
+        .pending_interaction()
+        .cloned()
+        .ok_or("expected latched pending interaction")?;
+    assert_eq!(pending1.anchors(), core::slice::from_ref(&first_seal));
+
+    let rehydrated = ControllerLedger::rehydrate_with_pending_interaction(
+        &kel0,
+        None,
+        Some(pending1.clone()),
+        None,
+    )?;
+    assert_eq!(rehydrated.pending_interaction(), Some(&pending1));
+
+    // Branch 1 (`pending.sn() != expected_sn` while `pending.prior_said() == latest_said`):
+    let gap_ixn = InteractionBuilder::new()
+        .prefix(rehydrated.aid().as_identifier().clone())
+        .prior_event_said(icp.inception_said.as_said().clone())
+        .sn(3)
+        .build()?;
+    let gap_sig = custody.sign_indexed(gap_ixn.as_bytes(), 0, Some(0))?;
+    let gap_sigs = ControllerIdxSigs::from_indexed_signatures(core::slice::from_ref(&gap_sig))?;
+    let gap_frame = bounded_frame(gap_ixn.frame_v1(&gap_sigs, None)?)?;
+    let gap_pending: PendingInteraction =
+        serde_json::from_value(serde_json::json!({ "interaction_frame": gap_frame }))?;
+    assert!(matches!(
+        ControllerLedger::rehydrate_with_pending_interaction(&kel0, None, Some(gap_pending), None),
+        Err(ControllerError::InvalidRehydrationState)
+    ));
+
+    // Branch 2 (`pending.sn() == expected_sn` while `pending.prior_said() != latest_said`):
+    let mut stream_a = icp.inception_frame.as_bytes().to_vec();
+    stream_a.extend_from_slice(pending1.interaction_frame().as_bytes());
+    let kel1_a = verifier().verify_kel_stream(&stream_a)?;
+    let mut ctrl1_a = ControllerLedger::rehydrate(&kel1_a, None, None)?;
+    let _anchored2_a = interact(&mut ctrl1_a, &custody, &kel1_a, Vec::new())?;
+    let pending2_a = ctrl1_a
+        .pending_interaction()
+        .cloned()
+        .ok_or("expected sn=2 pending interaction")?;
+
+    let mut ctrl0_b = ControllerLedger::rehydrate(&kel0, None, None)?;
+    let alt_seal = Seal::Opaque(OpaqueSeal::verbatim(r#"{"alt":1}"#.to_owned()));
+    let anchored1_b = interact(&mut ctrl0_b, &custody, &kel0, vec![alt_seal])?;
+    let mut stream_b = icp.inception_frame.as_bytes().to_vec();
+    stream_b.extend_from_slice(anchored1_b.interaction_frame.as_bytes());
+    let kel1_b = verifier().verify_kel_stream(&stream_b)?;
+    assert!(matches!(
+        ControllerLedger::rehydrate_with_pending_interaction(&kel1_b, None, Some(pending2_a), None),
+        Err(ControllerError::InvalidRehydrationState)
+    ));
+    Ok(())
+}
+
+#[test]
+fn abandon_orphaned_rotation_distinguishes_interaction_from_superseding_rotation() -> TestOutcome {
+    let mut custody = SoftwareCustody::from_seed(KeyAlgorithm::Ed25519, seed_from_byte(104)?)?;
+    let signer_copy = SoftwareCustody::from_seed(KeyAlgorithm::Ed25519, seed_from_byte(104)?)?;
+    let reserve_kp = SoftwareKeyPair::from_seed(KeyAlgorithm::Ed25519, seed_from_byte(105)?)?;
+    let cfg = InceptionConfig::from_custody(&custody)?
+        .with_reserve_next_keys(vec![reserve_kp.pre_rotation_commitment()?], None);
+    let icp = incept(&custody, &cfg)?;
+    let kel0 = verifier().verify_kel_stream(icp.inception_frame.as_bytes())?;
+    let ctrl = icp.controller;
+
+    let mut transient_ctrl = ctrl.clone();
+    let orphaned_cmd = cmd_from_byte(106)?;
+    let _pending = prepare_rotation(
+        &mut transient_ctrl,
+        &mut custody,
+        &kel0,
+        &RotationPlan::new(orphaned_cmd, KeyAlgorithm::Ed25519),
+    )?;
+    let target = custody
+        .staged_abandon_target()
+        .ok_or("expected orphaned signed target")?;
+
+    // Interaction committed at sn=1 (`last_establishment().sn == 0 < target.next_sn()`): refused!
+    let mut ixn_ctrl = ctrl.clone();
+    let ixn1 = interact(&mut ixn_ctrl, &signer_copy, &kel0, Vec::new())?;
+    let mut ixn_stream = icp.inception_frame.as_bytes().to_vec();
+    ixn_stream.extend_from_slice(ixn1.interaction_frame.as_bytes());
+    let kel_ixn1 = verifier().verify_kel_stream(&ixn_stream)?;
+    assert!(matches!(
+        abandon_orphaned_rotation(&ctrl, &mut custody, &kel_ixn1, &target),
+        Err(ControllerError::RotationAlreadyCommitted)
+    ));
+    assert_eq!(
+        custody.phase(),
+        CustodyPhase::Staged {
+            command_id: orphaned_cmd,
+            next_sn: SequenceNo::new(1),
+        }
+    );
+
+    // Superseding rotation committed at sn=1 (`last_establishment().sn == 1 >= target.next_sn()`): abandoned!
+    let mut rec_custody = SoftwareCustody::for_recovery(0, reserve_kp, seed_from_byte(107)?)?;
+    let mut rec_ctrl = ctrl.clone();
+    let sup_rot = prepare_rotation(
+        &mut rec_ctrl,
+        &mut rec_custody,
+        &kel0,
+        &RotationPlan::new(cmd_from_byte(108)?, KeyAlgorithm::Ed25519),
+    )?;
+    let mut sup_stream = icp.inception_frame.as_bytes().to_vec();
+    sup_stream.extend_from_slice(sup_rot.rotation_frame().as_bytes());
+    let kel_sup1 = verifier().verify_kel_stream(&sup_stream)?;
+    let receipt = abandon_orphaned_rotation(&ctrl, &mut custody, &kel_sup1, &target)?;
+    assert_eq!(receipt, AbandonReceipt::Abandoned);
+    assert_eq!(custody.phase(), CustodyPhase::Idle);
+    Ok(())
+}
+
+struct WeakCommitmentMockCustody {
+    active_kp: SoftwareKeyPair,
+    weak_next: Digest<'static>,
+    stage_invocations: usize,
+}
+
+impl Signer for WeakCommitmentMockCustody {
+    type Error = CustodyError;
+
+    fn current_verifying_key(&self) -> Result<keri_events::VerifyingKey<'static>, Self::Error> {
+        self.active_kp.current_verifying_key()
+    }
+
+    fn sign_indexed(
+        &self,
+        payload: &[u8],
+        index: u32,
+        ondex: Option<u32>,
+    ) -> Result<cesr::core::primitives::Siger<'static>, Self::Error> {
+        self.active_kp.sign_indexed(payload, index, ondex)
+    }
+
+    fn sign_unindexed(
+        &self,
+        payload: &[u8],
+    ) -> Result<cesr::core::primitives::Cigar<'static>, Self::Error> {
+        self.active_kp.sign_unindexed(payload)
+    }
+}
+
+impl RotationCustody for WeakCommitmentMockCustody {
+    fn next_key_commitment(&self) -> Result<Digest<'static>, Self::Error> {
+        Ok(self.weak_next.clone())
+    }
+
+    fn stage_rotation(
+        &mut self,
+        _order: &StageRotationOrder<'_>,
+    ) -> Result<StagedKeyMaterial, Self::Error> {
+        self.stage_invocations += 1;
+        Err(CustodyError::WeakPreRotationDigest)
+    }
+
+    fn sign_staged_rotation(
+        &mut self,
+        _order: &SignStagedOrder<'_>,
+    ) -> Result<cesr::core::primitives::Siger<'static>, Self::Error> {
+        Err(CustodyError::RotationNotSigned)
+    }
+
+    fn promote_rotation(
+        &mut self,
+        _order: &PromotionOrder<'_>,
+    ) -> Result<PromotionReceipt, Self::Error> {
+        Err(CustodyError::RotationNotSigned)
+    }
+
+    fn abandon_rotation(
+        &mut self,
+        _order: &AbandonOrder<'_>,
+    ) -> Result<AbandonReceipt, Self::Error> {
+        Err(CustodyError::RotationNotSigned)
+    }
+}
+
+#[test]
+fn prepare_rotation_preview_reserves_enforces_exact_weighted_arity_and_pre_stage_weak_digest()
+-> TestOutcome {
+    let mut custody = SoftwareCustody::from_seed(KeyAlgorithm::Ed25519, seed_from_byte(109)?)?;
+    let res_a = SoftwareKeyPair::from_seed(KeyAlgorithm::Ed25519, seed_from_byte(110)?)?;
+    let res_b = SoftwareKeyPair::from_seed(KeyAlgorithm::Ed25519, seed_from_byte(111)?)?;
+    // Place `custody.next_key_commitment()` at index 1 between two unexposed reserves so
+    // `CarryUnexposed` must drop index 1 and carry exact 2 reserves (`1 + 2 = 3` next keys).
+    let cfg = InceptionConfig::single_key(res_a.pre_rotation_commitment()?).with_reserve_next_keys(
+        vec![
+            custody.next_key_commitment()?,
+            res_b.pre_rotation_commitment()?,
+        ],
+        Some(SigningThreshold::Simple(1)),
+    );
+    let icp = incept(&custody, &cfg)?;
+    let kel0 = verifier().verify_kel_stream(icp.inception_frame.as_bytes())?;
+    let mut ctrl = icp.controller;
+
+    let half = Weight::new(1, 2)?;
+    let exact_three_clause = SigningThreshold::Weighted(WeightedThreshold::from_nested(vec![
+        vec![half, half, half],
+    ])?);
+    let plan = RotationPlan::new(cmd_from_byte(112)?, KeyAlgorithm::Ed25519)
+        .with_reserve_policy(ReservePolicy::CarryUnexposed, Some(exact_three_clause));
+    let pending = prepare_rotation(&mut ctrl, &mut custody, &kel0, &plan)?;
+    let mut stream = icp.inception_frame.as_bytes().to_vec();
+    stream.extend_from_slice(pending.rotation_frame().as_bytes());
+    let kel1 = verifier().verify_kel_stream(&stream)?;
+    assert_eq!(kel1.state().next_keys().len(), 3);
+
+    // Also verify a weak `Blake3_256` commitment matching `n[0]` fails in `resolve_preview_reserves`
+    // BEFORE `stage_rotation` is ever invoked on `RotationCustody`.
+    let active_kp = SoftwareKeyPair::from_seed(KeyAlgorithm::Ed25519, seed_from_byte(113)?)?;
+    let weak_next = Digest::from_matter(digest(
+        DigestCode::Blake3_256,
+        &active_kp.verifying_key().to_qb64b(),
+    )?);
+    let weak_icp = InceptionBuilder::new()
+        .keys(vec![active_kp.verifying_key()])
+        .threshold(SigningThreshold::Simple(1))
+        .next_keys(vec![weak_next.clone()])
+        .next_threshold(SigningThreshold::Simple(1))
+        .build()?;
+    let weak_sig = active_kp.sign_indexed(weak_icp.as_bytes(), 0, Some(0))?;
+    let weak_sigs = ControllerIdxSigs::from_indexed_signatures(core::slice::from_ref(&weak_sig))?;
+    let weak_kel = verifier().verify_kel_stream(&weak_icp.frame_v1(&weak_sigs, None)?)?;
+    let mut weak_ctrl = ControllerLedger::rehydrate(&weak_kel, None, None)?;
+    let mut mock_custody = WeakCommitmentMockCustody {
+        active_kp,
+        weak_next,
+        stage_invocations: 0,
+    };
+    let weak_res = prepare_rotation(
+        &mut weak_ctrl,
+        &mut mock_custody,
+        &weak_kel,
+        &RotationPlan::new(cmd_from_byte(114)?, KeyAlgorithm::Ed25519),
+    );
+    assert!(matches!(
+        weak_res,
+        Err(ControllerError::WeakPreRotationDigest)
+    ));
+    assert_eq!(
+        mock_custody.stage_invocations, 0,
+        "weak pre-rotation digest must be rejected before stage_rotation mutates custody"
+    );
     Ok(())
 }

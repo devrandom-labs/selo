@@ -14,7 +14,20 @@ use selo_core::{
     SenderAuthority, SequenceNo, WakeClass, XWingEncryptionKeyring, XWingKeyPair, XWingKeyPurpose,
     XWingPublicKey, open_push_teaser, open_relay,
 };
+use selo_test_support::BoundedAllocTracker;
 use selo_verify::{VerificationPolicy, Verifier};
+
+#[global_allocator]
+static ALLOC: BoundedAllocTracker = BoundedAllocTracker::system();
+
+/// Asserts that processing untrusted `input_len` bytes never triggers super-linear
+/// heap amplification (pre-allocation OOM bombs, Zero-Gaming Lock G5).
+/// PQ ML-DSA/SLH-DSA/X-Wing stack+heap workspaces fit well inside `64 * len + 512 KiB`.
+fn assert_fuzz_alloc_budget(win: selo_test_support::AllocWindow, input_len: usize) {
+    if let Err(err) = ALLOC.check_linear_budget(win, input_len, 64, 512 * 1024) {
+        panic!("fuzz OOM budget exceeded: {err:?}");
+    }
+}
 
 const PINNED_ISSUER_ICP: &[u8] = include_bytes!("../../crates/verify/tests/corpus/issuer-icp.cesr");
 const PINNED_WITNESS_QUORUM: &[u8] =
@@ -24,11 +37,13 @@ const PINNED_WITNESS_QUORUM: &[u8] =
 fn verify_kel_stream_never_panics() {
     let verifier = Verifier::new(VerificationPolicy::standard());
     bolero::check!().for_each(|input: &[u8]| {
+        let win = ALLOC.reset_window();
         if let Ok(kel) = verifier.verify_kel_stream(input) {
             assert!(kel.event_count() >= 1);
             assert_eq!(kel.events().len(), kel.event_count());
             assert_eq!(kel.state().sn().value() + 1, kel.event_count() as u128);
         }
+        assert_fuzz_alloc_budget(win, input.len());
     });
 }
 
@@ -39,6 +54,7 @@ fn verify_signed_message_never_panics() {
         panic!("pinned issuer-icp fixture must verify");
     };
     bolero::check!().for_each(|input: &[u8]| {
+        let win = ALLOC.reset_window();
         // Consume a 2-byte little-endian split offset so `kel_part` can start with `{`
         // and span arbitrary multi-hundred-byte lengths without byte-0 aliasing.
         if let Some((header, payload)) = input.split_first_chunk::<2>() {
@@ -59,6 +75,7 @@ fn verify_signed_message_never_panics() {
             assert_eq!(env.signer_aid(), pinned_kel.state().prefix());
             assert!(env.verified_signature_count() >= 1);
         }
+        assert_fuzz_alloc_budget(win, input.len());
     });
 }
 
@@ -70,27 +87,32 @@ fn verify_receipt_delegation_and_contest_never_panic() {
     };
     let pinned_event = &pinned_kel.events()[0];
     bolero::check!().for_each(|input: &[u8]| {
+        let win = ALLOC.reset_window();
         if let Ok(receipt) = verifier.verify_detached_receipt(pinned_event, input) {
             assert_eq!(receipt.coordinate(), pinned_event.coordinate());
         }
         let _ = verifier.verify_delegated_kel_stream(input, &pinned_kel);
         let _ = verifier.verify_same_sn_contest(&pinned_kel, input, &[]);
+        assert_fuzz_alloc_budget(win, input.len());
     });
 }
 
 #[test]
 fn cesr_frame_validation_never_panics() {
     bolero::check!().for_each(|input: &[u8]| {
+        let win = ALLOC.reset_window();
         if let Ok(frame) = CesrFrame::new(Bytes::copy_from_slice(input)) {
             assert_eq!(frame.as_bytes(), input);
         }
         let _ = serde_json::from_slice::<CesrFrame>(input);
+        assert_fuzz_alloc_budget(win, input.len());
     });
 }
 
 #[test]
 fn pending_rotation_and_ledger_never_panic() {
     bolero::check!().for_each(|input: &[u8]| {
+        let win = ALLOC.reset_window();
         if let Ok(pending) = serde_json::from_slice::<PendingRotation>(input) {
             assert!(pending.next_sn() >= SequenceNo::new(1));
             assert!(!pending.promotion_ticket().as_bytes().is_empty());
@@ -137,6 +159,7 @@ fn pending_rotation_and_ledger_never_panic() {
                 }
             }
         }
+        assert_fuzz_alloc_budget(win, input.len());
     });
 }
 
@@ -183,6 +206,7 @@ fn xwing_relay_and_push_teaser_never_panic() {
     let push_ring = XWingEncryptionKeyring::new(push_keypair);
 
     bolero::check!().for_each(|input: &[u8]| {
+        let win = ALLOC.reset_window();
         let _ = XWingPublicKey::from_bytes(XWingKeyPurpose::RelayEnvelope, input);
         let _ = XWingPublicKey::from_bytes(XWingKeyPurpose::PushTeaser, input);
         let _ = serde_json::from_slice::<XWingPublicKey>(input);
@@ -246,6 +270,7 @@ fn xwing_relay_and_push_teaser_never_panic() {
                 );
             }
         }
+        assert_fuzz_alloc_budget(win, input.len());
     });
 }
 
@@ -254,6 +279,7 @@ fn recovery_kit_and_card_never_panic() {
     const BECH32_CHARS: &[u8; 32] = b"qpzry9x8gf2tvdw0s3jn54khce6mua7l";
 
     bolero::check!().for_each(|input: &[u8]| {
+        let win = ALLOC.reset_window();
         if let Ok(kit) = RecoveryKit::from_wire_bytes(input) {
             assert_eq!(kit.to_wire_bytes(), input);
         }
@@ -318,5 +344,6 @@ fn recovery_kit_and_card_never_panic() {
             }
             let _ = RecoverySecretKey::from_bech32m(&sk_str);
         }
+        assert_fuzz_alloc_budget(win, input.len());
     });
 }

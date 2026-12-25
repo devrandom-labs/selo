@@ -132,3 +132,55 @@ pub(crate) fn verify_delegation_chain(
         min_expires_at: None,
     })
 }
+
+#[cfg(test)]
+mod tests {
+    use alloc::boxed::Box;
+    use alloc::vec;
+    use cesr::core::matter::builder::MatterBuilder;
+    use cesr::core::matter::code::DigestCode;
+    use cesr::core::primitives::Number;
+    use keri::UtcTimestamp;
+    use keri_events::{Identifier, Said};
+
+    use super::VerifiedDelegationChain;
+
+    #[test]
+    fn verified_chain_accessors_preserve_all_fields_including_expiry()
+    -> Result<(), Box<dyn core::error::Error>> {
+        let said_a = Said::from_matter(
+            MatterBuilder::new()
+                .with_code(DigestCode::Blake3_256)
+                .with_raw(vec![0x11; 32])?
+                .build()?
+                .into_static(),
+        );
+        let said_b = Said::from_matter(
+            MatterBuilder::new()
+                .with_code(DigestCode::Blake3_256)
+                .with_raw(vec![0x22; 32])?
+                .build()?
+                .into_static(),
+        );
+        let expiry = UtcTimestamp::parse("2026-10-01T12:00:00.000000+00:00")?;
+        let chain = VerifiedDelegationChain {
+            delegator: Identifier::SelfAddressing(said_a.clone()),
+            delegatee: Identifier::SelfAddressing(said_b.clone()),
+            authority_chain_saids: smallvec::smallvec![said_a.clone()],
+            anchoring_kel_sn: Number::new(7),
+            min_expires_at: Some(expiry),
+        };
+        assert_eq!(
+            chain.delegator(),
+            &Identifier::SelfAddressing(said_a.clone())
+        );
+        assert_eq!(chain.delegatee(), &Identifier::SelfAddressing(said_b));
+        assert_eq!(
+            chain.authority_chain_saids(),
+            core::slice::from_ref(&said_a)
+        );
+        assert_eq!(chain.anchoring_kel_sn(), Number::new(7));
+        assert_eq!(chain.min_expires_at(), Some(expiry));
+        Ok(())
+    }
+}

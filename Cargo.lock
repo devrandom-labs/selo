@@ -4486,6 +4486,10 @@ dependencies = [
 ]
 
 [[package]]
+name = "selo-test-support"
+version = "0.1.0"
+
+[[package]]
 name = "selo-verify"
 version = "0.1.0"
 dependencies = [
