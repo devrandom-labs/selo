@@ -95,18 +95,20 @@
             ++ compilerTools;
         };
         cargoArtifacts = craneLib.buildDepsOnly commonArgs;
+        # The software PKCS#11 module tests sign with in place of a hardware one.
+        softhsmModule = "${pkgs.softhsm}/lib/softhsm/libsofthsm2.so";
         seloNodeAuditable = craneLib.buildPackage (
           commonArgs
           // {
             inherit cargoArtifacts;
             pname = "selo-node";
-            cargoExtraArgs = "--package selo-node --bin selo-node --features postgres";
+            cargoExtraArgs = "--package selo-node --bin selo-node --features postgres,gcp-kms";
             doCheck = false;
             doNotPostBuildInstallCargoBinaries = true;
             dontStrip = true;
             nativeBuildInputs = (commonArgs.nativeBuildInputs or [ ]) ++ [ pkgs.cargo-auditable ];
             buildPhaseCargoCommand = ''
-              cargo auditable build --release --locked --package selo-node --bin selo-node --features postgres
+              cargo auditable build --release --locked --package selo-node --bin selo-node --features postgres,gcp-kms
             '';
             installPhaseCommand = ''
               mkdir -p "$out/bin"
@@ -141,6 +143,49 @@
               "org.opencontainers.image.title" = "selo-node";
               "org.opencontainers.image.description" =
                 "Pure-Bombay KERI witness, registrar, relay, and mesh router (zero HTTP/Axum)";
+              "org.opencontainers.image.source" = "https://github.com/devrandom-labs/selo";
+              "org.opencontainers.image.licenses" = "AGPL-3.0-only";
+            };
+          };
+        };
+        seloKmsPkcs11Auditable = craneLib.buildPackage (
+          commonArgs
+          // {
+            inherit cargoArtifacts;
+            pname = "selo-kms-pkcs11";
+            cargoExtraArgs = "--package selo-kms-pkcs11 --bin selo-kms-pkcs11";
+            doCheck = false;
+            doNotPostBuildInstallCargoBinaries = true;
+            dontStrip = true;
+            nativeBuildInputs = (commonArgs.nativeBuildInputs or [ ]) ++ [ pkgs.cargo-auditable ];
+            buildPhaseCargoCommand = ''
+              cargo auditable build --release --locked --package selo-kms-pkcs11 --bin selo-kms-pkcs11
+            '';
+            installPhaseCommand = ''
+              mkdir -p "$out/bin"
+              cp target/release/selo-kms-pkcs11 "$out/bin/selo-kms-pkcs11"
+            '';
+          }
+        );
+        # Holds no PKCS#11 module: the operator mounts the vendor's.
+        seloKmsPkcs11Image = pkgs.dockerTools.buildLayeredImage {
+          name = "ghcr.io/devrandom-labs/selo-kms-pkcs11";
+          tag = "latest";
+          created = "1970-01-01T00:00:01Z";
+          contents = [ seloKmsPkcs11Auditable ];
+          fakeRootCommands = ''
+            mkdir -p ./run/selo
+            chown 65532:65532 ./run/selo
+            chmod 0700 ./run/selo
+          '';
+          enableFakechroot = true;
+          config = {
+            User = "65532:65532";
+            Entrypoint = [ "${seloKmsPkcs11Auditable}/bin/selo-kms-pkcs11" ];
+            Labels = {
+              "org.opencontainers.image.title" = "selo-kms-pkcs11";
+              "org.opencontainers.image.description" =
+                "PKCS#11 signing sidecar for Selo witness nodes, served over a Unix domain socket";
               "org.opencontainers.image.source" = "https://github.com/devrandom-labs/selo";
               "org.opencontainers.image.licenses" = "AGPL-3.0-only";
             };
@@ -203,6 +248,8 @@
             commonArgs
             // {
               inherit cargoArtifacts;
+              nativeBuildInputs = (commonArgs.nativeBuildInputs or [ ]) ++ [ pkgs.softhsm ];
+              SOFTHSM2_MODULE = softhsmModule;
               cargoTestExtraArgs = "--workspace --all-targets";
             }
           );
@@ -285,6 +332,17 @@
                 printf '%s\n' "$ver_out" | grep -q "selo-node"
                 touch "$out"
               '';
+          selo-kms-pkcs11-smoke =
+            pkgs.runCommand "selo-kms-pkcs11-smoke"
+              {
+                nativeBuildInputs = [ seloKmsPkcs11Auditable ];
+              }
+              ''
+                help_out="$(selo-kms-pkcs11 --help)"
+                printf '%s\n' "$help_out" | grep -q "PKCS#11 signing sidecar"
+                test "$(selo-kms-pkcs11 --version)" = "selo-kms-pkcs11 0.1.0"
+                touch "$out"
+              '';
         }
         // pkgs.lib.optionalAttrs pkgs.stdenv.hostPlatform.isLinux {
           selo-node-image-smoke =
@@ -313,11 +371,38 @@
                 done
                 touch "$out"
               '';
+          selo-kms-pkcs11-image-smoke =
+            pkgs.runCommand "selo-kms-pkcs11-image-smoke"
+              {
+                nativeBuildInputs = [
+                  pkgs.gnutar
+                  pkgs.gzip
+                  pkgs.jq
+                ];
+              }
+              ''
+                mkdir -p unpacked
+                tar -xf "${seloKmsPkcs11Image}" -C unpacked
+                cfg_file="$(jq -r '.[0].Config' unpacked/manifest.json)"
+                test "$(jq -r '.config.User' "unpacked/$cfg_file")" = "65532:65532"
+                jq -r '.config.Entrypoint[0]' "unpacked/$cfg_file" | grep -q "/bin/selo-kms-pkcs11$"
+                for layer in $(jq -r '.[0].Layers[]' unpacked/manifest.json); do
+                  tar --numeric-owner -tvf "unpacked/$layer" >> listing
+                done
+                if grep -Eq '/bin/(sh|bash)( |$)' listing; then
+                  echo "error: minimal selo-kms-pkcs11 OCI image must not contain a shell" >&2
+                  exit 1
+                fi
+                # Only the sidecar's own user may enter the socket folder.
+                grep -Eq '^drwx------ 65532/65532 .* (\./)?run/selo/$' listing
+                touch "$out"
+              '';
         };
 
         packages = {
           default = self.checks.${system}.selo-build;
           selo-node = seloNodeAuditable;
+          selo-kms-pkcs11 = seloKmsPkcs11Auditable;
           mutants = craneLib.mkCargoDerivation (
             commonArgs
             // {
@@ -384,11 +469,13 @@
         }
         // pkgs.lib.optionalAttrs pkgs.stdenv.hostPlatform.isLinux {
           selo-node-image = seloNodeImage;
+          selo-kms-pkcs11-image = seloKmsPkcs11Image;
         };
 
         formatter = pkgs.nixfmt;
 
         devShells.default = craneLib.devShell {
+          SOFTHSM2_MODULE = softhsmModule;
           packages = with pkgs; [
             ast-grep
             cargo-deny

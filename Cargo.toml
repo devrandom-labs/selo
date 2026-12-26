@@ -9,6 +9,7 @@ members = [
     "crates/actors",
     "crates/store-conformance",
     "crates/node",
+    "crates/kms-pkcs11",
     "crates/push",
     "crates/gateway",
     "tools/mutants-gate",
@@ -44,7 +45,7 @@ mnesis-postgres = { version = "0.8.1", features = ["export"] }
 sqlx = { version = "0.9.1", default-features = false, features = ["runtime-tokio", "postgres", "tls-rustls-ring-native-roots"] }
 
 # Actor & mTLS Zenoh mesh runtime (AGPL-3.0-only)
-bombay = { package = "bombay-rs", version = "0.24.0" }
+bombay = { package = "bombay-rs", version = "0.24.1" }
 
 # Core utilities
 base64 = { version = "0.22.1", default-features = false, features = ["alloc"] }
@@ -52,12 +53,36 @@ bytes = { version = "1.12", default-features = false }
 ciborium = { version = "0.2.2", default-features = false }
 clap = { version = "4.5", features = ["env"] }
 getrandom = "0.4"
+secrecy = { version = "0.10.3", default-features = false }
 serde = { version = "1", default-features = false, features = ["derive", "alloc"] }
 serde_bytes = { version = "0.11.19", default-features = false, features = ["alloc"] }
 smallvec = { version = "1.16.2", default-features = false }
 serde_json = "1"
 thiserror = { version = "2", default-features = false }
 tokio = { version = "1", default-features = false }
+
+# Key custody: PKCS#11 sidecar and Cloud KMS REST client (Apache-2.0 / MIT)
+cryptoki = "0.12.1"
+# Held at the newest pair that is REST only: from 1.9.0 `google-cloud-lro` always enables gRPC,
+# which brings `tonic` into `selo-node` past its wall in `architecture/layer-isolation.sh`.
+google-cloud-kms-v1 = { version = "=1.11.0", default-features = false }
+google-cloud-lro = { version = "=1.8.0", default-features = false }
+google-cloud-gax = { version = "1.16.0", default-features = false }
+crc = "3.4.0"
+p256 = { version = "0.13.2", default-features = false, features = ["ecdsa", "pkcs8", "std"] }
+pkcs8 = { version = "0.10.2", features = ["pem", "std"] }
+sha2 = { version = "0.11.3", default-features = false, features = ["zeroize"] }
+rustix = { version = "1.1.7", default-features = false, features = ["std", "process"] }
+tokio-util = { version = "0.7.20", default-features = false, features = ["codec"] }
+
+# Outbound TLS and telemetry export, pure `ring` (Apache-2.0 / MIT)
+rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
+reqwest = { version = "0.13", default-features = false, features = ["rustls-no-provider"] }
+opentelemetry = { version = "0.33.1", default-features = false, features = ["metrics", "trace"] }
+opentelemetry_sdk = { version = "0.33.1", default-features = false, features = ["metrics", "trace"] }
+opentelemetry-otlp = { version = "0.33.1", default-features = false, features = ["http-proto", "reqwest-blocking-client", "metrics", "trace"] }
+tracing = { version = "0.1", default-features = false, features = ["std"] }
+tracing-subscriber = { version = "0.3", default-features = false, features = ["fmt", "env-filter"] }
 
 # Property-based and fuzz testing
 proptest = "1.11"

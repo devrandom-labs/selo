@@ -14,7 +14,8 @@ use bombay::prelude::{ActorRef, MailAddr, StopOnShutdown};
 use bombay::remote::{MeshControl, MeshIdentity, RevocationFloorState};
 use bombay::{Reply, ReplyToCaller};
 use selo_actors::{
-    KelHistoryDecision, ResolvedControllerState, ResolvedWitnessKel, StoreFault, WitnessPoolClient,
+    KelHistoryDecision, MeshDirectoryStore, PutPendingTombstone, PutTerminalRevocation,
+    PutVerifiedKel, ResolvedControllerState, ResolvedWitnessKel, StoreFault, WitnessPoolClient,
     reconcile_kel_history,
 };
 use selo_bombay::device_principal;
@@ -98,17 +99,18 @@ impl OwnedItem for DirectoryWriteOp {
     type Prerequisite = Never;
 }
 
-/// Single-writer `Service` mutating [`FjallMeshDirectoryStore`], updating the
-/// `watch::Sender<Arc<MeshDirectorySnapshot>>`, and invoking [`MeshControl::evict_principal`]
-/// strictly on verified terminal revocations (`H2`, `R2-H3`, `R2-M1`, `R4-H1`).
-pub struct MeshDirectoryWriter<Id: MeshIdentity + 'static> {
-    store: FjallMeshDirectoryStore,
+/// Single-writer `Service` mutating a [`MeshDirectoryStore`] (by default
+/// [`FjallMeshDirectoryStore`]), updating the `watch::Sender<Arc<MeshDirectorySnapshot>>`, and
+/// invoking [`MeshControl::evict_principal`] strictly on verified terminal revocations (`H2`,
+/// `R2-H3`, `R2-M1`, `R4-H1`).
+pub struct MeshDirectoryWriter<Id: MeshIdentity + 'static, Dir = FjallMeshDirectoryStore> {
+    store: Dir,
     snapshot_tx: watch::Sender<Arc<MeshDirectorySnapshot>>,
     witness_pool: WitnessPoolClient<Id>,
     mesh_control: MeshControl<Id>,
 }
 
-impl<Id: MeshIdentity + 'static> Clone for MeshDirectoryWriter<Id> {
+impl<Id: MeshIdentity + 'static, Dir: Clone> Clone for MeshDirectoryWriter<Id, Dir> {
     fn clone(&self) -> Self {
         Self {
             store: self.store.clone(),
@@ -119,11 +121,15 @@ impl<Id: MeshIdentity + 'static> Clone for MeshDirectoryWriter<Id> {
     }
 }
 
-impl<Id: MeshIdentity + 'static> MeshDirectoryWriter<Id> {
+impl<Id, Dir> MeshDirectoryWriter<Id, Dir>
+where
+    Id: MeshIdentity + 'static,
+    Dir: MeshDirectoryStore + Clone,
+{
     /// Construct a single-writer directory service.
     #[must_use]
     pub const fn new(
-        store: FjallMeshDirectoryStore,
+        store: Dir,
         snapshot_tx: watch::Sender<Arc<MeshDirectorySnapshot>>,
         witness_pool: WitnessPoolClient<Id>,
         mesh_control: MeshControl<Id>,
@@ -163,11 +169,13 @@ impl<Id: MeshIdentity + 'static> MeshDirectoryWriter<Id> {
                 KelHistoryDecision::Accept | KelHistoryDecision::AcceptSupersedingRecovery => {
                     let persisted =
                         PersistedVerifiedKel::from_resolved(layer).map_err(StoreFault::new)?;
-                    let outcome = self
-                        .store
-                        .put_verified_kel(persisted.clone())
-                        .await
-                        .map_err(StoreFault::new)?;
+                    let outcome = settled(
+                        &self.store,
+                        PutVerifiedKel {
+                            record: persisted.clone(),
+                        },
+                    )
+                    .await?;
                     if outcome == KelPersistOutcome::StoredAndPromotedRevocation
                         && let Some(delegator) = &persisted.delegator
                         && let Ok(device) = DeviceNodeAid::parse(&subject.to_qb64())
@@ -278,10 +286,13 @@ impl<Id: MeshIdentity + 'static> MeshDirectoryWriter<Id> {
                     device: device.clone(),
                     controller: controller.clone(),
                 };
-                self.store
-                    .put_terminal_revocation(revocation.clone())
-                    .await
-                    .map_err(StoreFault::new)?;
+                settled(
+                    &self.store,
+                    PutTerminalRevocation {
+                        revocation: revocation.clone(),
+                    },
+                )
+                .await?;
 
                 let mut next_snapshot = (*self.snapshot_tx.borrow()).as_ref().clone();
                 if let Ok(principal) = device_principal(&device) {
@@ -312,16 +323,36 @@ impl<Id: MeshIdentity + 'static> MeshDirectoryWriter<Id> {
             None => {
                 // R2-H3: Device KEL not yet observed; persist scoped pending tombstone ONLY.
                 let tombstone = PendingDeviceTombstone { controller, device };
-                self.store
-                    .put_pending_tombstone(tombstone.clone())
-                    .await
-                    .map_err(StoreFault::new)?;
+                settled(
+                    &self.store,
+                    PutPendingTombstone {
+                        tombstone: tombstone.clone(),
+                    },
+                )
+                .await?;
                 let mut next_snapshot = (*self.snapshot_tx.borrow()).as_ref().clone();
                 next_snapshot.pending_tombstones.insert(tombstone);
                 let _ = self.snapshot_tx.send(Arc::new(next_snapshot));
                 Ok(DirectoryWithdrawalOutcome::StoredPendingTombstone)
             }
         }
+    }
+}
+
+/// Ask `store` to run `operation`, treating a refused or uncertain write as a fault: every
+/// directory write is idempotent, so the caller's retry repeats it safely.
+async fn settled<Dir, Operation>(
+    store: &Dir,
+    operation: Operation,
+) -> Result<Operation::Accepted, StoreFault>
+where
+    Dir: Service<Operation, StoreFault> + Clone,
+    Operation: OwnedItem<Rejection = StoreFault>,
+{
+    let mut store = store.clone();
+    match Dir::run(store.prepare(), operation).await {
+        Outcome::Completed(accepted) => Ok(accepted),
+        Outcome::Rejected { reason, .. } | Outcome::Uncertain { reason, .. } => Err(reason),
     }
 }
 
@@ -349,7 +380,11 @@ fn reconstruct_persisted_kel(
     .map_err(StoreFault::new)
 }
 
-impl<Id: MeshIdentity + 'static> Service<DirectoryWriteOp, StoreFault> for MeshDirectoryWriter<Id> {
+impl<Id, Dir> Service<DirectoryWriteOp, StoreFault> for MeshDirectoryWriter<Id, Dir>
+where
+    Id: MeshIdentity + 'static,
+    Dir: MeshDirectoryStore + Clone + Send + Sync + 'static,
+{
     type Runner = Self;
 
     fn prepare(&mut self) -> Self {

@@ -5,6 +5,10 @@ use std::process::ExitCode;
 use selo_node::{
     CliAction, action_from_matches, build_cli_command, run_daemon, validate_daemon_config,
 };
+use tracing_subscriber::EnvFilter;
+
+/// What is logged when `RUST_LOG` does not say.
+const DEFAULT_LOG_FILTER: &str = "warn,selo_node=info";
 
 fn main() -> ExitCode {
     let matches = build_cli_command().get_matches();
@@ -37,6 +41,13 @@ fn main() -> ExitCode {
 }
 
 fn run_runtime(config: selo_node::DaemonCliConfig) -> ExitCode {
+    tracing_subscriber::fmt()
+        .with_env_filter(
+            EnvFilter::try_from_default_env()
+                .unwrap_or_else(|_unset| EnvFilter::new(DEFAULT_LOG_FILTER)),
+        )
+        .with_writer(std::io::stderr)
+        .init();
     let runtime = match tokio::runtime::Builder::new_multi_thread()
         .enable_all()
         .build()

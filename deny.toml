@@ -44,6 +44,7 @@ exceptions = [
     { crate = "selo-actors", allow = ["AGPL-3.0-only"] },
     { crate = "selo-store-conformance", allow = ["AGPL-3.0-only"] },
     { crate = "selo-node", allow = ["AGPL-3.0-only"] },
+    { crate = "selo-kms-pkcs11", allow = ["AGPL-3.0-only"] },
     { crate = "selo-push", allow = ["AGPL-3.0-only"] },
     { crate = "selo-gateway", allow = ["AGPL-3.0-only"] },
 ]

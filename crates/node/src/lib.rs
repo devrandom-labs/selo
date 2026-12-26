@@ -8,33 +8,54 @@
 
 pub mod cli;
 pub mod daemon;
+mod external_replay_sweep;
 mod fjall_escrow;
+mod fjall_oauth_grants;
 mod fjall_receipts;
 mod fjall_relay;
 mod hub;
+mod instruments;
+mod kms_custody;
 pub mod mesh_directory;
+mod oauth_grant_rules;
 #[cfg(feature = "postgres")]
 pub mod postgres;
+mod readiness;
 pub mod registrar;
 pub mod relay;
 pub mod roles;
 mod side_tables;
 mod storage;
+mod telemetry;
 pub mod watcher;
 pub mod witness;
 
 pub use cli::{
-    CliAction, CliError, DaemonCliConfig, NetworkMode, NodeRoleProfile, SignerSource, StoreTarget,
-    WitnessPeerRef, action_from_matches, build_cli_command, parse_cli_from,
+    CliAction, CliError, DaemonCliConfig, MigrationMode, NetworkMode, NodeRoleProfile, PostgresUrl,
+    SignerSource, StoreTarget, WitnessSignerTarget, action_from_matches, build_cli_command,
+    parse_cli_from,
 };
 pub use daemon::{DaemonError, ValidatedNodeSummary, run_daemon, validate_daemon_config};
+pub use external_replay_sweep::{ExternalReplaySweep, ExternalReplaySweepActor};
 pub use fjall_escrow::FjallEscrowStore;
+pub use fjall_oauth_grants::FjallOAuthGrantStore;
 pub use fjall_receipts::FjallReceiptStore;
 pub use fjall_relay::FjallRelayQueue;
 pub use hub::{
-    HubNodeConfig, HubShutdownError, HubStartupError, LocalHubNode, MeshedHubNode, RoutingMode,
+    DEFAULT_EXTERNAL_REPLAY_SWEEP_INTERVAL, DEFAULT_GATEWAY_IN_FLIGHT,
+    DEFAULT_MAX_REGISTRIES_PER_ISSUER, DEFAULT_OAUTH_GRANT_LIMITS, DEFAULT_OAUTH_SWEEP_INTERVAL,
+    GatewayServicesConfig, HubDurability, HubNodeConfig, HubShutdownError, HubStartupError,
+    LocalHub, LocalHubNode, MeshedHub, MeshedHubNode, RoutingMode, WitnessPoolKels,
     start_local_hub, start_meshed_hub, start_meshed_hub_with_directory,
 };
+pub use kms_custody::{
+    ConfiguredWitnessSigner, CustodyWatch, DEFAULT_CUSTODY_PROBE_INTERVAL, KmsCustodyError,
+    KmsCustodyProbe, KmsCustodyStanding, KmsHealthCheck, KmsHealthProbeActor, KmsStandingChanged,
+    NothingWaiting, RecoveryWaker, StandingReaction, UdsKmsConfig, UdsKmsRawCustody,
+    WitnessKeyCustody,
+};
+#[cfg(feature = "gcp-kms")]
+pub use kms_custody::{GcpKmsConfig, GcpKmsRawCustody};
 pub use mesh_directory::{
     CommitVerifiedLayers, DeviceWithdrawalCoordinator, DirectoryRefreshActor,
     DirectoryRefreshResult, DirectoryRefresherHandle, DirectorySyncWorker,
@@ -42,10 +63,13 @@ pub use mesh_directory::{
     HintSenderSlot, IssueGrantSpec, KelPersistOutcome, LiveDeviceControllers, LiveDirectoryConfig,
     LiveDirectoryEntry, LiveKeyDirectory, LoadedDirectoryState, MeshDirectoryActor,
     MeshDirectoryHandle, MeshDirectorySnapshot, MeshDirectoryWriter, NodeAuthorityConfig,
-    NodeMeshAuthority, PendingDeviceTombstone, PeriodicDirectoryRefresher, PersistedVerifiedKel,
-    QuorumRegistrarKeyStates, SignedGrantBundle, SignedGrantChainRecord, TerminalDeviceRevocation,
-    TopicIssuerRecord, UnknownAidHint, UnknownAidHintActor, encode_grant_chain, issue_signed_grant,
+    NodeMeshAuthority, PendingDeviceTombstone, PersistedVerifiedKel, QuorumRegistrarKeyStates,
+    SignedGrantBundle, SignedGrantChainRecord, TerminalDeviceRevocation, TopicIssuerRecord,
+    UnknownAidHint, UnknownAidHintActor, encode_grant_chain, issue_signed_grant,
     reconcile_bada_withdrawals_on_startup, save_grant_bundle, unix_authority_now,
+};
+pub use readiness::{
+    ReadinessError, ReadinessFault, ReadinessGate, ReadinessHost, StartedReadiness,
 };
 pub use registrar::RegistrarRoleConfig;
 pub use relay::{LocalSilentWakeAnnouncer, RelayRoleConfig};
@@ -60,13 +84,16 @@ pub use storage::{
     NodeStorageFault, NodeStorageLayout, bada_directory_hosting, duplicity_hosting, handle_hosting,
     kel_hosting,
 };
+pub use telemetry::{
+    EndpointUrlError, OtlpTelemetryConfig, OtlpTelemetryError, OtlpTelemetryGuard,
+    init_otlp_telemetry,
+};
 pub use watcher::WatcherRoleConfig;
 pub use witness::{
     DEFAULT_ESCROW_LIMITS, DEFAULT_ESCROW_SWEEP_INTERVAL, DEFAULT_KEL_EVENT_LIMIT,
-    DEFAULT_WITNESS_IN_FLIGHT, EscrowSweepActions, EscrowSweepActor, EscrowSweepCommand,
-    EscrowSweepCounters, EscrowSweeperHandle, FjallWitnessService, LocalSilentReceiptAnnouncer,
-    NodeWitnessService, PeriodicEscrowSweeper, WitnessRoleConfig, compose_witness_service,
-    fjall_witness_service,
+    DEFAULT_WITNESS_IN_FLIGHT, EscrowSweepActor, EscrowSweepCounters, EscrowSweeperHandle,
+    FjallWitnessService, LocalSilentReceiptAnnouncer, NodeWitnessService, SweptEscrow,
+    WitnessRoleConfig, compose_witness_service, fjall_witness_service,
 };
 
 /// Operational roles selectable via `selo-node --role <role>[,<role>...]`.

@@ -359,9 +359,12 @@ async fn answer_carrying_a_ticket_nobody_holds_reaches_no_submitter() -> TestOut
 
 #[test]
 fn ingress_serves_the_witness_protocol_and_submitting_is_a_command() {
-    assert_eq!(<WitnessIngress as RemoteActor>::PROTOCOL, WITNESS_PROTOCOL);
     assert_eq!(
-        <WitnessIngress as RemoteActor>::operation_mutability("submit"),
+        <WitnessIngress as RemoteProtocol>::PROTOCOL,
+        WITNESS_PROTOCOL
+    );
+    assert_eq!(
+        <WitnessIngress as RemoteProtocol>::operation_mutability("submit"),
         Some(OperationMutability::Mutating)
     );
 }

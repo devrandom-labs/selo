@@ -45,7 +45,7 @@ use bombay::ports::outbox::{
     OutboxDispatch, OutboxTransportPort, OwnedOutboxRoute, PublicationConfirmation,
     PublicationOutcome,
 };
-use bombay::prelude::{ActorExt as _, StopOnShutdown};
+use bombay::prelude::{ActorExt as _, AppLifecycle, MethodCalls as _, StopOnShutdown};
 use bombay::{
     ActorRef, App, HostedAggregate, MailboxCapacity, RunningApp, VirtualActorPolicy, VirtualActors,
     VirtualActorsSpec,
@@ -89,17 +89,17 @@ use selo_actors::{
     IndexCredentialFrame, IssuerTelQuotaEntity, KelCborCodec, KelCommitGate, KelCommitUncertainty,
     KelEntity, KelEventLimit, MailboxBackend, MailboxOwnerRefusal, MailboxQuotaPolicy,
     MailboxWorker, OAuthGrantBackend, OAuthGrantIngress, OAuthGrantLimits, OAuthGrantSweepActor,
-    OAuthGrantSweepCommand, OAuthGrantSweepCounters, OAuthGrantWorker, ReadTrustedSenders,
-    RecordDeviceWithdrawal, RegistrarBackend, RegistrarIngress, RegistrarWorker,
-    RemoteCustodyWitnessSigner, ResolveControllerKeyState, ResolveDeviceController,
-    ResolveIssuerVerifiedKel, ResolveSenderVerifiedKel, ResolvedControllerState, ResolvedIssuerKel,
-    ResolvedSenderKel, SignEventBody, SignWitnessReceipt, SignedWitnessReceipt, SigningFault,
-    SoftwareWitnessSigner, StoreFault, StoreInstant, TEL_CREDENTIAL_STREAM_FAMILY,
-    TEL_QUOTA_STREAM_FAMILY, TEL_REGISTRY_STREAM_FAMILY, TEL_REVOKED_OUTBOX_ROUTE,
-    TelCredentialAggregateId, TelRegistryAggregateId, TelRegistryBackend, TelRegistryEntity,
-    TelRegistryIngress, TelRegistryState, TelRegistryWorker, WitnessActor, WitnessAdmissionPolicy,
-    WitnessCommitTerms, WitnessIngress, WitnessReceipting, WitnessSigningRefusal,
-    WitnessTailStatus,
+    OAuthGrantSweepCounters, OAuthGrantWorker, ReadTrustedSenders, RecordDeviceWithdrawal,
+    RegistrarBackend, RegistrarIngress, RegistrarWorker, RemoteCustodyWitnessSigner,
+    ResolveControllerKeyState, ResolveDeviceController, ResolveIssuerVerifiedKel,
+    ResolveSenderVerifiedKel, ResolvedControllerState, ResolvedIssuerKel, ResolvedSenderKel,
+    SignEventBody, SignWitnessReceipt, SignedWitnessReceipt, SigningFault, SoftwareWitnessSigner,
+    StoreFault, StoreInstant, TEL_CREDENTIAL_STREAM_FAMILY, TEL_QUOTA_STREAM_FAMILY,
+    TEL_REGISTRY_STREAM_FAMILY, TEL_REVOKED_OUTBOX_ROUTE, TelCredentialAggregateId,
+    TelRegistryAggregateId, TelRegistryBackend, TelRegistryEntity, TelRegistryIngress,
+    TelRegistryState, TelRegistryWorker, WithdrawalEnforcement, WitnessActor,
+    WitnessAdmissionPolicy, WitnessCommitTerms, WitnessIngress, WitnessReceipting,
+    WitnessSigningRefusal, WitnessTailStatus,
 };
 use selo_bombay::{
     BadaRevisionReceipt, ConsumeParRpcRequest, DEVICE_DIRECTORY_ROLE, DeviceDirectoryPublication,
@@ -2053,7 +2053,7 @@ async fn count_frame_in_range(
 
 struct RunningOAuthHub {
     ingress: ActorRef<OAuthGrantIngress>,
-    sweeper: ActorRef<StopOnShutdown<OAuthGrantSweepActor>>,
+    sweeper: ActorRef<OAuthGrantSweepActor<InMemoryOAuthGrantStore>>,
     pinned_gateway: InfraNodeAid,
     unpinned_gateway: InfraNodeAid,
     stop: StopHandleFn,
@@ -2109,18 +2109,14 @@ impl RunningOAuthHub {
                         gateway_set,
                     )
                 })
-                .actor(
-                    OAuthGrantSweepActor::new(clock)
-                        .stop_on_shutdown()
-                        .with_interpreter(move || store_for_sweep.clone()),
-                )
+                .actor(OAuthGrantSweepActor::new(clock, store_for_sweep).supervise())
                 .start(),
         )
         .await??;
 
         Ok(Self {
             ingress: app.actor::<OAuthGrantIngress, _>(),
-            sweeper: app.actor::<StopOnShutdown<OAuthGrantSweepActor>, _>(),
+            sweeper: app.actor::<OAuthGrantSweepActor<InMemoryOAuthGrantStore>, _>(),
             pinned_gateway,
             unpinned_gateway,
             stop: Box::new(move || {
@@ -2372,12 +2368,10 @@ async fn verify_oauth_auth_code_redemption_and_expiry(
 }
 
 async fn verify_oauth_sweeper_evicts_expired(hub: &RunningOAuthHub) -> TestOutcome {
-    let before: OAuthGrantSweepCounters =
-        within(hub.sweeper.call(OAuthGrantSweepCommand::ReadCounters)).await??;
+    let before: OAuthGrantSweepCounters = within(hub.sweeper.counters()).await??;
     assert_eq!(before.completed_sweeps, 0);
 
-    let after: OAuthGrantSweepCounters =
-        within(hub.sweeper.call(OAuthGrantSweepCommand::SweepNow)).await??;
+    let after: OAuthGrantSweepCounters = within(hub.sweeper.sweep_now()).await??;
     assert_eq!(after.completed_sweeps, 1);
     assert_eq!(after.failed_sweeps, 0);
     // Expired PAR #1 + expired PAR #2 + expired consumed code #1 + expired unredeemed code #2 = 4.
@@ -3253,6 +3247,7 @@ impl WithdrawalLog {
 #[derive(Clone)]
 struct WithdrawalRecorder {
     log: ActorRef<WithdrawalLog>,
+    enforcement: WithdrawalEnforcement,
 }
 
 impl Service<RecordDeviceWithdrawal, StoreFault> for WithdrawalRecorder {
@@ -3267,7 +3262,7 @@ impl Service<RecordDeviceWithdrawal, StoreFault> for WithdrawalRecorder {
         operation: RecordDeviceWithdrawal,
     ) -> Outcome<RecordDeviceWithdrawal, StoreFault> {
         match recorder.log.push(operation.clone()).await {
-            Ok(()) => Outcome::Completed(()),
+            Ok(()) => Outcome::Completed(recorder.enforcement),
             Err(err) => Outcome::Uncertain {
                 operation,
                 reason: StoreFault::new(err),
@@ -3346,15 +3341,12 @@ impl Service<ResolveControllerKeyState, StoreFault> for SingleControllerKeyState
     }
 }
 
-#[tokio::test]
-async fn registrar_backend_with_cut_announcer_records_withdrawal_and_announces_cut_notice()
--> TestOutcome {
-    let mut alice = RootController::incept(91)?;
-    alice.rotate()?;
-    let alice_state = alice.key_state()?;
-    let device_holder = RootController::incept(95)?;
-    let withdrawn_device = DeviceNodeAid::new(device_holder.identifier())?;
-
+/// A registrar over in-memory hosting whose revocation sink reports `enforcement` for every
+/// withdrawal, recording withdrawals and announced cuts.
+async fn start_cut_registrar(
+    controller: &RootController,
+    enforcement: WithdrawalEnforcement,
+) -> Result<RunningCutRegistrar, Box<dyn Error>> {
     let capacity = MailboxCapacity::new(8)?;
     let store_cfg =
         StoreConfig::new(Store::new(InMemoryStore::new())).codec(KelCborCodec::default());
@@ -3362,8 +3354,8 @@ async fn registrar_backend_with_cut_announcer_records_withdrawal_and_announces_c
     let handle_family = protocol_family("selo-handle")?;
     let dir_family = protocol_family("selo-bada-directory")?;
     let key_states = SingleControllerKeyState {
-        controller: alice.aid.clone(),
-        snapshot: alice_state,
+        controller: controller.aid.clone(),
+        snapshot: controller.key_state()?,
     };
 
     let app = within(
@@ -3383,6 +3375,7 @@ async fn registrar_backend_with_cut_announcer_records_withdrawal_and_announces_c
                 )
                 .with_revocations(WithdrawalRecorder {
                     log: ctx.actor::<WithdrawalLog, _>(),
+                    enforcement,
                 })
                 .with_cut_announcer(CutNoticeRecorder {
                     log: ctx.actor::<CutNoticeLog, _>(),
@@ -3397,16 +3390,82 @@ async fn registrar_backend_with_cut_announcer_records_withdrawal_and_announces_c
             .start(),
     )
     .await??;
+    Ok(RunningCutRegistrar {
+        ingress: app.actor::<RegistrarIngress, _>(),
+        withdrawals: app.actor::<WithdrawalLog, _>(),
+        cuts: app.actor::<CutNoticeLog, _>(),
+        app: app.into_lifecycle(),
+    })
+}
+
+struct RunningCutRegistrar {
+    app: AppLifecycle<()>,
+    ingress: ActorRef<RegistrarIngress>,
+    withdrawals: ActorRef<WithdrawalLog>,
+    cuts: ActorRef<CutNoticeLog>,
+}
+
+#[tokio::test]
+async fn registrar_backend_with_cut_announcer_records_withdrawal_and_announces_cut_notice()
+-> TestOutcome {
+    let mut alice = RootController::incept(91)?;
+    alice.rotate()?;
+    let device_holder = RootController::incept(95)?;
+    let withdrawn_device = DeviceNodeAid::new(device_holder.identifier())?;
+    let registrar = start_cut_registrar(&alice, WithdrawalEnforcement::Withdrawn).await?;
 
     verify_add_then_cut_announces_registrar_cut_notice(
-        &app.actor::<RegistrarIngress, _>(),
-        &app.actor::<WithdrawalLog, _>(),
-        &app.actor::<CutNoticeLog, _>(),
+        &registrar.ingress,
+        &registrar.withdrawals,
+        &registrar.cuts,
         &alice,
         &withdrawn_device,
     )
     .await?;
-    within(app.shutdown()).await??;
+    within(registrar.app.shutdown()).await??;
+    Ok(())
+}
+
+#[tokio::test]
+async fn registrar_never_announces_a_cut_its_revocation_sink_did_not_withdraw() -> TestOutcome {
+    for enforcement in [
+        WithdrawalEnforcement::ForeignDevice,
+        WithdrawalEnforcement::Unverified,
+    ] {
+        let mut alice = RootController::incept(91)?;
+        alice.rotate()?;
+        let device_holder = RootController::incept(95)?;
+        let device = DeviceNodeAid::new(device_holder.identifier())?;
+        let registrar = start_cut_registrar(&alice, enforcement).await?;
+
+        for (route, second) in [(ADD, 1), (CUT, 2)] {
+            let reply =
+                alice.replies(route, DEVICE_DIRECTORY_ROLE, device.as_identifier(), second)?;
+            within(
+                registrar
+                    .ingress
+                    .publish_directory(DeviceDirectoryPublication {
+                        controller: alice.aid.clone(),
+                        root_signed_reply: reply,
+                    }),
+            )
+            .await???;
+        }
+        assert_eq!(
+            within(registrar.withdrawals.all()).await??,
+            [RecordDeviceWithdrawal {
+                controller: alice.aid.clone(),
+                device: device.clone(),
+            }],
+            "{enforcement:?}: the cut must still reach the revocation sink"
+        );
+        assert_eq!(
+            within(registrar.cuts.all()).await??,
+            [],
+            "{enforcement:?}: a cut the sink did not withdraw must not be announced"
+        );
+        within(registrar.app.shutdown()).await??;
+    }
     Ok(())
 }
 

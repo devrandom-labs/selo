@@ -18,10 +18,10 @@ use bombay::ports::identity::{
 use bombay::remote::{Network, OwnedResponderAuthority};
 use selo_bombay::{
     DEVICE_MAILBOX_PROTOCOL, DelegationAuthority, DelegationSource,
-    HIGH_ASSURANCE_MESH_WIRE_LIMITS, MeshAuthority, REGISTRAR_PROTOCOL, SeloIdentityError,
-    SeloMeshConfig, SeloMeshIdentity, SeloTopic, SignedDelegationGrant, TopicPublicationGrant,
-    VerifiedKelDirectory, WATCHER_PROTOCOL, WITNESS_PROTOCOL, bootstrap_infra_node_aid,
-    device_mesh_node, infra_mesh_node,
+    HIGH_ASSURANCE_MESH_WIRE_LIMITS, MeshAuthority, OAUTH_GRANT_PROTOCOL, REGISTRAR_PROTOCOL,
+    SeloIdentityError, SeloMeshConfig, SeloMeshIdentity, SeloTopic, SignedDelegationGrant,
+    TEL_REGISTRY_PROTOCOL, TopicPublicationGrant, VerifiedKelDirectory, WATCHER_PROTOCOL,
+    WITNESS_PROTOCOL, bootstrap_infra_node_aid, device_mesh_node, infra_mesh_node,
 };
 use selo_core::{
     ControllerAid, DeviceNodeAid, InceptionConfig, InfraNodeAid, KeyAlgorithm, KeyTransferability,
@@ -68,7 +68,7 @@ const DISCOVERY_TTL_MILLIS: NonZeroU64 = match NonZeroU64::new(30_000) {
     None => unreachable!(),
 };
 
-const DELEGATED_OPERATIONS: [(&str, &[&str]); 4] = [
+const DELEGATED_OPERATIONS: [(&str, &[&str]); 6] = [
     (
         WITNESS_PROTOCOL,
         &["submit", "query_kel_range", "query_receipt_range"],
@@ -88,6 +88,11 @@ const DELEGATED_OPERATIONS: [(&str, &[&str]); 4] = [
         &["enqueue", "fetch_batch", "ack_up_to"],
     ),
     (WATCHER_PROTOCOL, &["query_standing"]),
+    (
+        TEL_REGISTRY_PROTOCOL,
+        &["submit_tel_frame", "query_tel_status"],
+    ),
+    (OAUTH_GRANT_PROTOCOL, &["stage_par", "consume_par"]),
 ];
 
 pub(crate) fn name<N: TryFrom<Box<str>, Error = IdentityNameError>>(value: &str) -> Fallible<N> {
@@ -378,11 +383,22 @@ impl LoopbackDeployment {
         for stream in &device_streams {
             let _device = directory.register_delegated_kel(stream, &household.controller_kel)?;
         }
-        directory.grant_topic_subscriber(SeloTopic::RelayWakeSignal, infra_aid(PUSH_SEED)?);
+        for topic in [
+            SeloTopic::RelayWakeSignal,
+            SeloTopic::RegistrarCut,
+            SeloTopic::TelRevoked,
+        ] {
+            directory.grant_topic_subscriber(topic, infra_aid(PUSH_SEED)?);
+        }
         for hub_seed in [HUB_SEED, WITNESS_2_SEED, WITNESS_3_SEED] {
             let hub_node = infra_node(hub_seed)?;
             let hub_principal = PrincipalAid::from(hub_node.clone());
-            for topic in [SeloTopic::RelayWakeSignal, SeloTopic::WitnessReceipted] {
+            for topic in [
+                SeloTopic::RelayWakeSignal,
+                SeloTopic::WitnessReceipted,
+                SeloTopic::RegistrarCut,
+                SeloTopic::TelRevoked,
+            ] {
                 directory.grant_topic_authority(TopicPublicationGrant {
                     deployment: name(DEPLOYMENT)?,
                     tenant: name(TENANT)?,
