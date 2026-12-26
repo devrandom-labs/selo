@@ -17,7 +17,7 @@ use bombay::ports::identity::{
 use bombay::remote::{MeshIdentity, Network, OwnedResponderAuthority, json};
 use cesr::crypto::verify;
 use keri::Authority;
-use keri_events::BasicPrefix;
+use keri_events::{BasicPrefix, VerifyingKey};
 use selo_core::{InfraNodeAid, RoleIdentifierError, Signer};
 
 use crate::delegation::DelegationSource;
@@ -28,7 +28,7 @@ use crate::mesh_authority::MeshAuthority;
 use crate::proof_checks::{
     build_envelope_body, clamp_expires_at, invalid_proof, map_key_lookup_failure, required_signer,
     validate_context, validate_infra_verkey_code, validate_signer_for_aid,
-    validate_subject_invariants, validate_wire_limits,
+    validate_subject_invariants, validate_wire_limits, validate_witness_verkey_code,
 };
 use crate::proof_wire::{
     MAX_DELEGATION_DEPTH, MAX_PROOF_ENVELOPE_BYTES, MAX_PROTECTED_BYTES, MAX_SCOPES_PER_GRANT,
@@ -55,14 +55,34 @@ where
                 source: Box::new(source),
             })?;
     validate_infra_verkey_code(*verifying_key.code())?;
-    InfraNodeAid::new(BasicPrefix::from_matter(verifying_key.as_matter().clone())).map_err(
-        |source| match source {
-            RoleIdentifierError::TransferableInfraPrefix => SeloIdentityError::UnsupportedInfraKey,
-            RoleIdentifierError::Malformed
-            | RoleIdentifierError::NonTransferableController
-            | RoleIdentifierError::DeviceNotSelfAddressing => SeloIdentityError::InvalidIdentifier,
-        },
-    )
+    infra_aid_of(&verifying_key)
+}
+
+/// The basic prefix of `verifying_key`, admitted as an infrastructure identifier.
+fn infra_aid_of(verifying_key: &VerifyingKey<'_>) -> Result<InfraNodeAid, SeloIdentityError> {
+    let prefix = BasicPrefix::from_matter(verifying_key.as_matter().clone().into_static());
+    InfraNodeAid::new(prefix).map_err(|source| match source {
+        RoleIdentifierError::TransferableInfraPrefix => SeloIdentityError::UnsupportedInfraKey,
+        RoleIdentifierError::Malformed
+        | RoleIdentifierError::NonTransferableController
+        | RoleIdentifierError::DeviceNotSelfAddressing => SeloIdentityError::InvalidIdentifier,
+    })
+}
+
+/// The [`InfraNodeAid`] a witness receipts under when its verifying key is `verifying_key`.
+///
+/// A witness signs receipts, not mesh proofs, so it may be named by a key no mesh node may
+/// use: `MlDsa65N` as well as the `Ed25519N` and `ECDSA256r1N` of
+/// [`bootstrap_infra_node_aid`].
+///
+/// # Errors
+/// Returns [`SeloIdentityError::UnsupportedInfraKey`] for a transferable key or any other key
+/// code.
+pub fn bootstrap_witness_infra_aid(
+    verifying_key: &VerifyingKey<'_>,
+) -> Result<InfraNodeAid, SeloIdentityError> {
+    validate_witness_verkey_code(*verifying_key.code())?;
+    infra_aid_of(verifying_key)
 }
 
 /// Fail closed unless `trusted_roots` is non-empty and pins `node_aid` (HLD §2.3).

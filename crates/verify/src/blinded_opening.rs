@@ -1,14 +1,20 @@
 //! Openings attached to a blinded registry update (`bup`): what its issuer discloses, in the
 //! same frame, about the state the update commits to.
 
+use alloc::boxed::Box;
+use alloc::vec::Vec;
+
 use cesr::core::matter::code::{DigestCode, NoncerCode};
 use cesr::core::matter::error::ValidationError;
 use cesr::core::primitives::{Labeler, LabelerTextError, Noncer};
 use cesr_stream::group::{BlindedStateQuadruple, BoundStateSextuple};
-use keri_codec::BlindableTelMessage;
+use keri::BlindableRegistryRejection;
+use keri_codec::{BlidCommitment, BlindableTelMessage};
 use keri_events::{
     BlidAttributeBlock, KeyStateBinding, Said, TransactionDisclosure, TransactionState,
 };
+
+use crate::error::VerifyError;
 
 /// An opening attached to a registry update that states no transaction.
 #[derive(Debug, thiserror::Error)]
@@ -27,6 +33,42 @@ pub enum BlindedOpeningError {
         /// The sequence number.
         sn: u128,
     },
+}
+
+/// An opening attached to a registry update, and the commitment it hashes to.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct VerifiedBlidOpening {
+    /// The commitment the opening states and hashes to.
+    pub blid: Said<'static>,
+    /// What the issuer disclosed.
+    pub block: BlidAttributeBlock<'static>,
+}
+
+/// The openings attached to `message`, the unbound ones (`-a`) first, each checked against the
+/// commitment it states.
+///
+/// That commitment need not be the one `message` itself makes: the caller compares the two.
+///
+/// # Errors
+/// Returns [`VerifyError::BlindedOpening`] if an opening states no transaction, or
+/// [`VerifyError::BlindableRegistry`] if one does not hash to the commitment it states.
+pub fn verified_attached_openings(
+    message: &BlindableTelMessage<'_>,
+) -> Result<Vec<VerifiedBlidOpening>, VerifyError> {
+    let unbound = message.blinded_quadruples().iter().map(|set| &set.blid);
+    let bound = message.bound_sextuples().iter().map(|set| &set.blid);
+    unbound
+        .chain(bound)
+        .zip(attached_openings(message))
+        .map(|(stated, opening)| {
+            let block = opening.map_err(|source| VerifyError::BlindedOpening(Box::new(source)))?;
+            let blid = Said::from_matter(stated.clone());
+            block.verify_blid(&blid).map_err(|source| {
+                VerifyError::BlindableRegistry(Box::new(BlindableRegistryRejection::from(source)))
+            })?;
+            Ok(VerifiedBlidOpening { blid, block })
+        })
+        .collect()
 }
 
 /// The openings attached to `message`, the unbound ones (`-a`) first.

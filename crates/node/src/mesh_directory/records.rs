@@ -2,16 +2,15 @@
 //! witness receipts (`R3-H1`), terminal device revocations (`R2-M1`), and scoped pending
 //! cross-controller cut tombstones (`R2-H3`).
 
-use std::collections::{BTreeMap, BTreeSet};
-
-use bombay::ports::identity::PrincipalAid;
 use fjall::{PersistMode, Readable, SingleWriterTxDatabase, SingleWriterTxKeyspace};
-use keri_events::{SigningThreshold, VerifyingKey, Weight, WeightedThreshold};
 use mnesis_store::SerdeFormat;
-use selo_actors::{Cbor, PersistedKelHistory, ResolvedWitnessKel};
-use selo_bombay::{ResolvedKeyAuthority, controller_mesh_principal, device_principal};
-use selo_core::{CesrFrame, ControllerAid, DeviceNodeAid, EventSaid, SequenceNo};
-use serde::{Deserialize, Serialize};
+use selo_actors::Cbor;
+pub use selo_actors::{
+    KelPersistOutcome, LoadedDirectoryState, PendingDeviceTombstone, PersistedVerifiedKel,
+    TerminalDeviceRevocation, principal_of_controller,
+};
+use selo_bombay::device_principal;
+use selo_core::{ControllerAid, DeviceNodeAid};
 use tokio::task::spawn_blocking;
 
 use crate::side_tables::SideTableFault;
@@ -19,181 +18,6 @@ use crate::side_tables::SideTableFault;
 const KEL_PREFIX: &[u8] = b"kel:";
 const REVOKED_PREFIX: &[u8] = b"rev:";
 const PENDING_CUT_PREFIX: &[u8] = b"pcut:";
-
-/// Rational key weight (`numerator / denominator`) inside a persisted weighted threshold clause.
-#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
-pub struct PersistedWeight {
-    /// Rational weight numerator.
-    pub numerator: u64,
-    /// Non-zero rational weight denominator.
-    pub denominator: u64,
-}
-
-/// Compact, pre-verified key authority and pooled receipts persisted per transferable AID.
-///
-/// Deliberately omits `verified_at` on disk (`Item #4`) so periodic witness refreshes never
-/// trigger full-KEL `SyncAll` disk rewrites when history has not changed.
-#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
-pub struct PersistedVerifiedKel {
-    /// Subject controller or delegated device AID.
-    pub subject: ControllerAid,
-    /// Accepted prefix tip sequence number.
-    pub sn: SequenceNo,
-    /// Active verifying keys in canonical qb64 form.
-    pub verifying_keys_qb64: Vec<String>,
-    /// Serialized simple signing threshold (`Some(1)` for single-key `Simple(1)`).
-    pub simple_threshold: Option<u64>,
-    /// Serialized weighted signing threshold clauses (`PersistedWeight` per key),
-    /// preserved across disk reloads whenever the controller uses `SigningThreshold::Weighted`.
-    #[serde(default)]
-    pub weighted_threshold: Option<Vec<Vec<PersistedWeight>>>,
-    /// Immediate delegator AID when `subject` is a delegated `dip` identifier.
-    pub delegator: Option<ControllerAid>,
-    /// Interleaved event + verified pooled receipt frames of the accepted prefix (`R3-H1`).
-    pub frames: Vec<CesrFrame>,
-    /// Ordered event SAIDs `0..=sn` for [`selo_actors::reconcile_kel_history`] (`R4-H1`).
-    pub event_saids: Vec<EventSaid>,
-    /// Pooled detached witness receipts for seeding subsequent resolutions (`R3-H1`).
-    pub pooled_receipts: Vec<CesrFrame>,
-}
-
-impl PersistedVerifiedKel {
-    /// Extract a durable [`PersistedVerifiedKel`] from a quorum-verified [`ResolvedWitnessKel`].
-    ///
-    /// # Errors
-    /// Returns [`SideTableFault::Record`] if the KEL prefix is not a transferable controller AID.
-    pub fn from_resolved(resolved: &ResolvedWitnessKel) -> Result<Self, SideTableFault> {
-        let view = resolved.verified.state();
-        let subject = ControllerAid::new(view.prefix().clone().into_static()).map_err(|_err| {
-            SideTableFault::Record(selo_actors::CborFault::Decode(
-                ciborium::de::Error::Semantic(None, "non-transferable KEL subject".to_owned()),
-            ))
-        })?;
-        let delegator = view
-            .delegator()
-            .and_then(|parent| ControllerAid::new(parent.clone().into_static()).ok());
-        let verifying_keys_qb64 = view
-            .keys()
-            .iter()
-            .map(|vk| vk.as_matter().to_qb64())
-            .collect();
-        let (simple_threshold, weighted_threshold) = match view.threshold() {
-            SigningThreshold::Simple(threshold) => (Some(*threshold), None),
-            SigningThreshold::Weighted(weighted) => {
-                let clauses = weighted
-                    .clauses()
-                    .map(|clause| {
-                        clause
-                            .iter()
-                            .map(|weight| PersistedWeight {
-                                numerator: weight.numerator(),
-                                denominator: weight.denominator().get(),
-                            })
-                            .collect()
-                    })
-                    .collect();
-                (None, Some(clauses))
-            }
-        };
-        let event_saids = resolved
-            .verified
-            .events()
-            .iter()
-            .map(|ev| EventSaid::new(ev.coordinate().said().clone()))
-            .collect();
-        Ok(Self {
-            subject,
-            sn: SequenceNo::new(view.sn().value()),
-            verifying_keys_qb64,
-            simple_threshold,
-            weighted_threshold,
-            delegator,
-            frames: resolved.frames.clone(),
-            event_saids,
-            pooled_receipts: resolved.pooled_receipts.clone(),
-        })
-    }
-
-    /// Build a [`PersistedKelHistory`] view for [`selo_actors::reconcile_kel_history`].
-    #[must_use]
-    pub fn history(&self) -> PersistedKelHistory {
-        PersistedKelHistory {
-            frames: self.frames.clone(),
-            event_saids: self.event_saids.clone(),
-        }
-    }
-
-    /// Reconstruct validated [`ResolvedKeyAuthority`] from the stored compact verifying keys.
-    #[must_use]
-    pub fn key_authority(&self) -> Option<ResolvedKeyAuthority> {
-        let threshold = if let Some(simple) = self.simple_threshold {
-            SigningThreshold::Simple(simple)
-        } else if let Some(clauses) = &self.weighted_threshold {
-            let nested: Option<Vec<Vec<Weight>>> = clauses
-                .iter()
-                .map(|clause| {
-                    clause
-                        .iter()
-                        .map(|weight| Weight::new(weight.numerator, weight.denominator).ok())
-                        .collect()
-                })
-                .collect();
-            SigningThreshold::Weighted(WeightedThreshold::from_nested(nested?).ok()?)
-        } else {
-            return None;
-        };
-        let mut keys = Vec::with_capacity(self.verifying_keys_qb64.len());
-        for qb64 in &self.verifying_keys_qb64 {
-            let matter = cesr::core::matter::builder::MatterBuilder::new()
-                .from_qualified_base64(qb64.as_bytes())
-                .ok()?;
-            let narrowed = matter
-                .narrow::<cesr::core::matter::code::VerKeyCode>()
-                .ok()?;
-            keys.push(VerifyingKey::from_matter(narrowed.into_static()));
-        }
-        ResolvedKeyAuthority::new(keys, threshold).ok()
-    }
-}
-
-/// Terminal revocation record persisted once a true delegator cuts its delegated device.
-#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
-pub struct TerminalDeviceRevocation {
-    /// Revoked delegated device AID.
-    pub device: DeviceNodeAid,
-    /// True delegator controller AID proven from `device`'s KEL (`R2-H3`).
-    pub controller: ControllerAid,
-}
-
-/// Scoped pending cut tombstone stored when a controller cuts an unknown device (`R2-H3`).
-#[derive(Clone, Debug, Eq, Ord, PartialEq, PartialOrd, Serialize, Deserialize)]
-pub struct PendingDeviceTombstone {
-    /// Controller that published the `/end/role/cut`.
-    pub controller: ControllerAid,
-    /// Target device AID; promoted to terminal revocation ONLY if its KEL proves `delegator == controller`.
-    pub device: DeviceNodeAid,
-}
-
-/// Complete durable contents loaded from [`FjallMeshDirectoryStore`] at startup.
-#[derive(Clone, Debug, Default)]
-pub struct LoadedDirectoryState {
-    /// Verified persisted KEL records indexed by [`ControllerAid`].
-    pub kels: BTreeMap<ControllerAid, PersistedVerifiedKel>,
-    /// Terminal device revocations indexed by [`PrincipalAid`].
-    pub revoked_devices: BTreeMap<PrincipalAid, TerminalDeviceRevocation>,
-    /// Pending cross-controller-safe cut tombstones waiting for device KEL arrival.
-    pub pending_tombstones: BTreeSet<PendingDeviceTombstone>,
-}
-
-/// Outcome of persisting a verified KEL record in [`FjallMeshDirectoryStore`].
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub enum KelPersistOutcome {
-    /// KEL was persisted with no matching pending cut tombstone.
-    Stored,
-    /// KEL was persisted AND a matching `(delegator, device)` pending tombstone was
-    /// atomically promoted into a terminal revocation (`R2-H3`).
-    StoredAndPromotedRevocation,
-}
 
 /// Durable Fjall store (`PersistMode::SyncAll`) backing [`crate::mesh_directory::MeshDirectoryActor`].
 #[derive(Clone)]
@@ -353,12 +177,6 @@ impl FjallMeshDirectoryStore {
         tx.commit()?;
         Ok(())
     }
-}
-
-/// Convert a [`ControllerAid`] to its [`PrincipalAid`] key.
-#[must_use]
-pub fn principal_of_controller(aid: &ControllerAid) -> Option<PrincipalAid> {
-    controller_mesh_principal(aid).ok()
 }
 
 fn kel_key(subject: &ControllerAid) -> Vec<u8> {

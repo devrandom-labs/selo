@@ -3,7 +3,7 @@
 
 use alloc::collections::{BTreeMap, BTreeSet};
 use alloc::vec::Vec;
-use cesr::core::primitives::Siger;
+use cesr::core::primitives::{Number, Siger};
 use core::cmp::Ordering;
 use keri::{
     AnchoredDelegation, DelegationError, DelegationEvidence, EvidenceError, KeyState,
@@ -258,6 +258,52 @@ impl VerifiedKel {
             .map(|(sealed, _index)| sealed)
             .take_while(|sealed| sealed.aid() == head.aid())
             .find(|sealed| sealed.sn().value() > head.sn().value())
+    }
+
+    /// The surviving event that first sealed `sealed`, found in $O(\log N)$.
+    #[must_use]
+    pub fn sealing_event(&self, sealed: &EventCoordinate) -> Option<&VerifiedEvent> {
+        self.active_anchor_event_index(sealed)
+            .and_then(|index| self.events.get(index))
+    }
+
+    /// The latest coordinate this log seals for the identifier of `head` at a sequence number
+    /// above it, found in $O(\log N)$. Seals of superseded events do not count.
+    #[must_use]
+    pub fn latest_sealed_after(&self, head: &EventCoordinate) -> Option<&EventCoordinate> {
+        self.latest_sealed_from(head)
+            .filter(|sealed| sealed.sn().value() > head.sn().value())
+    }
+
+    /// The latest coordinate this log seals for the identifier of `head` that takes its place:
+    /// one at a sequence number above it, or another event at its own. Found in $O(\log N)$.
+    /// Seals of superseded events do not count.
+    #[must_use]
+    pub fn replacement_seal_at_or_after(&self, head: &EventCoordinate) -> Option<&EventCoordinate> {
+        self.latest_sealed_from(head)
+            .filter(|sealed| *sealed != head)
+            .or_else(|| {
+                // Another event at the sequence number of `head` may also sort before it.
+                self.anchor_index
+                    .range(..head)
+                    .next_back()
+                    .map(|(sealed, _index)| sealed)
+                    .filter(|sealed| {
+                        sealed.aid() == head.aid() && sealed.sn().value() == head.sn().value()
+                    })
+            })
+    }
+
+    /// The last coordinate sealed for the identifier of `head`, if it is not before `head`.
+    fn latest_sealed_from(&self, head: &EventCoordinate) -> Option<&EventCoordinate> {
+        let ceiling = EventCoordinate::from_seal(head.aid(), Number::new(u128::MAX), head.said());
+        // Only seals at the largest sequence number there is can sort at or past the ceiling.
+        self.anchor_index
+            .range(&ceiling..)
+            .take_while(|(sealed, _index)| sealed.aid() == head.aid())
+            .last()
+            .or_else(|| self.anchor_index.range(head..&ceiling).next_back())
+            .map(|(sealed, _index)| sealed)
     }
 
     /// Compute the $O(1)$ rewound snapshot immediately before `target_sn` for recovery

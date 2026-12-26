@@ -7,10 +7,12 @@
 //! operation and its [`ReplyHandle`] to [`MailboxWorker`]:
 //! - `enqueue` refuses misrouted envelopes (`recipient != envelope.recipient_node`) and
 //!   sender-identifier spoofing (`ctx.caller().principal != envelope.sender_aid`);
+//! - `enqueue_external` refuses misrouted envelopes and hands the verified caller on with the
+//!   request, because its caller is a gateway and its sender is proven by a signed message;
 //! - `fetch_batch` and `ack_up_to` refuse any caller whose verified principal is not the
 //!   routed `recipient` device.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::convert::Infallible;
 use std::sync::Arc;
 
@@ -20,17 +22,18 @@ use bombay::behavior::{
     Actions, ActiveTurn, Behavior, BehaviorActed, BehaviorBase, EventLayer, InitializationTurn,
     InterpreterRequests, MessageProtocol, Never, NoBirths, OwnedItem, SendLayer, User,
 };
-use bombay::ports::identity::CallContext;
+use bombay::ports::identity::{CallContext, PrincipalAid};
 use bombay::prelude::{ActorRef, Answer, CallReply, MailAddr, ReplyHandle, StopOnShutdown};
 use bombay::remote::{MeshIdentity, TopicPublisher};
 use selo_bombay::{
-    MailboxBatch, MailboxEnqueue, MailboxFetch, MailboxSeq, RelayAckReceipt, RelayEnqueueReceipt,
-    RelayRefusal, RelayWakeSignal, caller_device_node,
+    ExternalMailboxEnqueue, MailboxBatch, MailboxEnqueue, MailboxFetch, MailboxSeq,
+    RelayAckReceipt, RelayEnqueueReceipt, RelayRefusal, RelayWakeSignal, caller_device_node,
 };
-use selo_core::{ControllerAid, DeviceNodeAid};
+use selo_core::{ControllerAid, DeviceNodeAid, InfraNodeAid};
 
 use crate::backend_call::asked;
 use crate::bada_directory::TrustedMailboxSenders;
+use crate::external_mailbox::{ExternalMailboxBackend, admit_gateway};
 use crate::mailbox_delivery::{
     AnnounceWake, DeliverEnvelope, MailboxDelivery, MailboxOwnerRefusal, MailboxOwnership,
     ResolveMailboxOwner,
@@ -65,11 +68,22 @@ impl MailboxTicket {
     }
 }
 
+/// One externally proven delivery, with the mesh caller that forwarded it.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct DeliverExternalEnvelope {
+    /// Verified principal of the call, which must be a gateway and is not the sender.
+    pub caller: PrincipalAid,
+    /// The envelope and the proof of its sender.
+    pub request: ExternalMailboxEnqueue,
+}
+
 /// Which relay backend operation [`MailboxWorker`] starts.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum MailboxOperationKind {
     /// Deliver an envelope to its recipient's mailbox and announce its wake after queueing.
     Deliver(Box<DeliverEnvelope>),
+    /// Deliver an envelope whose sender is proven by a signed message rather than by the call.
+    DeliverExternal(Box<DeliverExternalEnvelope>),
     /// Read a bounded batch of queued envelopes for a device.
     Fetch(FetchEnvelopes),
     /// Delete every queued envelope at or before a mailbox position.
@@ -252,6 +266,23 @@ pub struct MailboxBackend<Owners, Queue, Wakes> {
     pub wakes: Wakes,
 }
 
+impl<Owners, Queue, Wakes> MailboxBackend<Owners, Queue, Wakes> {
+    /// This backend also serving externally proven deliveries, whose senders `external`
+    /// admits.
+    ///
+    /// Without it every such delivery is refused [`RelayRefusal::UnauthorizedCaller`].
+    #[must_use]
+    pub const fn with_external<External>(
+        self,
+        external: External,
+    ) -> ExternalMailboxBackend<Owners, Queue, Wakes, External> {
+        ExternalMailboxBackend {
+            mailbox: self,
+            external,
+        }
+    }
+}
+
 impl<Owners, Queue, Wakes> Service<MailboxOperation, Infallible>
     for MailboxBackend<Owners, Queue, Wakes>
 where
@@ -288,6 +319,10 @@ where
                 };
                 MailboxOutcome::Enqueued(answer)
             }
+            // This backend pins no gateway, so no caller may vouch for another sender.
+            MailboxOperationKind::DeliverExternal(_undeliverable) => {
+                MailboxOutcome::Enqueued(Err(RelayRefusal::UnauthorizedCaller))
+            }
             MailboxOperationKind::Fetch(fetch) => {
                 let answer = match asked(&mut backend.queue, fetch).await {
                     Outcome::Completed(batch) => Ok(batch),
@@ -318,6 +353,13 @@ pub enum MailboxCommand {
         /// Validated envelope and routing context.
         envelope: Box<MailboxEnqueue>,
         /// Answers the sender.
+        reply: CallReply<MailboxEnqueueAnswer>,
+    },
+    /// Deliver an envelope a gateway forwarded with the proof of its sender.
+    EnqueueExternal {
+        /// The delivery and its verified caller.
+        delivery: Box<DeliverExternalEnvelope>,
+        /// Answers the gateway.
         reply: CallReply<MailboxEnqueueAnswer>,
     },
     /// Read a batch of queued envelopes for a verified device caller.
@@ -419,6 +461,10 @@ impl MailboxWorker {
                 })),
                 PendingMailboxReply::Enqueue(reply),
             ),
+            MailboxCommand::EnqueueExternal { delivery, reply } => (
+                MailboxOperationKind::DeliverExternal(delivery),
+                PendingMailboxReply::Enqueue(reply),
+            ),
             MailboxCommand::Fetch {
                 recipient,
                 fetch,
@@ -502,13 +548,27 @@ impl Behavior for MailboxWorker {
 #[derive(Debug)]
 pub struct DeviceMailboxActor {
     worker: ActorRef<StopOnShutdown<MailboxWorker>>,
+    gateway_aids: Option<Arc<BTreeSet<InfraNodeAid>>>,
 }
 
 impl DeviceMailboxActor {
     /// Construct one per-device virtual mailbox actor backed by `worker`.
     #[must_use]
     pub const fn new(worker: ActorRef<StopOnShutdown<MailboxWorker>>) -> Self {
-        Self { worker }
+        Self {
+            worker,
+            gateway_aids: None,
+        }
+    }
+
+    /// Refuse externally proven deliveries from callers outside `gateway_aids` in this actor's
+    /// own turn, so that they take none of the worker's capacity.
+    ///
+    /// Without it the worker's backend still judges every such caller.
+    #[must_use]
+    pub fn with_gateway_aids(mut self, gateway_aids: Arc<BTreeSet<InfraNodeAid>>) -> Self {
+        self.gateway_aids = Some(gateway_aids);
+        self
     }
 }
 
@@ -537,6 +597,35 @@ impl DeviceMailboxActor {
                 envelope: Box::new(envelope),
                 reply,
             }
+        })
+    }
+
+    /// Enqueue a sealed envelope a gateway forwards for a sender outside the mesh.
+    ///
+    /// Refuses misrouted envelopes here, and callers outside the gateways given to
+    /// [`DeviceMailboxActor::with_gateway_aids`]. Whether `request.proof` proves the sender is
+    /// for the backend [`MailboxBackend::with_external`] builds to judge.
+    pub fn enqueue_external(
+        &mut self,
+        ctx: CallContext,
+        #[bombay(route_key)] recipient: DeviceNodeAid,
+        request: ExternalMailboxEnqueue,
+        reply: ReplyHandle<MailboxEnqueueAnswer>,
+    ) -> Answer {
+        if let Some(gateway_aids) = &self.gateway_aids
+            && let Err(refusal) = admit_gateway(gateway_aids, &ctx.caller().principal)
+        {
+            return reply.stage(Err(refusal));
+        }
+        if request.envelope.recipient_node != recipient {
+            return reply.stage(Err(RelayRefusal::MisroutedEnvelope));
+        }
+        let delivery = Box::new(DeliverExternalEnvelope {
+            caller: ctx.caller().principal.clone(),
+            request,
+        });
+        ActorRef::local(&self.worker).deliver_with_reply(reply, move |reply| {
+            MailboxCommand::EnqueueExternal { delivery, reply }
         })
     }
 

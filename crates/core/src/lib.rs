@@ -22,6 +22,7 @@ mod frame;
 mod identifiers;
 mod ipex;
 mod key_algorithm;
+mod kms_wire;
 mod multisig;
 mod pre_verified;
 mod recovery;
@@ -84,6 +85,10 @@ pub use ipex::{
 };
 pub use keri::{PathConvention, SaltyStretcher, StretchedKey};
 pub use key_algorithm::{KeyAlgorithm, KeyTransferability};
+pub use kms_wire::{
+    KMS_UDS_WIRE_VERSION, KmsSignatureAlgorithm, KmsWireEnvelope, KmsWireReply, KmsWireRequest,
+    MAX_KMS_UDS_FRAME_BYTES,
+};
 pub use multisig::{
     MultisigCoSignNotice, MultisigCoordinator, MultisigError, MultisigInceptionSpec,
     MultisigParticipant, MultisigProgress, MultisigRotationSpec,

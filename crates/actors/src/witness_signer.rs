@@ -7,20 +7,49 @@
 
 mod custody;
 mod receipt_frame;
+mod remote;
 
 use std::convert::Infallible;
 
 use bombay::actors::external::Service;
 use bombay::behavior::{Never, OwnedItem};
-use cesr::crypto::VerificationError;
+use bytes::Bytes;
+use cesr::core::indexer::error::IndexerValidationError;
+use cesr::core::matter::error::MatterBuildError;
+use cesr::crypto::{Signature, VerificationError, verify};
 use cesr_stream::ParseError;
-use keri_codec::{CodecError, FrameError};
+use keri_codec::{CodecError, FrameError, ParsedCesrFrame};
 use selo_core::{CesrFrame, FrameValidationError, InfraNodeAid};
 use selo_verify::VerifyError;
 
 pub use self::custody::{CustodyWitnessSigner, SoftwareWitnessSigner};
+use self::receipt_frame::{WitnessEndorsement, receipt_frame};
+pub use self::remote::RemoteCustodyWitnessSigner;
 use crate::kel_commit_gate::CommittedKelProof;
+use crate::kel_entity::parse_key_event;
 use crate::receipt_store::ReceiptCoordinate;
+
+/// Largest event body a custody of classical keys is asked to sign, which is the largest frame
+/// a witness admits.
+pub const DEFAULT_CLASSIC_MAX_SIGNABLE_BODY_BYTES: usize = 131_072;
+
+/// Largest event body Google Cloud KMS signs with an ML-DSA-65 key.
+pub const GCP_KMS_ML_DSA_65_MAX_SIGNABLE_BODY_BYTES: usize = 65_536;
+
+/// Sign the serialized `body` of one key event with a key held outside the node.
+///
+/// The answer is the raw signature, with no CESR code around it.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct SignEventBody {
+    /// The exact bytes to sign.
+    pub body: Bytes,
+}
+
+impl OwnedItem for SignEventBody {
+    type Accepted = Vec<u8>;
+    type Rejection = WitnessSigningRefusal;
+    type Prerequisite = Never;
+}
 
 /// Sign this witness's receipt of the event `proof` proves committed.
 #[derive(Debug)]
@@ -60,6 +89,12 @@ pub enum ReceiptFramingFault {
     /// The receipt body did not serialize.
     #[error("the receipt body did not serialize")]
     Body(#[from] CodecError),
+    /// The signature does not encode at the witness's place in the witness set.
+    #[error("the signature does not encode at the witness's place")]
+    PlacedSignature(#[source] IndexerValidationError),
+    /// The signature does not encode without a place.
+    #[error("the signature does not encode without a place")]
+    UnplacedSignature(#[source] MatterBuildError),
     /// The signature did not encode as an attachment group.
     #[error("the signature did not encode as an attachment group")]
     SignatureGroup(#[from] ParseError),
@@ -83,6 +118,16 @@ pub enum WitnessSigningRefusal {
     /// The frame the proof carries does not parse as one signed key event.
     #[error("the committed frame does not parse as one signed key event")]
     CommittedFrame(#[source] VerifyError),
+    /// The event body is larger than the witness's key custody signs.
+    #[error(
+        "the event body has {body_bytes} bytes, and the custody signs at most {max_body_bytes}"
+    )]
+    PayloadTooLarge {
+        /// Size of the event body.
+        body_bytes: usize,
+        /// Largest body the custody signs.
+        max_body_bytes: usize,
+    },
     /// The witness's key custody did not sign.
     #[error("the witness key custody did not sign")]
     Custody(#[source] SigningFault),
@@ -100,6 +145,45 @@ pub enum WitnessSigningRefusal {
     /// The signature could not be framed as a receipt message.
     #[error("the signed receipt could not be framed")]
     Framing(#[source] ReceiptFramingFault),
+}
+
+/// The event `proof` proves committed, once `proof` is known to be made for `witness`.
+fn proved_event(
+    proof: &CommittedKelProof,
+    witness: &InfraNodeAid,
+) -> Result<ParsedCesrFrame, WitnessSigningRefusal> {
+    if proof.witness() != witness {
+        return Err(WitnessSigningRefusal::OtherWitness {
+            proved_for: proof.witness().clone(),
+        });
+    }
+    parse_key_event(proof.frame()).map_err(WitnessSigningRefusal::CommittedFrame)
+}
+
+/// Check that `signature` is the signature of `witness` over `event_body`.
+fn verify_under<S: Signature>(
+    witness: &InfraNodeAid,
+    event_body: &[u8],
+    signature: &S,
+) -> Result<(), WitnessSigningRefusal> {
+    verify(witness.as_basic_prefix().as_matter(), event_body, signature)
+        .map_err(WitnessSigningRefusal::UnverifiedSignature)
+}
+
+/// The receipt by `witness` of the event `proof` proves committed, carrying `endorsement`.
+fn signed_receipt(
+    proof: &CommittedKelProof,
+    witness: &InfraNodeAid,
+    endorsement: &WitnessEndorsement,
+) -> Result<SignedWitnessReceipt, WitnessSigningRefusal> {
+    let receipt = receipt_frame(proof.coordinate(), witness, endorsement)
+        .map_err(WitnessSigningRefusal::Framing)?;
+    Ok(SignedWitnessReceipt {
+        coordinate: proof.coordinate().clone(),
+        branch_generation: proof.branch_generation(),
+        observed_log_generation: proof.log_branch_generation(),
+        receipt,
+    })
 }
 
 impl OwnedItem for SignWitnessReceipt {

@@ -59,6 +59,7 @@ pub use authorization_chain::{
     AcdcVerifyError, AuthorizationPresentation, CustomSchemaPolicy, MAX_EDGES_PER_ACDC,
     VerifiedAuthorizationChain,
 };
+pub use blinded_opening::{VerifiedBlidOpening, verified_attached_openings};
 pub use caveat::{
     AttenuationViolation, AudienceScope, AudienceSet, AuthorizationQuery, CaveatCore,
     CaveatDecodeError, CaveatDenial, CaveatSet, CeilingSet, CeilingSpend, MAX_CAVEAT_AUDIENCES,
@@ -98,6 +99,7 @@ pub use routed::{
     EndpointRoleAuthorization, EndpointRoleClaim, EndpointRoleStanding, ReplyEvidence,
     TimelinessEvidence,
 };
+pub use tel_ledger::{REVOKED_STATE, opens_blindable_tel_frame};
 pub use trusted_roots::{GLEIF_EXTERNAL_ROOT_AID, GLEIF_INTERNAL_ROOT_AID, TrustedRootSet};
 
 /// Maximum bounded signed KERI frame size (`1 MiB`) enforced at untrusted wire boundaries.

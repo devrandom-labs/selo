@@ -1,12 +1,13 @@
 //! The relay's device mailboxes, kept in a Fjall side table.
 
 use std::collections::BTreeMap;
+use std::future::{Future, ready};
 
 use bombay::actors::external::{Outcome, Service};
 use fjall::{Readable, SingleWriterTxDatabase, SingleWriterTxKeyspace};
 use selo_actors::{
-    AckEnvelopes, EnqueueEnvelope, FetchEnvelopes, MailboxQuotaPolicy, MailboxSenderClass,
-    RelayEnqueueRefusal, SliceUsage, StoreFault,
+    AckEnvelopes, EnqueueEnvelope, EnqueueExternalEnvelope, FetchEnvelopes, MailboxQuotaPolicy,
+    MailboxSenderClass, RelayEnqueueRefusal, SliceUsage, StoreFault,
 };
 use selo_bombay::{
     EnqueueDisposition, MAX_FRAME_BATCH_BYTES, MailboxBatch, MailboxCursor, MailboxSeq,
@@ -378,6 +379,26 @@ impl Service<EnqueueEnvelope, StoreFault> for FjallRelayQueue {
 
     async fn run(table: Self, enqueue: EnqueueEnvelope) -> Outcome<EnqueueEnvelope, StoreFault> {
         settle_write(enqueue, move |enqueue| table.enqueue(enqueue)).await
+    }
+}
+
+impl Service<EnqueueExternalEnvelope, StoreFault> for FjallRelayQueue {
+    type Runner = Self;
+
+    fn prepare(&mut self) -> Self {
+        self.clone()
+    }
+
+    /// This backend does not remember signed messages yet, so it queues no envelope on the
+    /// strength of one: without that memory the same message could deliver any number.
+    fn run(
+        _table: Self,
+        operation: EnqueueExternalEnvelope,
+    ) -> impl Future<Output = Outcome<EnqueueExternalEnvelope, StoreFault>> + Send + 'static {
+        ready(Outcome::Rejected {
+            operation,
+            reason: StoreFault::unserved("externally proven enqueues").into(),
+        })
     }
 }
 

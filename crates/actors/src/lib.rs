@@ -16,16 +16,24 @@ mod cbor;
 mod device_mailbox;
 mod duplicity_entity;
 mod escrow_store;
+mod external_mailbox;
 mod handle_entity;
 mod in_memory_table;
 mod kel_commit_gate;
 mod kel_entity;
 mod mailbox_delivery;
+mod mesh_directory_store;
+mod oauth_grant_store;
+mod oauth_grants;
 mod receipt_store;
 mod registrar;
+mod registrar_cut;
 mod relay_queue;
 mod store_fault;
 mod store_instant;
+mod tel_entities;
+mod tel_registry;
+mod topic_outbox;
 mod watcher;
 mod witness_actor;
 mod witness_escrow;
@@ -42,8 +50,8 @@ pub use bada_directory::{
 };
 pub use cbor::{Cbor, CborFault, KelCborCodec};
 pub use device_mailbox::{
-    DeviceMailboxActor, FailSafeOwnershipResolver, MailboxAckAnswer, MailboxBackend,
-    MailboxCommand, MailboxEnqueueAnswer, MailboxFetchAnswer, MailboxOperation,
+    DeliverExternalEnvelope, DeviceMailboxActor, FailSafeOwnershipResolver, MailboxAckAnswer,
+    MailboxBackend, MailboxCommand, MailboxEnqueueAnswer, MailboxFetchAnswer, MailboxOperation,
     MailboxOperationKind, MailboxOutcome, MailboxSettlement, MailboxTicket, MailboxWorker,
     ReadTrustedSenders, ResolveDeviceController, TopicWakeAnnouncer,
 };
@@ -55,6 +63,10 @@ pub use escrow_store::{
     EscrowEviction, EscrowLimits, EscrowParkRefusal, EscrowParking, EscrowRelease, EscrowSlot,
     EscrowStore, EscrowTableCall, EvictExpired, InMemoryEscrowStore, InMemoryEscrowTable,
     ParkEvent, ParkedEvent, ParkedEvents, ReadParked, ReleaseParked,
+};
+pub use external_mailbox::{
+    AdmitExternalSender, AdmittedExternalSender, ExnExternalSenderVerifier, ExternalMailboxBackend,
+    ExternalSenderCheck, ResolveSenderVerifiedKel, ResolvedSenderKel,
 };
 pub use handle_entity::{
     ClaimHandleCommand, HANDLE_CLAIM_ROUTE, HandleAggregateId, HandleClaimRecord, HandleEntity,
@@ -74,6 +86,27 @@ pub use mailbox_delivery::{
     AnnounceWake, DeliverEnvelope, Delivered, DeliveryRefusal, MailboxDelivery,
     MailboxOwnerRefusal, MailboxOwnership, ResolveMailboxOwner, WakeAnnouncement,
 };
+pub use mesh_directory_store::{
+    InMemoryMeshDirectoryStore, InMemoryMeshDirectoryTable, KelPersistOutcome, LoadDirectoryState,
+    LoadedDirectoryState, MeshDirectoryStore, MeshDirectoryTableCall, NonControllerKelSubject,
+    PendingDeviceTombstone, PersistedVerifiedKel, PersistedWeight, PutPendingTombstone,
+    PutTerminalRevocation, PutVerifiedKel, TerminalDeviceRevocation, principal_of_controller,
+};
+pub use oauth_grant_store::{
+    ApproveDeviceFlow, BurnChallengeOnce, BurnDpopJtiOnce, ConsumeParOnce, DenyDeviceFlow,
+    EvictExpiredOAuthGrants, InMemoryOAuthGrantStore, InMemoryOAuthGrantTable, IssueAuthCodeOnce,
+    ListActiveVleiPresentations, OAuthGrantLimits, OAuthGrantStore, OAuthGrantStoreRefusal,
+    OAuthGrantTableAsk, OAuthGrantTableCall, PollDeviceFlow, PutVleiPresentation,
+    ReadVleiPresentationBySaid, RedeemAuthCodeOnce, StageDeviceFlow, StageParOnce,
+};
+pub use oauth_grants::{
+    AuthCodeRedemptionAnswer, DeviceFlowPollAnswer, OAuthGrantBackend, OAuthGrantCommand,
+    OAuthGrantIngress, OAuthGrantOperation, OAuthGrantOperationKind, OAuthGrantOutcome,
+    OAuthGrantRecordAnswer, OAuthGrantSettlement, OAuthGrantSweepActions, OAuthGrantSweepActor,
+    OAuthGrantSweepCommand, OAuthGrantSweepCounters, OAuthGrantTicket, OAuthGrantWorker,
+    OAuthGrantWrite, ParConsumptionAnswer, PeriodicOAuthGrantSweeper, VleiPresentationAnswer,
+    VleiPresentationListAnswer,
+};
 pub use receipt_store::{
     InMemoryReceiptStore, InMemoryReceiptTable, PlaceReceipt, ReadReceipt, ReadReceiptRange,
     ReceiptCoordinate, ReceiptLookup, ReceiptPlacement, ReceiptPlacementRefusal, ReceiptRange,
@@ -87,13 +120,32 @@ pub use registrar::{
     RegistrarOutcome, RegistrarSettlement, RegistrarTicket, RegistrarWorker,
     ResolveControllerKeyState, ResolvedControllerState, TrustedSendersAnswer,
 };
+pub use registrar_cut::{
+    AnnounceRegistrarCut, NoOpCutAnnouncer, RegistrarCutAnnouncer, TopicRegistrarCutAnnouncer,
+};
 pub use relay_queue::{
-    AckEnvelopes, EnqueueEnvelope, FetchEnvelopes, InMemoryRelayQueue, InMemoryRelayTable,
+    AckEnvelopes, EnqueueEnvelope, EnqueueExternalEnvelope, EvictExpiredExternalReplays,
+    ExternalSenderClass, FetchEnvelopes, InMemoryRelayQueue, InMemoryRelayTable,
     MailboxQuotaPolicy, MailboxQuotaRefusal, MailboxSenderClass, MailboxUsageUndercounted,
     RelayEnqueueRefusal, RelayQueue, RelayTableCall, SliceUsage,
 };
 pub use store_fault::StoreFault;
 pub use store_instant::{ClockFault, StoreInstant, system_clock};
+pub use tel_entities::{
+    AdvanceBlindableRegistry, BlindableRecoveryBase, ChargeRegistryCreation, CommitCredentialFrame,
+    CredentialStatusEntity, CredentialStatusEvent, CredentialStatusState, HostedRegistryState,
+    HostedTelRegistry, InceptTelRegistry, IndexCredentialFrame, IssuerTelQuotaEntity,
+    IssuerTelQuotaEvent, IssuerTelQuotaId, IssuerTelQuotaState, TEL_CREDENTIAL_STREAM_FAMILY,
+    TEL_QUOTA_STREAM_FAMILY, TEL_REGISTRY_STREAM_FAMILY, TelCredentialAggregateId,
+    TelRegistryAggregateId, TelRegistryEntity, TelRegistryEvent, TelRegistryState,
+};
+pub use tel_registry::{
+    ResolveIssuerVerifiedKel, ResolvedIssuerKel, TelRangeAnswer, TelRegistryBackend,
+    TelRegistryCommand, TelRegistryIngress, TelRegistryOperation, TelRegistryOperationKind,
+    TelRegistryOutcome, TelRegistrySettlement, TelRegistryTicket, TelRegistryWorker,
+    TelStatusLookupAnswer, TelSubmissionAnswer,
+};
+pub use topic_outbox::{SeloTopicOutboxTransport, TEL_REVOKED_OUTBOX_ROUTE};
 pub use watcher::{
     CompareServedFrames, DuplicityStandingAnswer, EvictController, EvictionOutcome,
     FrameComparisonVerdict, MeshPrincipalEvictor, QueryDuplicityStanding, VerifiedDeviceEvictor,
@@ -123,6 +175,8 @@ pub use witness_receipting::{
     WitnessingUncertainty,
 };
 pub use witness_signer::{
-    CustodyWitnessSigner, ReceiptFramingFault, SignWitnessReceipt, SignedWitnessReceipt,
-    SigningFault, SoftwareWitnessSigner, WitnessSigner, WitnessSigningRefusal,
+    CustodyWitnessSigner, DEFAULT_CLASSIC_MAX_SIGNABLE_BODY_BYTES,
+    GCP_KMS_ML_DSA_65_MAX_SIGNABLE_BODY_BYTES, ReceiptFramingFault, RemoteCustodyWitnessSigner,
+    SignEventBody, SignWitnessReceipt, SignedWitnessReceipt, SigningFault, SoftwareWitnessSigner,
+    WitnessSigner, WitnessSigningRefusal,
 };

@@ -6,12 +6,14 @@ use super::{WitnessingRefusal, WitnessingUncertainty};
 use crate::escrow_store::EscrowParkRefusal;
 use crate::kel_commit_gate::KelCommitRefusal;
 use crate::kel_entity::KelRejection;
+use crate::witness_signer::WitnessSigningRefusal;
 
 impl WitnessingRefusal {
     /// The refusal as the submitter is told it.
     ///
     /// A committed event whose receipt was not signed or kept is told as unavailable:
-    /// submitting it again finishes the receipt.
+    /// submitting it again finishes the receipt. An event too large for the witness's key
+    /// custody is told as invalid instead, because submitting it again cannot help.
     #[must_use]
     pub fn to_wire(&self) -> WitnessRefusal {
         match self {
@@ -20,6 +22,9 @@ impl WitnessingRefusal {
                 EscrowParkRefusal::ControllerQuotaExceeded { .. }
                 | EscrowParkRefusal::EscrowFull { .. },
             ) => WitnessRefusal::QuotaExceeded,
+            Self::Signing(WitnessSigningRefusal::PayloadTooLarge { .. }) => {
+                WitnessRefusal::InvalidEvent
+            }
             Self::Commit(
                 KelCommitRefusal::AwaitingEvidence { .. }
                 | KelCommitRefusal::DelegatorLog(_)

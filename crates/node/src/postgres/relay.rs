@@ -5,13 +5,14 @@
 //! idempotent `envelope_said` deduplication.
 
 use std::collections::BTreeMap;
+use std::future::{Future, ready};
 use std::num::NonZeroU64;
 
 use bombay::actors::external::{Outcome, Service};
 use mnesis_store::SerdeFormat;
 use selo_actors::{
-    AckEnvelopes, Cbor, EnqueueEnvelope, FetchEnvelopes, MailboxQuotaPolicy, MailboxSenderClass,
-    RelayEnqueueRefusal, SliceUsage, StoreFault,
+    AckEnvelopes, Cbor, EnqueueEnvelope, EnqueueExternalEnvelope, FetchEnvelopes,
+    MailboxQuotaPolicy, MailboxSenderClass, RelayEnqueueRefusal, SliceUsage, StoreFault,
 };
 use selo_bombay::{
     EnqueueDisposition, MAX_FRAME_BATCH_BYTES, MailboxBatch, MailboxCursor, MailboxSeq,
@@ -503,6 +504,25 @@ impl Service<EnqueueEnvelope, StoreFault> for PostgresRelayQueue {
     async fn run(table: Self, enqueue: EnqueueEnvelope) -> Outcome<EnqueueEnvelope, StoreFault> {
         let result = table.enqueue(&enqueue).await;
         settle_pg_write(enqueue, result)
+    }
+}
+
+impl Service<EnqueueExternalEnvelope, StoreFault> for PostgresRelayQueue {
+    type Runner = ();
+
+    fn prepare(&mut self) {}
+
+    /// This backend does not remember signed messages yet, so it queues no envelope on the
+    /// strength of one: without that memory the same message could deliver any number. It
+    /// refuses every one without touching the database.
+    fn run(
+        (): (),
+        operation: EnqueueExternalEnvelope,
+    ) -> impl Future<Output = Outcome<EnqueueExternalEnvelope, StoreFault>> + Send + 'static {
+        ready(Outcome::Rejected {
+            operation,
+            reason: StoreFault::unserved("externally proven enqueues").into(),
+        })
     }
 }
 

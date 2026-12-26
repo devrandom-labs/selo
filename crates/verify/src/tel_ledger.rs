@@ -34,7 +34,14 @@ use crate::signature_budget::SignatureBudget;
 use crate::stream_bounds::{check_stream_size, increment_frame_count};
 
 /// Wire text of the transaction state that withdraws a credential.
-const REVOKED_STATE: &str = "revoked";
+pub const REVOKED_STATE: &str = "revoked";
+
+/// Whether `frame` opens with a blindable registry event (`rip`, `bup` or `upd`), whose
+/// attachments are counted under genus 2.00 whatever stream carries it.
+#[must_use]
+pub fn opens_blindable_tel_frame(frame: &[u8]) -> bool {
+    MessageHead::of(frame) == MessageHead::BlindableRegistryEvent
+}
 
 /// What the head of a serialized message says it is.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]

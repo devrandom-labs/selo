@@ -150,6 +150,9 @@ impl DeliveryRefusal {
                     RelayRefusal::ExternalQuotaExceeded
                 }
             },
+            Self::Queue(RelayEnqueueRefusal::ReplayedExternalExn { .. }) => {
+                RelayRefusal::ReplayedExternalExn
+            }
             Self::EnvelopeSaidUnderivable(_)
             | Self::Owner(MailboxOwnerRefusal::Unavailable(_))
             | Self::Queue(

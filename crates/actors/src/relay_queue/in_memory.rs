@@ -7,14 +7,15 @@ use bombay::actors::external::{Outcome, Service};
 use bombay::behavior::{Actions, BehaviorActed, InterpreterRequests};
 use bombay::{Answer, CallReply, EndpointRef};
 use selo_bombay::{
-    EnqueueDisposition, MAX_FRAME_BATCH_BYTES, MailboxBatch, MailboxCursor, MailboxSeq,
-    RelayAckReceipt, RelayEnqueueReceipt, RelayQueuedItem,
+    EnqueueDisposition, MAX_FRAME_BATCH_BYTES, MailboxBatch, MailboxCursor, MailboxEnqueue,
+    MailboxSeq, RelayAckReceipt, RelayEnqueueReceipt, RelayQueuedItem,
 };
-use selo_core::{DeviceNodeAid, EnvelopeSaid, SenderAid};
+use selo_core::{DeviceNodeAid, EnvelopeSaid, EventSaid, SenderAid};
 
 use super::{
-    AckEnvelopes, EnqueueEnvelope, FetchEnvelopes, MailboxQuotaPolicy, MailboxSenderClass,
-    MailboxUsageUndercounted, RelayEnqueueRefusal, SliceUsage,
+    AckEnvelopes, EnqueueEnvelope, EnqueueExternalEnvelope, EvictExpiredExternalReplays,
+    FetchEnvelopes, MailboxQuotaPolicy, MailboxSenderClass, MailboxUsageUndercounted,
+    RelayEnqueueRefusal, SliceUsage,
 };
 use crate::in_memory_table::{TableVerdict, settle_on_table};
 use crate::store_fault::StoreFault;
@@ -154,11 +155,36 @@ impl Mailbox {
     }
 }
 
+/// One signed `exn`, as used by its sender towards one device.
+#[derive(Clone, Debug, Eq, Ord, PartialEq, PartialOrd)]
+struct ExternalExnKey {
+    recipient: DeviceNodeAid,
+    exn_said: EventSaid,
+}
+
+/// What a relay remembers of the envelope an `exn` delivered, once the envelope is gone.
+#[derive(Clone, Debug, Eq, PartialEq)]
+struct ExternalReplayTombstone {
+    first_envelope_said: EnvelopeSaid,
+    first_seq: MailboxSeq,
+    /// When the `exn` may be forgotten, in seconds since the Unix epoch.
+    expires_at_unix_s: u64,
+}
+
+impl ExternalReplayTombstone {
+    const fn is_live(&self, evaluated_at_unix_s: u64) -> bool {
+        self.expires_at_unix_s > evaluated_at_unix_s
+    }
+}
+
 /// The mailboxes of one relay, held in the memory of the actor that runs this table.
 #[derive(Debug)]
 pub struct InMemoryRelayTable {
     policy: MailboxQuotaPolicy,
     mailboxes: BTreeMap<DeviceNodeAid, Mailbox>,
+    /// What each `exn` delivered. It is kept apart from the mailboxes, so acknowledging an
+    /// envelope does not forget the `exn` that delivered it.
+    external_replays: BTreeMap<ExternalExnKey, ExternalReplayTombstone>,
 }
 
 impl InMemoryRelayTable {
@@ -168,25 +194,96 @@ impl InMemoryRelayTable {
         Self {
             policy,
             mailboxes: BTreeMap::new(),
+            external_replays: BTreeMap::new(),
         }
     }
 
     fn enqueue(&mut self, enqueue: &EnqueueEnvelope) -> TableVerdict<EnqueueEnvelope> {
-        let envelope = &enqueue.envelope;
-        let existing = self.mailboxes.get(&envelope.recipient_node);
-        if let Some(seq) =
-            existing.and_then(|mailbox| mailbox.positions.get(&envelope.envelope_said))
-        {
-            return Ok(RelayEnqueueReceipt {
+        self.already_queued(&enqueue.envelope)
+            .map_or_else(|| self.append(&enqueue.envelope, enqueue.sender_class), Ok)
+    }
+
+    /// Queue an envelope proven by a signed `exn`, unless the `exn` was used before.
+    ///
+    /// A sender that lost the answer to a delivery repeats it, and is answered as before even
+    /// once the device has acknowledged the envelope. The same `exn` with any other envelope is
+    /// a replay.
+    fn enqueue_external(
+        &mut self,
+        enqueue: &EnqueueExternalEnvelope,
+    ) -> TableVerdict<EnqueueExternalEnvelope> {
+        self.forget_expired_replays(enqueue.evaluated_at_unix_s);
+        let used = ExternalExnKey {
+            recipient: enqueue.envelope.recipient_node.clone(),
+            exn_said: enqueue.exn_said.clone(),
+        };
+        if let Some(tombstone) = self.external_replays.get(&used) {
+            return if tombstone.first_envelope_said == enqueue.envelope.envelope_said {
+                Ok(RelayEnqueueReceipt {
+                    seq: tombstone.first_seq,
+                    disposition: EnqueueDisposition::Deduplicated,
+                })
+            } else {
+                Err(RelayEnqueueRefusal::ReplayedExternalExn {
+                    exn_said: used.exn_said,
+                })
+            };
+        }
+        if let Some(receipt) = self.already_queued(&enqueue.envelope) {
+            return Ok(receipt);
+        }
+        let receipt = self.append(
+            &enqueue.envelope,
+            MailboxSenderClass::from(enqueue.sender_class),
+        )?;
+        let tombstone = ExternalReplayTombstone {
+            first_envelope_said: enqueue.envelope.envelope_said.clone(),
+            first_seq: receipt.seq,
+            expires_at_unix_s: enqueue.replay_expires_at_unix_s,
+        };
+        self.external_replays.insert(used, tombstone);
+        Ok(receipt)
+    }
+
+    /// Forget every `exn` whose time to be remembered has passed at `evaluated_at_unix_s`,
+    /// answering how many.
+    fn forget_expired_replays(&mut self, evaluated_at_unix_s: u64) -> usize {
+        self.external_replays
+            .extract_if(.., |_, tombstone| !tombstone.is_live(evaluated_at_unix_s))
+            .count()
+    }
+
+    fn evict_external_replays(
+        &mut self,
+        evict: EvictExpiredExternalReplays,
+    ) -> TableVerdict<EvictExpiredExternalReplays> {
+        u64::try_from(self.forget_expired_replays(evict.evaluated_at_unix_s))
+            .map_err(StoreFault::new)
+    }
+
+    /// The receipt of `envelope` if its mailbox already queues it.
+    fn already_queued(&self, envelope: &MailboxEnqueue) -> Option<RelayEnqueueReceipt> {
+        self.mailboxes
+            .get(&envelope.recipient_node)
+            .and_then(|mailbox| mailbox.positions.get(&envelope.envelope_said))
+            .map(|seq| RelayEnqueueReceipt {
                 seq: *seq,
                 disposition: EnqueueDisposition::Deduplicated,
-            });
-        }
+            })
+    }
+
+    /// Queue `envelope` at its mailbox's next position, charged to the slice of `sender_class`.
+    fn append(
+        &mut self,
+        envelope: &MailboxEnqueue,
+        sender_class: MailboxSenderClass,
+    ) -> Result<RelayEnqueueReceipt, RelayEnqueueRefusal> {
+        let existing = self.mailboxes.get(&envelope.recipient_node);
         let held = existing.map_or_else(SliceUsage::default, |mailbox| {
-            mailbox.usage.of(enqueue.sender_class, &envelope.sender_aid)
+            mailbox.usage.of(sender_class, &envelope.sender_aid)
         });
         let charged = self.policy.charged(
-            enqueue.sender_class,
+            sender_class,
             held,
             envelope.sealed_envelope.as_bytes().len(),
         )?;
@@ -206,12 +303,12 @@ impl InMemoryRelayTable {
             .insert(envelope.envelope_said.clone(), seq);
         mailbox
             .usage
-            .count(enqueue.sender_class, &envelope.sender_aid, charged);
+            .count(sender_class, &envelope.sender_aid, charged);
         mailbox.queued.insert(
             seq,
             QueuedEnvelope {
                 item: envelope.queued_at(seq),
-                sender_class: enqueue.sender_class,
+                sender_class,
             },
         );
         Ok(RelayEnqueueReceipt {
@@ -260,6 +357,20 @@ pub enum RelayTableCall {
         /// Where the answer goes.
         reply: CallReply<TableVerdict<EnqueueEnvelope>>,
     },
+    /// Queue an envelope whose sender is proven by a signed `exn`.
+    EnqueueExternal {
+        /// The enqueue asked for, boxed so that every call stays a small message.
+        enqueue: Box<EnqueueExternalEnvelope>,
+        /// Where the answer goes.
+        reply: CallReply<TableVerdict<EnqueueExternalEnvelope>>,
+    },
+    /// Forget the signed messages whose time to be remembered has passed.
+    EvictExternalReplays {
+        /// The eviction asked for.
+        evict: EvictExpiredExternalReplays,
+        /// Where the answer goes.
+        reply: CallReply<TableVerdict<EvictExpiredExternalReplays>>,
+    },
     /// Read a device's queued envelopes.
     Fetch {
         /// The fetch asked for.
@@ -281,6 +392,12 @@ impl InMemoryRelayTable {
     fn receive(&mut self, call: RelayTableCall) -> BehaviorActed<Self> {
         let answer = match call {
             RelayTableCall::Enqueue { enqueue, reply } => reply.respond(self.enqueue(&enqueue)),
+            RelayTableCall::EnqueueExternal { enqueue, reply } => {
+                reply.respond(self.enqueue_external(&enqueue))
+            }
+            RelayTableCall::EvictExternalReplays { evict, reply } => {
+                reply.respond(self.evict_external_replays(evict))
+            }
             RelayTableCall::Fetch { fetch, reply } => reply.respond(self.fetch(&fetch)),
             RelayTableCall::Ack { ack, reply } => reply.respond(self.acknowledge(&ack)),
         };
@@ -319,6 +436,45 @@ impl Service<EnqueueEnvelope, StoreFault> for InMemoryRelayQueue {
         settle_on_table(table, operation, |enqueue, reply| RelayTableCall::Enqueue {
             enqueue: Box::new(enqueue),
             reply,
+        })
+        .await
+    }
+}
+
+impl Service<EnqueueExternalEnvelope, StoreFault> for InMemoryRelayQueue {
+    type Runner = EndpointRef<InMemoryRelayTable>;
+
+    fn prepare(&mut self) -> Self::Runner {
+        self.table.clone()
+    }
+
+    async fn run(
+        table: Self::Runner,
+        operation: EnqueueExternalEnvelope,
+    ) -> Outcome<EnqueueExternalEnvelope, StoreFault> {
+        settle_on_table(table, operation, |enqueue, reply| {
+            RelayTableCall::EnqueueExternal {
+                enqueue: Box::new(enqueue),
+                reply,
+            }
+        })
+        .await
+    }
+}
+
+impl Service<EvictExpiredExternalReplays, StoreFault> for InMemoryRelayQueue {
+    type Runner = EndpointRef<InMemoryRelayTable>;
+
+    fn prepare(&mut self) -> Self::Runner {
+        self.table.clone()
+    }
+
+    async fn run(
+        table: Self::Runner,
+        operation: EvictExpiredExternalReplays,
+    ) -> Outcome<EvictExpiredExternalReplays, StoreFault> {
+        settle_on_table(table, operation, |evict, reply| {
+            RelayTableCall::EvictExternalReplays { evict, reply }
         })
         .await
     }
