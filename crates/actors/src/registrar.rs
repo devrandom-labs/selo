@@ -13,7 +13,7 @@
 
 use std::collections::BTreeMap;
 use std::convert::Infallible;
-use std::future::ready;
+use std::error::Error;
 
 use bombay::MailboxCapacity;
 use bombay::actors::external::{AsyncRequest, Outcome, Service};
@@ -32,7 +32,7 @@ use selo_bombay::{
     HandleClaim, HandleClaimReceipt, HandleResolution, NormalizedHandle, RegistrarCutNotice,
     RegistrarRefusal, VerifiedHandleRecord,
 };
-use selo_core::{ControllerAid, DeviceNodeAid, SenderAid, SequenceNo};
+use selo_core::{ControllerAid, SenderAid, SequenceNo};
 use selo_verify::{EndpointRoleStanding, VerificationPolicy, Verifier};
 
 use crate::backend_call::asked;
@@ -46,6 +46,9 @@ use crate::handle_entity::{
     ClaimHandleCommand, HandleAggregateId, HandleEntity, HandleRejection, HandleStanding,
 };
 use crate::registrar_cut::{AnnounceRegistrarCut, NoOpCutAnnouncer, RegistrarCutAnnouncer};
+use crate::registrar_revocation::{
+    NoOpRevocationSink, RecordDeviceWithdrawal, WithdrawalEnforcement,
+};
 use crate::store_fault::StoreFault;
 use crate::witness_quorum::WitnessTailStatus;
 
@@ -96,42 +99,6 @@ impl OwnedItem for ResolveControllerKeyState {
     type Accepted = ResolvedControllerState;
     type Rejection = StoreFault;
     type Prerequisite = Never;
-}
-
-/// Persist and enforce a root-signed `/end/role/cut` withdrawal of `device` by `controller`
-/// (`R2-H3`, `R2-M1`).
-#[derive(Clone, Debug, Eq, PartialEq)]
-pub struct RecordDeviceWithdrawal {
-    /// Root controller that signed the `/end/role/cut` reply.
-    pub controller: ControllerAid,
-    /// Device endpoint named in the cut reply.
-    pub device: DeviceNodeAid,
-}
-
-impl OwnedItem for RecordDeviceWithdrawal {
-    type Accepted = ();
-    type Rejection = StoreFault;
-    type Prerequisite = Never;
-}
-
-/// Default no-op revocation sink for local/non-meshed registrars without a mesh directory.
-#[derive(Clone, Copy, Debug, Default)]
-pub struct NoOpRevocationSink;
-
-impl Service<RecordDeviceWithdrawal, StoreFault> for NoOpRevocationSink {
-    type Runner = Self;
-
-    fn prepare(&mut self) -> Self {
-        *self
-    }
-
-    fn run(
-        _sink: Self,
-        _operation: RecordDeviceWithdrawal,
-    ) -> impl std::future::Future<Output = Outcome<RecordDeviceWithdrawal, StoreFault>> + Send + 'static
-    {
-        ready(Outcome::Completed(()))
-    }
 }
 
 /// Reads [`crate::TrustedMailboxSenders`] directly from hosted [`BadaDirectoryEntity`] aggregates.
@@ -634,12 +601,15 @@ where
         )
         .await
         {
-            Outcome::Completed(()) => {
+            Outcome::Completed(WithdrawalEnforcement::Withdrawn) => {
                 let notice =
                     RegistrarCutNotice::new(publication.controller.clone(), device, kel_sn);
                 self.announce_cut(notice).await;
                 Ok(())
             }
+            Outcome::Completed(
+                WithdrawalEnforcement::ForeignDevice | WithdrawalEnforcement::Unverified,
+            ) => Ok(()),
             Outcome::Rejected { .. } | Outcome::Uncertain { .. } => {
                 Err(RegistrarRefusal::Unavailable)
             }
@@ -652,7 +622,13 @@ where
     /// follows: the directory already answers that the device is withdrawn.
     async fn announce_cut(&mut self, notice: RegistrarCutNotice) {
         match asked(&mut self.cut_announcer, AnnounceRegistrarCut { notice }).await {
-            Outcome::Completed(()) | Outcome::Rejected { .. } | Outcome::Uncertain { .. } => {}
+            Outcome::Completed(()) => {}
+            Outcome::Rejected { reason, .. } | Outcome::Uncertain { reason, .. } => {
+                tracing::warn!(
+                    error = &reason as &(dyn Error + 'static),
+                    "a recorded device withdrawal was not announced"
+                );
+            }
         }
     }
 
@@ -903,7 +879,7 @@ impl Behavior for RegistrarWorker {
 }
 
 /// Remote ingress actor serving `selo.registrar` over `wire = "binary"`.
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 pub struct RegistrarIngress {
     worker: ActorRef<StopOnShutdown<RegistrarWorker>>,
 }

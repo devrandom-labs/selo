@@ -7,23 +7,20 @@ use std::num::{NonZeroU32, NonZeroU64};
 use std::time::Duration;
 
 use bombay::MailboxCapacity;
-use bombay::actors::external::{AsyncRequest, Outcome, Service};
-use bombay::behavior::{
-    Actions, ActiveTurn, Behavior, BehaviorActed, BehaviorBase, EventLayer, InitializationTurn,
-    InterpreterRequests, MessageProtocol, Never, NoBirths, SendLayer, User,
-};
-use bombay::prelude::{ActorRef, LocalCallError, MailAddr, StopOnShutdown};
-use bombay::timing::Periodic;
-use bombay::{Reply, ReplyToCaller};
+use bombay::actors::external::{Outcome, Service};
+use bombay::prelude::{ActorRef, Answer, LocalCallError, MethodCalls, PeriodicActor};
 use selo_actors::{
     AnnounceWitnessReceipt, EscrowDrainer, EscrowLimits, EvictExpired, HostedKelLogs,
     KelCommitGate, KelEventLimit, PublishingWitnessReceipting, StoreFault, WitnessAdmissionPolicy,
     WitnessClock, WitnessCommitTerms, WitnessReceipting, WitnessSigner, system_clock,
 };
-use selo_core::InfraNodeAid;
+use selo_core::{HIGH_ASSURANCE_MAX_FRAME_BYTES, InfraNodeAid};
+use tokio::sync::watch;
 
 use crate::fjall_escrow::FjallEscrowStore;
 use crate::fjall_receipts::FjallReceiptStore;
+use crate::instruments;
+use crate::kms_custody::CustodyWatch;
 use crate::storage::{DEFAULT_IDLE_PASSIVATION, DEFAULT_KEL_SNAPSHOT_CADENCE};
 
 /// Default witness in-flight concurrency limit.
@@ -73,6 +70,12 @@ pub struct WitnessRoleConfig {
     pub idle_passivate_after: Duration,
     /// Maximum concurrent witnessing / query operations in flight.
     pub in_flight: MailboxCapacity,
+    /// How the witness's key custody is checked, and the readiness marker hidden while it
+    /// cannot sign.
+    pub custody_watch: CustodyWatch,
+    /// Largest event body the witness commits. It must not exceed what the witness's signer
+    /// signs, or an event would be committed that can never be receipted.
+    pub max_signable_body_bytes: usize,
 }
 
 impl WitnessRoleConfig {
@@ -92,7 +95,16 @@ impl WitnessRoleConfig {
             snapshot_cadence: DEFAULT_KEL_SNAPSHOT_CADENCE,
             idle_passivate_after: DEFAULT_IDLE_PASSIVATION,
             in_flight,
+            custody_watch: CustodyWatch::in_memory(),
+            max_signable_body_bytes: HIGH_ASSURANCE_MAX_FRAME_BYTES,
         }
+    }
+
+    /// Commit no event whose body is over `max_bytes`, the most the witness's signer signs.
+    #[must_use]
+    pub const fn with_max_signable_body_bytes(mut self, max_bytes: usize) -> Self {
+        self.max_signable_body_bytes = max_bytes;
+        self
     }
 
     /// Construct [`WitnessCommitTerms`] matching this role configuration.
@@ -117,44 +129,52 @@ pub struct EscrowSweepCounters {
     pub failed_sweeps: u64,
 }
 
-/// Commands accepted by [`EscrowSweepActor`].
-#[derive(Debug)]
-pub enum EscrowSweepCommand {
-    /// Run an expiry sweep immediately if one is not already running.
-    SweepNow(Reply<EscrowSweepCounters>),
-    /// Inspect cumulative sweep counters without starting a new sweep.
-    ReadCounters(Reply<EscrowSweepCounters>),
+impl EscrowSweepCounters {
+    /// Count one sweep that settled as `settled`; a counter that can count no further stays.
+    fn record(&mut self, settled: &Outcome<EvictExpired, StoreFault>) {
+        match settled {
+            Outcome::Completed(eviction) => {
+                self.completed_sweeps = counted(self.completed_sweeps, 1);
+                if let Ok(evicted) = u64::try_from(eviction.evicted) {
+                    self.evicted_events = counted(self.evicted_events, evicted);
+                    instruments::escrow_swept(evicted);
+                }
+            }
+            Outcome::Rejected { reason, .. } | Outcome::Uncertain { reason, .. } => {
+                instruments::escrow_sweep_failed(Some(reason));
+                self.record_failure();
+            }
+        }
+    }
+
+    fn record_failure(&mut self) {
+        self.failed_sweeps = counted(self.failed_sweeps, 1);
+    }
 }
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-enum SweepActivity {
-    Idle,
-    Running,
+/// `counter` with `more` counted, or as it is once it can count no further.
+fn counted(counter: u64, more: u64) -> u64 {
+    counter.checked_add(more).unwrap_or(counter)
 }
 
-type SweepOutcome = Outcome<EvictExpired, StoreFault>;
-type SweepEvent = EventLayer<SweepOutcome, User<MailAddr, EscrowSweepCommand>>;
-type SweepSends = SendLayer<
-    InterpreterRequests<AsyncRequest<EvictExpired, StoreFault>>,
-    InterpreterRequests<ReplyToCaller<EscrowSweepCounters>>,
->;
+/// An escrow whose expired entries [`EscrowSweepActor`] can evict.
+pub trait SweptEscrow: Service<EvictExpired, StoreFault> + Clone + Sync + 'static {}
 
-/// Actions emitted by [`EscrowSweepActor`] on each periodic tick or command.
-pub type EscrowSweepActions = Actions<MailAddr, Never, SweepSends, NoBirths>;
+impl<Escrow> SweptEscrow for Escrow where
+    Escrow: Service<EvictExpired, StoreFault> + Clone + Sync + 'static
+{
+}
 
-/// Registered periodic escrow sweeper actor type wrapped in [`StopOnShutdown`].
-pub type PeriodicEscrowSweeper = StopOnShutdown<Periodic<EscrowSweepActor>>;
-
-/// Typed handle for inspecting or triggering a running [`PeriodicEscrowSweeper`].
+/// Typed handle for inspecting or triggering a running [`EscrowSweepActor`].
 #[derive(Clone, Debug)]
-pub struct EscrowSweeperHandle {
-    actor: ActorRef<PeriodicEscrowSweeper>,
+pub struct EscrowSweeperHandle<Escrow: SweptEscrow> {
+    actor: ActorRef<EscrowSweepActor<Escrow>>,
 }
 
-impl EscrowSweeperHandle {
-    /// Wrap a running [`PeriodicEscrowSweeper`] reference.
+impl<Escrow: SweptEscrow> EscrowSweeperHandle<Escrow> {
+    /// Wrap a running [`EscrowSweepActor`] reference.
     #[must_use]
-    pub const fn new(actor: ActorRef<PeriodicEscrowSweeper>) -> Self {
+    pub const fn new(actor: ActorRef<EscrowSweepActor<Escrow>>) -> Self {
         Self { actor }
     }
 
@@ -163,9 +183,7 @@ impl EscrowSweeperHandle {
     /// # Errors
     /// Returns [`LocalCallError`] if the sweeper actor has stopped.
     pub async fn sweep_now(&self) -> Result<EscrowSweepCounters, LocalCallError> {
-        ActorRef::local(&self.actor)
-            .call(EscrowSweepCommand::SweepNow)
-            .await
+        self.actor.sweep_now().await
     }
 
     /// Read cumulative sweep counters without starting a new sweep.
@@ -173,127 +191,73 @@ impl EscrowSweeperHandle {
     /// # Errors
     /// Returns [`LocalCallError`] if the sweeper actor has stopped.
     pub async fn counters(&self) -> Result<EscrowSweepCounters, LocalCallError> {
-        ActorRef::local(&self.actor)
-            .call(EscrowSweepCommand::ReadCounters)
-            .await
+        self.actor.counters().await
     }
 }
 
-/// Pure-Bombay actor that sweeps expired escrow entries on a [`Periodic`] timer
-/// without spawning any raw Tokio tasks.
-#[derive(Debug)]
-pub struct EscrowSweepActor {
+/// Evicts expired escrow entries, on a timer and whenever asked, one sweep at a time.
+///
+/// A sweep runs on a clone of the actor, so every clone shares the counters. Sweeps run one at
+/// a time, so the counters have one writer, and a restart keeps them.
+#[derive(Clone, Debug)]
+pub struct EscrowSweepActor<Escrow> {
     clock: WitnessClock,
-    activity: SweepActivity,
-    counters: EscrowSweepCounters,
-    pending_replies: Vec<Reply<EscrowSweepCounters>>,
+    escrow: Escrow,
+    counters: watch::Sender<EscrowSweepCounters>,
 }
 
-impl EscrowSweepActor {
-    /// Build an idle sweeper stamped by `clock`.
-    #[must_use]
-    pub const fn new(clock: WitnessClock) -> Self {
-        Self {
-            clock,
-            activity: SweepActivity::Idle,
-            counters: EscrowSweepCounters {
-                completed_sweeps: 0,
-                evicted_events: 0,
-                failed_sweeps: 0,
-            },
-            pending_replies: Vec::new(),
-        }
-    }
-
-    /// Wrap this actor in Bombay's [`Periodic`] timer template firing every `interval`.
-    #[must_use]
-    pub fn periodic(clock: WitnessClock, interval: Duration) -> Periodic<Self> {
-        Periodic::new(Self::new(clock), interval, Self::on_tick)
-    }
-
-    fn reply_all(&mut self) -> EscrowSweepActions {
-        let mut actions = Actions::cont();
-        for reply in self.pending_replies.drain(..) {
-            actions = actions.with_send(reply.respond(self.counters));
-        }
-        actions
-    }
-
-    fn start_sweep(&mut self) -> EscrowSweepActions {
-        if self.activity == SweepActivity::Running {
-            return Actions::cont();
-        }
+#[bombay::actor]
+impl<Escrow: SweptEscrow> EscrowSweepActor<Escrow> {
+    /// Sweep now, after any sweep already running, and answer with the updated counters.
+    pub async fn sweep_now(&self) -> EscrowSweepCounters {
         match (self.clock)() {
             Ok(now) => {
-                self.activity = SweepActivity::Running;
-                Actions::cont().with_send(AsyncRequest::new(EvictExpired { now }))
+                let runner = self.escrow.clone().prepare();
+                let settled = Escrow::run(runner, EvictExpired { now }).await;
+                self.counters
+                    .send_modify(|counters| counters.record(&settled));
             }
             Err(_clock_fault) => {
-                if let Some(bumped) = self.counters.failed_sweeps.checked_add(1) {
-                    self.counters.failed_sweeps = bumped;
-                }
-                self.reply_all()
+                instruments::escrow_sweep_failed(None);
+                self.counters
+                    .send_modify(EscrowSweepCounters::record_failure);
             }
+        }
+        *self.counters.borrow()
+    }
+
+    /// The counters as they are.
+    #[must_use]
+    pub fn counters(&self) -> EscrowSweepCounters {
+        *self.counters.borrow()
+    }
+}
+
+impl<Escrow: SweptEscrow> EscrowSweepActor<Escrow> {
+    /// A sweeper of `escrow` stamped by `clock`.
+    #[must_use]
+    pub fn new(clock: WitnessClock, escrow: Escrow) -> Self {
+        Self {
+            clock,
+            escrow,
+            counters: watch::Sender::default(),
         }
     }
 
-    fn on_tick(&mut self) -> EscrowSweepActions {
-        self.start_sweep()
-    }
-}
-
-impl BehaviorBase for EscrowSweepActor {
-    type Base = Self;
-
-    fn base(&self) -> &Self {
-        self
-    }
-}
-
-impl Behavior for EscrowSweepActor {
-    type Protocol = MessageProtocol<MailAddr, EscrowSweepCommand>;
-    type Event = SweepEvent;
-    type Sends = SweepSends;
-    type Ph = Never;
-    type Birth = NoBirths;
-    type Error = Never;
-
-    fn init(&mut self, _: InitializationTurn) -> BehaviorActed<Self> {
-        Ok(Actions::cont())
+    /// A sweeper of `escrow` on a timer that fires every `interval`.
+    #[must_use]
+    pub fn periodic(
+        clock: WitnessClock,
+        interval: Duration,
+        escrow: Escrow,
+    ) -> PeriodicActor<Self> {
+        Self::new(clock, escrow).every(interval, Self::tick)
     }
 
-    fn transition(&mut self, _: ActiveTurn, event: SweepEvent) -> BehaviorActed<Self> {
-        Ok(match event {
-            EventLayer::Inner(User { message, .. }) => match message {
-                EscrowSweepCommand::ReadCounters(reply) => {
-                    Actions::cont().with_send(reply.respond(self.counters))
-                }
-                EscrowSweepCommand::SweepNow(reply) => {
-                    self.pending_replies.push(reply);
-                    self.start_sweep()
-                }
-            },
-            EventLayer::Owned(outcome) => {
-                self.activity = SweepActivity::Idle;
-                match outcome {
-                    Outcome::Completed(eviction) => {
-                        if let Some(bumped) = self.counters.completed_sweeps.checked_add(1) {
-                            self.counters.completed_sweeps = bumped;
-                        }
-                        if let Ok(evicted) = u64::try_from(eviction.evicted)
-                            && let Some(bumped) = self.counters.evicted_events.checked_add(evicted)
-                        {
-                            self.counters.evicted_events = bumped;
-                        }
-                    }
-                    Outcome::Rejected { .. } | Outcome::Uncertain { .. } => {
-                        if let Some(bumped) = self.counters.failed_sweeps.checked_add(1) {
-                            self.counters.failed_sweeps = bumped;
-                        }
-                    }
-                }
-                self.reply_all()
-            }
+    fn tick(&mut self) -> Answer {
+        let sweeper = self.clone();
+        Answer::effect(async move {
+            let _counters = sweeper.sweep_now().await;
         })
     }
 }

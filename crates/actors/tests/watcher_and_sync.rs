@@ -204,11 +204,11 @@ impl RunningWatcher {
 #[test]
 fn watcher_ingress_protocol_and_read_only_mutability_match_spec() {
     assert_eq!(
-        <WatcherIngress as bombay::remote::RemoteActor>::PROTOCOL,
+        <WatcherIngress as bombay::remote::RemoteProtocol>::PROTOCOL,
         WATCHER_PROTOCOL
     );
     assert_eq!(
-        <WatcherIngress as bombay::remote::RemoteActor>::operation_mutability("query_standing"),
+        <WatcherIngress as bombay::remote::RemoteProtocol>::operation_mutability("query_standing"),
         Some(OperationMutability::ReadOnly)
     );
 }

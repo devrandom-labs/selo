@@ -7,15 +7,19 @@
 //! PostgreSQL side tables in the dedicated `selo` schema ([`PostgresReceiptStore`],
 //! [`PostgresEscrowStore`], [`PostgresRelayQueue`]).
 //!
-//! Every write transaction verifies that PostgreSQL durability settings (`fsync`,
-//! `full_page_writes`, `synchronous_commit`) are not `'off'` before committing (matching
-//! `mnesis-postgres` without weakening stronger commit modes like `remote_apply`), and
-//! surfaces any commit failure as [`bombay::actors::external::Outcome::Uncertain`].
+//! Every write transaction verifies that PostgreSQL durability settings hold before
+//! committing (`fsync` and `full_page_writes` on, `synchronous_commit` either `on` or
+//! `remote_apply`), and surfaces any commit failure as
+//! [`bombay::actors::external::Outcome::Uncertain`].
 
 mod escrow;
 mod hub;
+mod mesh_directory;
+mod meshed;
+mod oauth_grants;
 mod receipts;
 mod relay;
+mod roles;
 
 use bombay::actors::external::Outcome;
 use bombay::behavior::OwnedItem;
@@ -25,7 +29,8 @@ use bytes::Bytes;
 use mnesis_postgres::{PostgresError, PostgresStore};
 use mnesis_store::Store;
 use selo_actors::{
-    CborFault, EscrowLimits, KelCborCodec, MailboxQuotaPolicy, MailboxUsageUndercounted, StoreFault,
+    CborFault, EscrowLimits, KelCborCodec, MailboxQuotaPolicy, MailboxUsageUndercounted,
+    OAuthGrantLimits, StoreFault,
 };
 use selo_bombay::MailboxBatchError;
 use selo_core::CesrFrame;
@@ -36,8 +41,13 @@ pub use self::hub::{
     LocalPostgresHubNode, MeshedPostgresHubNode, PostgresHubShutdownError, PostgresHubStartupError,
     start_local_postgres_hub, start_meshed_postgres_hub,
 };
+pub use self::mesh_directory::PostgresMeshDirectoryStore;
+pub use self::meshed::{PostgresRoleNode, start_meshed_postgres_hub_with_directory};
+use self::oauth_grants::OAUTH_GRANT_DDL;
+pub use self::oauth_grants::PostgresOAuthGrantStore;
 pub use self::receipts::PostgresReceiptStore;
 pub use self::relay::PostgresRelayQueue;
+pub use self::roles::{start_meshed_postgres_service_hub, start_meshed_postgres_witness};
 
 /// Failure executing a PostgreSQL side-table query or validating stored records.
 #[derive(Debug, thiserror::Error)]
@@ -45,9 +55,9 @@ pub enum PostgresSideTableFault {
     /// A PostgreSQL query, pool acquisition, or transaction failed.
     #[error("PostgreSQL side-table query failed")]
     Sqlx(#[from] sqlx::Error),
-    /// PostgreSQL durability settings were weakened (`fsync`, `full_page_writes`, or
-    /// `synchronous_commit` set to `off`).
-    #[error("PostgreSQL durability setting `{setting}` is off; refusing unsafe commit")]
+    /// PostgreSQL durability settings were weakened (`fsync` or `full_page_writes` off, or
+    /// `synchronous_commit` in a mode other than `on` or `remote_apply`).
+    #[error("PostgreSQL durability setting `{setting}` is weakened; refusing unsafe commit")]
     UnsafeDurability {
         /// Name of the disabled PostgreSQL durability setting.
         setting: String,
@@ -67,6 +77,9 @@ pub enum PostgresSideTableFault {
     /// A mailbox holds an envelope whose bytes its stored byte counters do not include.
     #[error("a mailbox holds an envelope its counts of held bytes do not include")]
     MailboxUndercounted(#[source] MailboxUsageUndercounted),
+    /// A count of rows does not fit the integer it is answered as.
+    #[error("a count of side-table rows overflowed")]
+    CountOverflow,
     /// The escrow's count of parked events underflowed relative to deleted rows.
     #[error("the escrow holds an event its count of {counted} does not include")]
     EscrowUndercounted {
@@ -149,9 +162,14 @@ pub(crate) async fn begin_read_committed(
         .await?)
 }
 
-/// Fail-closed check matching `mnesis-postgres`: refuses commits whenever PostgreSQL
-/// disables `fsync`, `full_page_writes`, or `synchronous_commit` without weakening
-/// stronger modes (`remote_write`, `remote_apply`).
+/// Fail-closed check: refuses commits whenever PostgreSQL disables `fsync` or
+/// `full_page_writes`, or runs `synchronous_commit` in any mode but `on` and `remote_apply`.
+///
+/// `off` acknowledges a commit before it is flushed to the primary's disk. `local` waits for
+/// that flush but for no synchronous standby, and `remote_write` for the standby to have
+/// received the commit but not flushed it (PostgreSQL manual, section 19.5.1,
+/// `synchronous_commit`). A receipt signed after such a commit could outlive the event in a
+/// crash of the primary, or in a failover to a standby that lost it.
 pub(crate) async fn validate_durability(
     connection: &mut PgConnection,
 ) -> Result<(), PostgresSideTableFault> {
@@ -159,7 +177,7 @@ pub(crate) async fn validate_durability(
         "SELECT CASE \
          WHEN pg_catalog.current_setting('fsync') OPERATOR(pg_catalog.=) 'off' THEN 'fsync' \
          WHEN pg_catalog.current_setting('full_page_writes') OPERATOR(pg_catalog.=) 'off' THEN 'full_page_writes' \
-         WHEN pg_catalog.current_setting('synchronous_commit') OPERATOR(pg_catalog.=) 'off' THEN 'synchronous_commit' \
+         WHEN pg_catalog.current_setting('synchronous_commit') NOT IN ('on', 'remote_apply') THEN 'synchronous_commit' \
          END",
     )
     .fetch_one(connection)
@@ -221,6 +239,24 @@ pub(crate) fn parse_cesr_frame(raw: Vec<u8>) -> Result<CesrFrame, PostgresSideTa
     })
 }
 
+/// The schema of the mesh directory tables.
+const MESH_DIRECTORY_DDL: &[&str] = &[
+    "CREATE TABLE IF NOT EXISTS selo.mesh_directory_kels ( \
+         subject TEXT PRIMARY KEY, \
+         record BYTEA NOT NULL CHECK (octet_length(record) > 0) \
+     )",
+    "CREATE TABLE IF NOT EXISTS selo.mesh_directory_revocations ( \
+         device TEXT PRIMARY KEY, \
+         controller TEXT NOT NULL, \
+         record BYTEA NOT NULL CHECK (octet_length(record) > 0) \
+     )",
+    "CREATE TABLE IF NOT EXISTS selo.mesh_directory_tombstones ( \
+         controller TEXT NOT NULL, \
+         device TEXT NOT NULL, \
+         PRIMARY KEY (controller, device) \
+     )",
+];
+
 const SIDE_TABLE_DDL: &[&str] = &[
     "CREATE SCHEMA IF NOT EXISTS selo",
     "CREATE TABLE IF NOT EXISTS selo.receipt_generations ( \
@@ -281,6 +317,18 @@ const SIDE_TABLE_DDL: &[&str] = &[
          PRIMARY KEY (recipient, seq_be), \
          UNIQUE (recipient, envelope_said) \
      )",
+    "CREATE TABLE IF NOT EXISTS selo.relay_external_replays ( \
+         recipient TEXT NOT NULL, \
+         exn_said TEXT NOT NULL, \
+         first_envelope_said TEXT NOT NULL, \
+         first_seq_be BYTEA NOT NULL CHECK ( \
+             octet_length(first_seq_be) = 8 AND first_seq_be <> '\\x0000000000000000'::bytea \
+         ), \
+         expires_at_be BYTEA NOT NULL CHECK (octet_length(expires_at_be) = 8), \
+         PRIMARY KEY (recipient, exn_said) \
+     )",
+    "CREATE INDEX IF NOT EXISTS selo_relay_external_replays_expiry_idx \
+     ON selo.relay_external_replays (expires_at_be)",
 ];
 
 /// Companion relational side tables (`selo.*`) backed by a shared PostgreSQL [`PgPool`].
@@ -302,7 +350,11 @@ impl PostgresSideTables {
         sqlx::query("SELECT pg_catalog.pg_advisory_xact_lock(7304192837465)")
             .execute(&mut *tx)
             .await?;
-        for statement in SIDE_TABLE_DDL {
+        for statement in SIDE_TABLE_DDL
+            .iter()
+            .chain(MESH_DIRECTORY_DDL)
+            .chain(OAUTH_GRANT_DDL)
+        {
             sqlx::query(*statement).execute(&mut *tx).await?;
         }
         validate_durability(&mut tx).await?;
@@ -327,7 +379,17 @@ impl PostgresSideTables {
              pg_catalog.to_regclass('selo.escrow') IS NOT NULL AND \
              pg_catalog.to_regclass('selo.relay_mailboxes') IS NOT NULL AND \
              pg_catalog.to_regclass('selo.relay_senders') IS NOT NULL AND \
-             pg_catalog.to_regclass('selo.relay_envelopes') IS NOT NULL",
+             pg_catalog.to_regclass('selo.relay_envelopes') IS NOT NULL AND \
+             pg_catalog.to_regclass('selo.relay_external_replays') IS NOT NULL AND \
+             pg_catalog.to_regclass('selo.mesh_directory_kels') IS NOT NULL AND \
+             pg_catalog.to_regclass('selo.mesh_directory_revocations') IS NOT NULL AND \
+             pg_catalog.to_regclass('selo.mesh_directory_tombstones') IS NOT NULL AND \
+             pg_catalog.to_regclass('selo.oauth_par') IS NOT NULL AND \
+             pg_catalog.to_regclass('selo.oauth_auth_codes') IS NOT NULL AND \
+             pg_catalog.to_regclass('selo.oauth_challenges') IS NOT NULL AND \
+             pg_catalog.to_regclass('selo.oauth_dpop_jtis') IS NOT NULL AND \
+             pg_catalog.to_regclass('selo.oauth_device_flows') IS NOT NULL AND \
+             pg_catalog.to_regclass('selo.oauth_vlei_presentations') IS NOT NULL",
         )
         .fetch_one(&mut *conn)
         .await?;
@@ -379,6 +441,18 @@ impl PostgresSideTables {
     pub fn relay(&self, policy: MailboxQuotaPolicy) -> PostgresRelayQueue {
         PostgresRelayQueue::new(self.pool.clone(), policy)
     }
+
+    /// The hub's short-lived authorization records, bounded by `limits`.
+    #[must_use]
+    pub fn oauth_grants(&self, limits: OAuthGrantLimits) -> PostgresOAuthGrantStore {
+        PostgresOAuthGrantStore::new(self.pool.clone(), limits)
+    }
+
+    /// The node's verified mesh key directory and terminal device revocations.
+    #[must_use]
+    pub fn mesh_directory(&self) -> PostgresMeshDirectoryStore {
+        PostgresMeshDirectoryStore::new(self.pool.clone())
+    }
 }
 
 /// Opened PostgreSQL durable event store (`mnesis-postgres`) and companion side tables
@@ -427,6 +501,12 @@ impl PostgresNodeDurability {
     #[must_use]
     pub const fn side_tables(&self) -> &PostgresSideTables {
         &self.side_tables
+    }
+
+    /// Raw event store handle read by transaction event log registries.
+    #[must_use]
+    pub fn event_store(&self) -> Store<PostgresStore> {
+        Store::new(self.events.clone())
     }
 
     /// Build Bombay's [`StoreConfig`] with [`KelCborCodec`] and

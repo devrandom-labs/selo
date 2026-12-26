@@ -16,7 +16,11 @@ use bombay::durable::{
 use bombay::ports::identity::IdentityNameError;
 use mnesis_fjall::{Durability, FjallError, FjallStore};
 use mnesis_store::Store;
-use selo_actors::{BadaDirectoryEntity, DuplicityEntity, HandleEntity, KelCborCodec, KelEntity};
+use selo_actors::{
+    BadaDirectoryEntity, CredentialStatusEntity, DuplicityEntity, HandleEntity,
+    IssuerTelQuotaEntity, KelCborCodec, KelEntity, TEL_CREDENTIAL_STREAM_FAMILY,
+    TEL_QUOTA_STREAM_FAMILY, TEL_REGISTRY_STREAM_FAMILY, TelRegistryEntity,
+};
 use tokio::task::{JoinError, spawn_blocking};
 
 use crate::side_tables::{SideTableFault, SideTables};
@@ -138,6 +142,12 @@ impl NodeDurability {
         &self.side_tables
     }
 
+    /// A typed event-store handle over the durable [`FjallStore`], for direct range reads.
+    #[must_use]
+    pub fn event_store(&self) -> Store<FjallStore> {
+        Store::new(self.events.clone())
+    }
+
     /// Build Bombay's [`StoreConfig`] with [`KelCborCodec`] and
     /// [`StoreFaultEscalation::FailClosedShutdown`].
     #[must_use]
@@ -217,5 +227,41 @@ pub fn duplicity_hosting(
 ) -> Result<AggregateHosting<DuplicityEntity>, NodeStorageFault> {
     Ok(AggregateHosting::new(DuplicityEntity)
         .family(family_name(DUPLICITY_STREAM_FAMILY)?)
+        .idle_passivate_after(idle_passivate_after))
+}
+
+/// Family-isolated [`AggregateHosting`] for [`IssuerTelQuotaEntity`].
+///
+/// # Errors
+/// Returns [`NodeStorageFault::FamilyName`] if [`TEL_QUOTA_STREAM_FAMILY`] is invalid.
+pub(crate) fn tel_quota_hosting(
+    idle_passivate_after: Duration,
+) -> Result<AggregateHosting<IssuerTelQuotaEntity>, NodeStorageFault> {
+    Ok(AggregateHosting::new(IssuerTelQuotaEntity)
+        .family(family_name(TEL_QUOTA_STREAM_FAMILY)?)
+        .idle_passivate_after(idle_passivate_after))
+}
+
+/// Family-isolated [`AggregateHosting`] for [`CredentialStatusEntity`].
+///
+/// # Errors
+/// Returns [`NodeStorageFault::FamilyName`] if [`TEL_CREDENTIAL_STREAM_FAMILY`] is invalid.
+pub(crate) fn credential_status_hosting(
+    idle_passivate_after: Duration,
+) -> Result<AggregateHosting<CredentialStatusEntity>, NodeStorageFault> {
+    Ok(AggregateHosting::new(CredentialStatusEntity)
+        .family(family_name(TEL_CREDENTIAL_STREAM_FAMILY)?)
+        .idle_passivate_after(idle_passivate_after))
+}
+
+/// Family-isolated [`AggregateHosting`] for [`TelRegistryEntity`].
+///
+/// # Errors
+/// Returns [`NodeStorageFault::FamilyName`] if [`TEL_REGISTRY_STREAM_FAMILY`] is invalid.
+pub(crate) fn tel_registry_hosting(
+    idle_passivate_after: Duration,
+) -> Result<AggregateHosting<TelRegistryEntity>, NodeStorageFault> {
+    Ok(AggregateHosting::new(TelRegistryEntity)
+        .family(family_name(TEL_REGISTRY_STREAM_FAMILY)?)
         .idle_passivate_after(idle_passivate_after))
 }

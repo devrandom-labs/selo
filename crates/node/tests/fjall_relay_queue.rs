@@ -54,6 +54,12 @@ mod laws {
     selo_store_conformance::relay_queue_laws!(fresh_relay());
 }
 
+mod external_laws {
+    use super::fresh_relay;
+
+    selo_store_conformance::external_relay_queue_laws!(fresh_relay());
+}
+
 /// A mailbox that holds two sample envelopes for its owner, three for its allowlist at no
 /// more than two a sender, and one for everyone else.
 const fn two_three_and_one() -> MailboxQuotaPolicy {

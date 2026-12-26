@@ -23,10 +23,7 @@ use selo_bombay::{
 };
 use selo_core::{ControllerAid, EventSaid, InfraNodeAid};
 
-pub use self::sweeper::{
-    OAuthGrantSweepActions, OAuthGrantSweepActor, OAuthGrantSweepCommand, OAuthGrantSweepCounters,
-    PeriodicOAuthGrantSweeper,
-};
+pub use self::sweeper::{OAuthGrantSweepActor, OAuthGrantSweepCounters};
 pub use self::worker::{
     AuthCodeRedemptionAnswer, DeviceFlowPollAnswer, OAuthGrantCommand, OAuthGrantOperation,
     OAuthGrantOperationKind, OAuthGrantOutcome, OAuthGrantRecordAnswer, OAuthGrantSettlement,
@@ -381,7 +378,7 @@ fn admit_gateway(
 ///
 /// Only the gateways in `gateway_aids` may call. Every other caller is refused
 /// [`OAuthGrantRpcRefusal::UnauthorizedCaller`] before its call reaches the worker.
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 pub struct OAuthGrantIngress {
     worker: ActorRef<StopOnShutdown<OAuthGrantWorker>>,
     gateway_aids: BTreeSet<InfraNodeAid>,

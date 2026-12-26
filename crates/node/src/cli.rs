@@ -4,6 +4,9 @@
 //! with automatic `--help`, `--version`, `SELO_*` environment bindings, strict unknown-flag
 //! rejection, and cross-validated role/network topology rules.
 
+mod targets;
+
+use std::collections::BTreeSet;
 use std::ffi::OsString;
 use std::num::{NonZeroU64, NonZeroUsize};
 use std::path::PathBuf;
@@ -11,9 +14,19 @@ use std::time::Duration;
 
 use clap::builder::PossibleValuesParser;
 use clap::{Arg, ArgAction, ArgMatches, Command, value_parser};
+use secrecy::SecretString;
 use selo_actors::WitnessAdmissionPolicy;
+use selo_bombay::{MeshAidError, WitnessBindingError, WitnessBindings};
 use selo_core::InfraNodeAid;
 
+pub use self::targets::{
+    ExpectedWitnessError, MigrationMode, PostgresUrl, SignerUriError, StoreTarget,
+    WitnessEntryError, WitnessSignerTarget,
+};
+use self::targets::{
+    ResolvedSigner, SignerChoice, SignerChoiceError, parse_gateway_aid, parse_witness_entry,
+};
+use crate::telemetry::{EndpointUrlError, endpoint_base_url};
 use crate::{NodeRole, RoleParseError, RoutingMode, parse_roles};
 
 /// Default deployment identifier when `--deployment` / `SELO_DEPLOYMENT` is omitted.
@@ -33,6 +46,14 @@ pub const DEFAULT_DIRECTORY_REFRESH_SECS: u64 = 30;
 
 /// Default maximum directory record age in seconds (`R2-H2`).
 pub const DEFAULT_DIRECTORY_MAX_AGE_SECS: u64 = 300;
+
+/// Default longest time to open one mesh connection.
+pub const DEFAULT_OPEN_TIMEOUT: Duration = Duration::from_secs(10);
+
+/// Default longest wait for one answer of a KMS witness signer.
+pub const DEFAULT_KMS_REQUEST_TIMEOUT: Duration = Duration::from_secs(5);
+
+const POSTGRES_SCHEMES: [&str; 2] = ["postgres://", "postgresql://"];
 
 /// Supported operational role profiles for a running `selo-node` daemon (`Answer (i)`).
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -130,29 +151,11 @@ pub enum NetworkMode {
     Client,
 }
 
-/// Storage backend location selected via `--store` / `--data-dir` / `SELO_DATA_DIR`.
-///
-/// The V0.1a CLI daemon supports `Durability::SyncAll` Fjall (`fjall://<path>` or a local
-/// directory path) so every meshed node runs full live `MeshDirectory` persistence, startup
-/// BADA revocation reconciliation, and role-selective hosting (`F1`, `H2`).
-#[derive(Clone, Debug, Eq, PartialEq)]
-pub enum StoreTarget {
-    /// Local `Durability::SyncAll` Fjall directory (`fjall://<path>` or plain `<path>`).
-    Fjall(PathBuf),
-}
-
 /// Signer key material location selected via `--signer` / `--signer-seed-file`.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum SignerSource {
     /// 32-byte raw or 64-char hex seed file for a non-transferable `Ed25519N` infra key.
     SeedFile(PathBuf),
-}
-
-/// Named witness endpoint entry (`<infra_aid>`) queried by the quorum resolver.
-#[derive(Clone, Debug, Eq, PartialEq)]
-pub struct WitnessPeerRef {
-    /// Non-transferable infrastructure AID of the witness node.
-    pub witness_aid: InfraNodeAid,
 }
 
 /// Parsed CLI invocation action.
@@ -171,8 +174,12 @@ pub struct DaemonCliConfig {
     pub profile: NodeRoleProfile,
     /// Durable storage backend target.
     pub store: StoreTarget,
+    /// What to do about the schema of a PostgreSQL store before serving.
+    pub migration: MigrationMode,
     /// Non-transferable node identity signer source.
     pub signer: SignerSource,
+    /// Where the key this node signs witness receipts with is held.
+    pub witness_signer: WitnessSignerTarget,
     /// Mesh network layout mode.
     pub network_mode: NetworkMode,
     /// Loopback/network listen addresses (`host:port`).
@@ -189,8 +196,11 @@ pub struct DaemonCliConfig {
     pub trusted_roots_file: PathBuf,
     /// Optional path to file carrying host-signed delegation grants for outbound calls.
     pub grants_file: Option<PathBuf>,
-    /// Witness pool members queried by this node's quorum resolver.
-    pub witnesses: Vec<WitnessPeerRef>,
+    /// Witness pool members queried by this node's quorum resolver, each bound to the mesh
+    /// node it is reached at.
+    pub witnesses: WitnessBindings,
+    /// Gateways that may deliver mail from senders outside the mesh.
+    pub gateway_aids: BTreeSet<InfraNodeAid>,
     /// Witness admission policy (`designated-only` by default).
     pub admission: WitnessAdmissionPolicy,
     /// Deployment identifier.
@@ -209,10 +219,14 @@ pub struct DaemonCliConfig {
     pub directory_refresh: Duration,
     /// Maximum age of a cached directory entry before `KeyLookupError::Stale` (`R2-H2`).
     pub directory_max_age: Duration,
+    /// Longest time to open one mesh connection.
+    pub open_timeout: Duration,
+    /// Collector the node exports its telemetry to, if any.
+    pub otlp_endpoint: Option<String>,
 }
 
 /// Failure validating `selo-node` CLI arguments and domain constraints.
-#[derive(Clone, Debug, Eq, PartialEq, thiserror::Error)]
+#[derive(Debug, thiserror::Error)]
 pub enum CliError {
     /// `clap` argument parsing failed (unknown flag, missing required option, bad value).
     #[error("{0}")]
@@ -230,16 +244,56 @@ pub enum CliError {
     #[error("missing required option: {0}")]
     MissingRequired(&'static str),
     /// Invalid `--store` URI scheme.
-    #[error("unsupported --store target `{0}` (expected fjall://<path> or a local path)")]
+    #[error(
+        "unsupported --store target `{0}` (expected fjall://<path>, a local path, or \
+         postgres://...)"
+    )]
     UnsupportedStore(String),
     /// Invalid `--signer` URI scheme.
     #[error(
-        "unsupported --signer source `{0}` (expected seed-file://<path> or --signer-seed-file)"
+        "unsupported --signer source `{0}` (expected software, seed-file://<path>, \
+         uds-kms://<socket>?key_label=<label>, or gcp-kms://<key version>)"
     )]
     UnsupportedSigner(String),
-    /// Invalid witness AID in `--witnesses`.
-    #[error("invalid witness AID `{0}`")]
-    InvalidWitnessAid(String),
+    /// A `--signer` URI of a known scheme is malformed.
+    #[error("invalid --signer: {0}")]
+    InvalidSigner(#[source] SignerUriError),
+    /// `--expected-witness-aid` names no witness.
+    #[error("invalid --expected-witness-aid: {0}")]
+    InvalidExpectedWitness(#[source] ExpectedWitnessError),
+    /// An entry of `--gateway-aids` names no mesh node.
+    #[error("invalid --gateway-aids entry `{entry}`: {source}")]
+    InvalidGatewayAid {
+        /// The entry.
+        entry: String,
+        /// Why no mesh node is addressed by it.
+        #[source]
+        source: MeshAidError,
+    },
+    /// `--otlp-endpoint` is not an `http` or `https` URL naming a host.
+    #[error("invalid --otlp-endpoint: {0}")]
+    InvalidOtlpEndpoint(#[source] EndpointUrlError),
+    /// A schema migration is asked of a store that is not PostgreSQL.
+    #[error("--migrate-on-start and --migrate-only need a postgres:// --store")]
+    MigrationWithoutPostgres,
+    /// An entry of `--witnesses` is neither `<aid>` nor `<transport_aid>=<witness_aid>`.
+    #[error("invalid --witnesses entry `{entry}`: {source}")]
+    InvalidWitnessPeer {
+        /// The entry.
+        entry: String,
+        /// Why it does not name a witness and its mesh node.
+        #[source]
+        source: WitnessEntryError,
+    },
+    /// Two entries of `--witnesses` name the same mesh node or the same witness.
+    #[error("conflicting --witnesses entries: {0}")]
+    ConflictingWitnessPeers(#[source] WitnessBindingError),
+    /// The option is known, and this build does not serve it.
+    #[error("this build of selo-node does not serve {option}")]
+    UnservedOption {
+        /// The option.
+        option: &'static str,
+    },
     /// Contradictory network / role / endpoint combination.
     #[error("invalid network configuration: {0}")]
     InvalidNetworkTopology(&'static str),
@@ -257,6 +311,7 @@ pub fn build_cli_command() -> Command {
         .args(core_role_and_storage_args())
         .args(network_and_tls_args())
         .args(mesh_policy_args())
+        .args(custody_and_export_args())
 }
 
 fn core_role_and_storage_args() -> [Arg; 7] {
@@ -269,7 +324,7 @@ fn core_role_and_storage_args() -> [Arg; 7] {
         Arg::new("store")
             .long("store")
             .env("SELO_STORE")
-            .help("Storage target URI (fjall://<path> or local path)"),
+            .help("Storage target URI (fjall://<path>, local path, or postgres://...)"),
         Arg::new("data_dir")
             .long("data-dir")
             .env("SELO_DATA_DIR")
@@ -278,7 +333,7 @@ fn core_role_and_storage_args() -> [Arg; 7] {
         Arg::new("signer")
             .long("signer")
             .env("SELO_SIGNER")
-            .help("Signer URI (seed-file://<path>)"),
+            .help("Witness signer (software | seed-file://<path> | uds-kms://<socket>?key_label=<label> | gcp-kms://<key version>[?endpoint=<url>])"),
         Arg::new("signer_seed_file")
             .long("signer-seed-file")
             .env("SELO_SIGNER_SEED_FILE")
@@ -402,6 +457,44 @@ fn mesh_policy_args() -> [Arg; 9] {
     ]
 }
 
+fn custody_and_export_args() -> [Arg; 7] {
+    [
+        Arg::new("migrate_on_start")
+            .long("migrate-on-start")
+            .action(ArgAction::SetTrue)
+            .conflicts_with("migrate_only")
+            .help("Bring the PostgreSQL schema up to date, then serve"),
+        Arg::new("migrate_only")
+            .long("migrate-only")
+            .action(ArgAction::SetTrue)
+            .help("Bring the PostgreSQL schema up to date, then exit"),
+        Arg::new("expected_witness_aid")
+            .long("expected-witness-aid")
+            .env("SELO_EXPECTED_WITNESS_AID")
+            .help("Witness InfraNodeAid a KMS signer's key must be the key of"),
+        Arg::new("kms_request_timeout_ms")
+            .long("kms-request-timeout-ms")
+            .env("SELO_KMS_REQUEST_TIMEOUT_MS")
+            .value_parser(value_parser!(NonZeroU64))
+            .help("Longest wait for one answer of a KMS signer, in milliseconds"),
+        Arg::new("gateway_aids")
+            .long("gateway-aids")
+            .env("SELO_GATEWAY_AIDS")
+            .action(ArgAction::Append)
+            .value_delimiter(',')
+            .help("Repeatable gateway InfraNodeAid allowed to deliver external mail"),
+        Arg::new("open_timeout_ms")
+            .long("open-timeout-ms")
+            .env("SELO_OPEN_TIMEOUT_MS")
+            .value_parser(value_parser!(u64).range(100..=600_000))
+            .help("Longest time to open one mesh connection, in milliseconds"),
+        Arg::new("otlp_endpoint")
+            .long("otlp-endpoint")
+            .env("SELO_OTLP_ENDPOINT")
+            .help("Base URL of the OTLP/HTTP collector telemetry is exported to"),
+    ]
+}
+
 /// Parse an argument slice (including `argv[0]`) through `clap` into a validated [`CliAction`].
 ///
 /// # Errors
@@ -431,16 +524,14 @@ pub fn action_from_matches(matches: &ArgMatches) -> Result<CliAction, CliError> 
         matches.get_one::<String>("store").cloned(),
         matches.get_one::<PathBuf>("data_dir").cloned(),
     )?;
-    let signer = resolve_signer(
-        matches.get_one::<String>("signer").cloned(),
-        matches.get_one::<PathBuf>("signer_seed_file").cloned(),
-    )?;
+    let (signer, witness_signer) = resolve_signers(matches)?;
     let network_mode = resolve_network_mode(matches.get_one::<String>("network"), profile);
     let listen = collect_endpoints(matches, "listen");
     let connect = collect_endpoints(matches, "connect");
     validate_topology(profile, network_mode, &listen, &connect)?;
 
-    let config = build_config_from_matches(
+    let migration = resolve_migration(matches, &store)?;
+    let mut config = build_config_from_matches(
         matches,
         profile,
         store,
@@ -449,6 +540,15 @@ pub fn action_from_matches(matches: &ArgMatches) -> Result<CliAction, CliError> 
         listen,
         connect,
     )?;
+    config.migration = migration;
+    config.witness_signer = witness_signer;
+    config.gateway_aids = parse_gateway_aids(&collect_strings(matches, "gateway_aids"))?;
+    config.otlp_endpoint = resolve_otlp_endpoint(matches)?;
+    config.open_timeout = matches
+        .get_one::<u64>("open_timeout_ms")
+        .map_or(DEFAULT_OPEN_TIMEOUT, |millis| {
+            Duration::from_millis(*millis)
+        });
     Ok(if matches.get_flag("check_config") {
         CliAction::CheckConfig(Box::new(config))
     } else {
@@ -469,7 +569,7 @@ fn build_config_from_matches(
     let tls_key = required_path(matches, "tls_key", "--tls-key")?;
     let tls_ca = required_path(matches, "tls_ca", "--tls-ca")?;
     let trusted_roots_file = required_path(matches, "trusted_roots_file", "--trusted-roots-file")?;
-    let witnesses = parse_witness_refs(collect_strings(matches, "witnesses"))?;
+    let witnesses = parse_witness_bindings(&collect_strings(matches, "witnesses"))?;
     if matches!(profile, NodeRoleProfile::ServiceHub { .. }) && witnesses.is_empty() {
         return Err(CliError::MissingWitnessPool(profile.label()));
     }
@@ -502,9 +602,15 @@ fn build_config_from_matches(
         .copied()
         .unwrap_or(NonZeroU64::new(DEFAULT_DIRECTORY_MAX_AGE_SECS).unwrap_or(NonZeroU64::MIN));
 
+    let SignerSource::SeedFile(seed_file) = &signer;
+    let witness_signer = WitnessSignerTarget::Software {
+        seed_file: seed_file.clone(),
+    };
     Ok(DaemonCliConfig {
         profile,
         store,
+        migration: MigrationMode::default(),
+        witness_signer,
         signer,
         network_mode,
         listen,
@@ -515,6 +621,7 @@ fn build_config_from_matches(
         trusted_roots_file,
         grants_file: matches.get_one::<PathBuf>("grants_file").cloned(),
         witnesses,
+        gateway_aids: BTreeSet::new(),
         admission,
         deployment,
         tenant,
@@ -524,6 +631,8 @@ fn build_config_from_matches(
         ready_file: matches.get_one::<PathBuf>("ready_file").cloned(),
         directory_refresh: Duration::from_secs(refresh_secs.get()),
         directory_max_age: Duration::from_secs(max_age_secs.get()),
+        open_timeout: DEFAULT_OPEN_TIMEOUT,
+        otlp_endpoint: None,
     })
 }
 
@@ -576,48 +685,101 @@ fn resolve_store(
     store_uri: Option<String>,
     data_dir: Option<PathBuf>,
 ) -> Result<StoreTarget, CliError> {
-    if let Some(uri) = store_uri {
-        if let Some(path) = uri.strip_prefix("fjall://") {
-            if path.is_empty() {
-                return Err(CliError::UnsupportedStore(String::from("fjall://")));
-            }
-            return Ok(StoreTarget::Fjall(PathBuf::from(path)));
+    let Some(uri) = store_uri else {
+        return Ok(StoreTarget::Fjall(
+            data_dir.unwrap_or_else(|| PathBuf::from("./selo-data")),
+        ));
+    };
+    if let Some(path) = uri.strip_prefix("fjall://") {
+        if path.is_empty() {
+            return Err(CliError::UnsupportedStore(String::from("fjall://")));
         }
-        if uri.starts_with("postgres://") || uri.starts_with("postgresql://") {
-            let scheme = uri.split_once("://").map_or("postgres", |(s, _)| s);
-            return Err(CliError::UnsupportedStore(format!(
-                "{scheme}://<redacted> (selo-node CLI daemon currently requires fjall://<path>; \
-                 PostgreSQL storage is available via the selo-node library API pending V0.1b \
-                 Postgres MeshDirectoryStore)"
-            )));
-        }
-        if uri.contains("://") {
-            return Err(CliError::UnsupportedStore(redact_uri_scheme(&uri)));
-        }
-        return Ok(StoreTarget::Fjall(PathBuf::from(uri)));
+        return Ok(StoreTarget::Fjall(PathBuf::from(path)));
     }
-    Ok(StoreTarget::Fjall(
-        data_dir.unwrap_or_else(|| PathBuf::from("./selo-data")),
-    ))
+    if let Some(scheme) = POSTGRES_SCHEMES
+        .into_iter()
+        .find(|scheme| uri.starts_with(scheme))
+    {
+        if uri.len() == scheme.len() {
+            return Err(CliError::UnsupportedStore(scheme.to_owned()));
+        }
+        return Ok(StoreTarget::Postgres {
+            url: PostgresUrl::new(SecretString::from(uri)),
+        });
+    }
+    if uri.is_empty() || uri.contains("://") {
+        return Err(CliError::UnsupportedStore(redact_uri_scheme(&uri)));
+    }
+    Ok(StoreTarget::Fjall(PathBuf::from(uri)))
 }
 
-fn resolve_signer(
-    signer_uri: Option<String>,
-    seed_file: Option<PathBuf>,
-) -> Result<SignerSource, CliError> {
-    if let Some(path) = seed_file {
-        return Ok(SignerSource::SeedFile(path));
-    }
-    let Some(uri) = signer_uri else {
-        return Err(CliError::MissingRequired("--signer-seed-file"));
+/// The node's mesh identity seed file, and where its witness signing key is held.
+fn resolve_signers(matches: &ArgMatches) -> Result<(SignerSource, WitnessSignerTarget), CliError> {
+    let uri = matches.get_one::<String>("signer").map(String::as_str);
+    let choice = SignerChoice {
+        uri,
+        seed_file: matches
+            .get_one::<PathBuf>("signer_seed_file")
+            .map(PathBuf::as_path),
+        expected_witness: matches
+            .get_one::<String>("expected_witness_aid")
+            .map(String::as_str),
+        request_timeout: matches
+            .get_one::<NonZeroU64>("kms_request_timeout_ms")
+            .map_or(DEFAULT_KMS_REQUEST_TIMEOUT, |millis| {
+                Duration::from_millis(millis.get())
+            }),
     };
-    if let Some(path) = uri.strip_prefix("seed-file://") {
-        if path.is_empty() {
-            return Err(CliError::UnsupportedSigner(String::from("seed-file://")));
-        }
-        return Ok(SignerSource::SeedFile(PathBuf::from(path)));
+    let ResolvedSigner { seed_file, witness } =
+        choice.resolve().map_err(|refusal| match refusal {
+            SignerChoiceError::Missing(option) => CliError::MissingRequired(option),
+            SignerChoiceError::UnknownScheme => {
+                CliError::UnsupportedSigner(redact_uri_scheme(uri.unwrap_or_default()))
+            }
+            SignerChoiceError::Uri(source) => CliError::InvalidSigner(source),
+            SignerChoiceError::ExpectedWitness(source) => CliError::InvalidExpectedWitness(source),
+        })?;
+    Ok((SignerSource::SeedFile(seed_file), witness))
+}
+
+/// What to do about the store's schema; only a PostgreSQL store has one to migrate.
+fn resolve_migration(matches: &ArgMatches, store: &StoreTarget) -> Result<MigrationMode, CliError> {
+    let migration = if matches.get_flag("migrate_only") {
+        MigrationMode::MigrateThenExit
+    } else if matches.get_flag("migrate_on_start") {
+        MigrationMode::MigrateThenServe
+    } else {
+        MigrationMode::ValidateOnly
+    };
+    match (migration, store) {
+        (MigrationMode::ValidateOnly, _) | (_, StoreTarget::Postgres { .. }) => Ok(migration),
+        (_, StoreTarget::Fjall(_)) => Err(CliError::MigrationWithoutPostgres),
     }
-    Err(CliError::UnsupportedSigner(redact_uri_scheme(&uri)))
+}
+
+fn resolve_otlp_endpoint(matches: &ArgMatches) -> Result<Option<String>, CliError> {
+    matches
+        .get_one::<String>("otlp_endpoint")
+        .map(|endpoint| {
+            endpoint_base_url(endpoint)
+                .map(|_base| endpoint.clone())
+                .map_err(CliError::InvalidOtlpEndpoint)
+        })
+        .transpose()
+}
+
+fn parse_gateway_aids(entries: &[String]) -> Result<BTreeSet<InfraNodeAid>, CliError> {
+    entries
+        .iter()
+        .map(|entry| entry.trim())
+        .filter(|entry| !entry.is_empty())
+        .map(|entry| {
+            parse_gateway_aid(entry).map_err(|source| CliError::InvalidGatewayAid {
+                entry: entry.to_owned(),
+                source,
+            })
+        })
+        .collect()
 }
 
 fn validate_topology(
@@ -650,23 +812,22 @@ fn validate_topology(
     }
 }
 
-fn parse_witness_refs(raw: Vec<String>) -> Result<Vec<WitnessPeerRef>, CliError> {
-    let mut witnesses = Vec::new();
-    for item in raw {
-        let trimmed = item.trim();
-        if trimmed.is_empty() {
-            continue;
-        }
-        let witness_aid = InfraNodeAid::parse(trimmed)
-            .map_err(|_malformed| CliError::InvalidWitnessAid(trimmed.to_owned()))?;
-        if !witnesses
-            .iter()
-            .any(|existing: &WitnessPeerRef| existing.witness_aid == witness_aid)
-        {
-            witnesses.push(WitnessPeerRef { witness_aid });
-        }
-    }
-    Ok(witnesses)
+/// The witnesses `entries` name, each bound to the mesh node it is reached at.
+///
+/// Each witness must have a key witnesses sign receipts with.
+fn parse_witness_bindings(entries: &[String]) -> Result<WitnessBindings, CliError> {
+    let peers = entries
+        .iter()
+        .map(|entry| entry.trim())
+        .filter(|entry| !entry.is_empty())
+        .map(|entry| {
+            parse_witness_entry(entry).map_err(|source| CliError::InvalidWitnessPeer {
+                entry: entry.to_owned(),
+                source,
+            })
+        })
+        .collect::<Result<Vec<_>, _>>()?;
+    WitnessBindings::try_from_peers(peers).map_err(CliError::ConflictingWitnessPeers)
 }
 
 #[cfg(test)]
@@ -746,36 +907,89 @@ mod tests {
     }
 
     #[test]
-    fn postgres_uri_fails_closed_in_cli_daemon() {
-        let err = parse_cli_from([
-            "selo-node",
-            "--role",
-            "witness",
-            "--store",
-            "postgres://selo:pass@localhost/selo",
-            "--signer-seed-file",
-            "/tmp/seed",
-            "--connect",
-            "127.0.0.1:7447",
-            "--tls-cert",
-            "/tmp/c",
-            "--tls-key",
-            "/tmp/k",
-            "--tls-ca",
-            "/tmp/ca",
-            "--trusted-roots-file",
-            "/tmp/roots",
-            "--check-config",
-        ]);
-        assert!(matches!(err, Err(CliError::UnsupportedStore(_))));
-        if let Err(err) = err {
-            let rendered = err.to_string();
+    fn postgres_uri_fails_closed_in_cli_daemon() -> Result<(), Box<dyn Error>> {
+        for raw_url in [
+            "postgres://selo:pass@localhost:5432/selo",
+            "postgresql://selo:pass@localhost:5432/selo?sslmode=require",
+        ] {
+            let action = parse_cli_from([
+                "selo-node",
+                "--role",
+                "witness",
+                "--store",
+                raw_url,
+                "--signer-seed-file",
+                "/tmp/seed",
+                "--connect",
+                "127.0.0.1:7447",
+                "--tls-cert",
+                "/tmp/c",
+                "--tls-key",
+                "/tmp/k",
+                "--tls-ca",
+                "/tmp/ca",
+                "--trusted-roots-file",
+                "/tmp/roots",
+                "--check-config",
+            ])?;
+            let CliAction::CheckConfig(cfg) = action else {
+                return Err("expected CheckConfig".into());
+            };
+            let StoreTarget::Postgres { ref url } = cfg.store else {
+                return Err(format!("expected StoreTarget::Postgres, got {:?}", cfg.store).into());
+            };
+            assert_eq!(url.expose(), raw_url);
+            let debug_store = format!("{:?}", cfg.store);
+            let debug_url = format!("{url:?}");
             assert!(
-                !rendered.contains("pass") && !rendered.contains("localhost"),
-                "error output must redact Postgres credentials/host: {rendered}"
+                !debug_store.contains("pass")
+                    && !debug_store.contains("localhost")
+                    && !debug_url.contains("pass")
+                    && !debug_url.contains("localhost"),
+                "Debug formatting must redact Postgres credentials and host: {debug_store} / {debug_url}"
             );
-            assert!(rendered.contains("postgres://<redacted>"));
         }
+
+        for bad_store in [
+            "mysql://selo:pass@localhost/selo",
+            "postgres://",
+            "postgresql://",
+            "fjall://",
+            "",
+        ] {
+            let err = parse_cli_from([
+                "selo-node",
+                "--role",
+                "witness",
+                "--store",
+                bad_store,
+                "--signer-seed-file",
+                "/tmp/seed",
+                "--connect",
+                "127.0.0.1:7447",
+                "--tls-cert",
+                "/tmp/c",
+                "--tls-key",
+                "/tmp/k",
+                "--tls-ca",
+                "/tmp/ca",
+                "--trusted-roots-file",
+                "/tmp/roots",
+                "--check-config",
+            ]);
+            assert!(
+                matches!(err, Err(CliError::UnsupportedStore(_))),
+                "expected UnsupportedStore for `{bad_store}`, got {err:?}"
+            );
+            if let Err(err) = err {
+                let rendered = err.to_string();
+                assert!(
+                    !rendered.contains("pass") && !rendered.contains("localhost"),
+                    "error Display output must redact credentials/host: {rendered}"
+                );
+            }
+        }
+        Ok(())
     }
 
     #[test]

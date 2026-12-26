@@ -15,8 +15,10 @@ mod settlement;
 use std::path::Path;
 
 use fjall::{KeyspaceCreateOptions, SingleWriterTxDatabase, SingleWriterTxKeyspace};
-use selo_actors::{CborFault, EscrowLimits, MailboxQuotaPolicy, MailboxUsageUndercounted};
-use selo_bombay::MailboxBatchError;
+use selo_actors::{
+    CborFault, EscrowLimits, MailboxQuotaPolicy, MailboxUsageUndercounted, OAuthGrantLimits,
+};
+use selo_bombay::{MailboxBatchError, MeshAidError};
 use tokio::task::{JoinError, spawn_blocking};
 
 pub(crate) use self::record::{
@@ -26,6 +28,7 @@ pub(crate) use self::settlement::{
     WriteHalt, commit, durable_write, refused_before_writing, settle_read, settle_write,
 };
 use crate::fjall_escrow::FjallEscrowStore;
+use crate::fjall_oauth_grants::FjallOAuthGrantStore;
 use crate::fjall_receipts::FjallReceiptStore;
 use crate::fjall_relay::FjallRelayQueue;
 use crate::mesh_directory::FjallMeshDirectoryStore;
@@ -42,6 +45,9 @@ const RELAY: &str = "relay";
 /// The keyspace of a node's verified mesh key directory and terminal device revocations.
 const MESH_DIRECTORY: &str = "mesh_directory";
 
+/// The keyspace of a hub's short-lived authorization records.
+const OAUTH_GRANTS: &str = "oauth_grants";
+
 /// Why a side table did not answer.
 #[derive(Debug, thiserror::Error)]
 pub enum SideTableFault {
@@ -51,9 +57,21 @@ pub enum SideTableFault {
     /// The task that ran the operation off the actor's thread did not finish.
     #[error("the blocking task that ran the operation did not finish")]
     Abandoned(#[from] JoinError),
+    /// A count of records does not fit the integer it is answered as.
+    #[error("a count of records overflowed")]
+    CountOverflow,
+    /// A key of an index does not read as the keys that index keeps.
+    #[error("a key of an index does not read")]
+    IndexKey,
     /// A stored record does not read as the record its table keeps.
     #[error("a stored record does not read")]
     Record(#[source] CborFault),
+    /// A device revocation is kept under the key of another device.
+    #[error("a device revocation is kept under the key of another device")]
+    MisfiledRevocation,
+    /// A revoked device is one no mesh principal can name.
+    #[error("a revoked device is one no mesh principal can name")]
+    RevokedDevice(#[source] MeshAidError),
     /// The envelopes a mailbox queues are not a batch a relay may send.
     #[error("the queued envelopes are not a batch a relay may send")]
     Batch(#[source] MailboxBatchError),
@@ -82,6 +100,7 @@ pub struct SideTables {
     escrow: SingleWriterTxKeyspace,
     relay: SingleWriterTxKeyspace,
     mesh_directory: SingleWriterTxKeyspace,
+    oauth_grants: SingleWriterTxKeyspace,
 }
 
 impl SideTables {
@@ -100,12 +119,14 @@ impl SideTables {
         let escrow = database.keyspace(ESCROW, KeyspaceCreateOptions::default)?;
         let relay = database.keyspace(RELAY, KeyspaceCreateOptions::default)?;
         let mesh_directory = database.keyspace(MESH_DIRECTORY, KeyspaceCreateOptions::default)?;
+        let oauth_grants = database.keyspace(OAUTH_GRANTS, KeyspaceCreateOptions::default)?;
         Ok(Self {
             database,
             receipts,
             escrow,
             relay,
             mesh_directory,
+            oauth_grants,
         })
     }
 
@@ -131,5 +152,11 @@ impl SideTables {
     #[must_use]
     pub fn mesh_directory(&self) -> FjallMeshDirectoryStore {
         FjallMeshDirectoryStore::new(self.database.clone(), self.mesh_directory.clone())
+    }
+
+    /// The hub's short-lived authorization records, bounded by `limits`.
+    #[must_use]
+    pub fn oauth_grants(&self, limits: OAuthGrantLimits) -> FjallOAuthGrantStore {
+        FjallOAuthGrantStore::new(self.database.clone(), self.oauth_grants.clone(), limits)
     }
 }

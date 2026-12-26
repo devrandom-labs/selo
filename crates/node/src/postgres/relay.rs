@@ -5,18 +5,18 @@
 //! idempotent `envelope_said` deduplication.
 
 use std::collections::BTreeMap;
-use std::future::{Future, ready};
 use std::num::NonZeroU64;
 
 use bombay::actors::external::{Outcome, Service};
 use mnesis_store::SerdeFormat;
 use selo_actors::{
-    AckEnvelopes, Cbor, EnqueueEnvelope, EnqueueExternalEnvelope, FetchEnvelopes,
-    MailboxQuotaPolicy, MailboxSenderClass, RelayEnqueueRefusal, SliceUsage, StoreFault,
+    AckEnvelopes, Cbor, EnqueueEnvelope, EnqueueExternalEnvelope, EvictExpiredExternalReplays,
+    FetchEnvelopes, MailboxQuotaPolicy, MailboxSenderClass, RelayEnqueueRefusal, SliceUsage,
+    StoreFault,
 };
 use selo_bombay::{
-    EnqueueDisposition, MAX_FRAME_BATCH_BYTES, MailboxBatch, MailboxCursor, MailboxSeq,
-    RelayAckReceipt, RelayEnqueueReceipt, RelayQueuedItem,
+    EnqueueDisposition, MAX_FRAME_BATCH_BYTES, MailboxBatch, MailboxCursor, MailboxEnqueue,
+    MailboxSeq, RelayAckReceipt, RelayEnqueueReceipt, RelayQueuedItem,
 };
 use sqlx::{PgPool, Postgres, Transaction};
 
@@ -103,6 +103,13 @@ struct MailboxRow {
     owner_bytes: i64,
     trusted_bytes: i64,
     open_bytes: i64,
+}
+
+#[derive(sqlx::FromRow)]
+struct ReplayRow {
+    first_envelope_said: String,
+    first_seq_be: Vec<u8>,
+    expires_at_be: Vec<u8>,
 }
 
 #[derive(sqlx::FromRow)]
@@ -314,18 +321,133 @@ impl PostgresRelayQueue {
         &self,
         enqueue: &EnqueueEnvelope,
     ) -> Result<RelayEnqueueReceipt, PgWriteHalt<RelayEnqueueRefusal>> {
-        let envelope = &enqueue.envelope;
-        let recipient = envelope.recipient_node.to_qb64();
-        let envelope_said = envelope.envelope_said.to_qb64();
-        let sender_aid = envelope.sender_aid.to_qb64();
-        let class_code = encode_sender_class(enqueue.sender_class);
-
+        let recipient = enqueue.envelope.recipient_node.to_qb64();
         let mut tx = begin_read_committed(&self.pool)
             .await
             .map_err(pg_refused_before_commit)?;
         let mailbox = lock_mailbox(&mut tx, &recipient)
             .await
             .map_err(pg_refused_before_commit)?;
+        let receipt = self
+            .append(&mut tx, mailbox, &enqueue.envelope, enqueue.sender_class)
+            .await?;
+        if receipt.disposition == EnqueueDisposition::Enqueued {
+            commit_durable(tx).await?;
+        }
+        Ok(receipt)
+    }
+
+    /// Queue an envelope proven by a signed `exn`, unless the `exn` was used before.
+    ///
+    /// The lock on the recipient's mailbox row serializes every enqueue towards it, so two
+    /// envelopes carrying one `exn` never both pass the check. The `exn` is remembered in the
+    /// transaction that queues its envelope, and outlives it.
+    async fn enqueue_external(
+        &self,
+        enqueue: &EnqueueExternalEnvelope,
+    ) -> Result<RelayEnqueueReceipt, PgWriteHalt<RelayEnqueueRefusal>> {
+        let envelope = &enqueue.envelope;
+        let recipient = envelope.recipient_node.to_qb64();
+        let exn_said = enqueue.exn_said.to_qb64();
+        let mut tx = begin_read_committed(&self.pool)
+            .await
+            .map_err(pg_refused_before_commit)?;
+        let mailbox = lock_mailbox(&mut tx, &recipient)
+            .await
+            .map_err(pg_refused_before_commit)?;
+        let remembered: Option<ReplayRow> = sqlx::query_as(
+            "SELECT first_envelope_said, first_seq_be, expires_at_be \
+             FROM selo.relay_external_replays WHERE recipient = $1 AND exn_said = $2",
+        )
+        .bind(&recipient)
+        .bind(&exn_said)
+        .fetch_optional(&mut *tx)
+        .await
+        .map_err(|err| pg_refused_before_commit(PostgresSideTableFault::Sqlx(err)))?;
+        if let Some(used) = remembered {
+            let expires_at_unix_s =
+                parse_u64_be(&used.expires_at_be).map_err(pg_refused_before_commit)?;
+            if expires_at_unix_s > enqueue.evaluated_at_unix_s {
+                return if used.first_envelope_said == envelope.envelope_said.to_qb64() {
+                    Ok(RelayEnqueueReceipt {
+                        seq: parse_mailbox_seq(&used.first_seq_be)
+                            .map_err(pg_refused_before_commit)?,
+                        disposition: EnqueueDisposition::Deduplicated,
+                    })
+                } else {
+                    Err(PgWriteHalt::Refused(
+                        RelayEnqueueRefusal::ReplayedExternalExn {
+                            exn_said: enqueue.exn_said.clone(),
+                        },
+                    ))
+                };
+            }
+        }
+        let receipt = self
+            .append(
+                &mut tx,
+                mailbox,
+                envelope,
+                MailboxSenderClass::from(enqueue.sender_class),
+            )
+            .await?;
+        if receipt.disposition == EnqueueDisposition::Deduplicated {
+            return Ok(receipt);
+        }
+        sqlx::query(
+            "INSERT INTO selo.relay_external_replays \
+                 (recipient, exn_said, first_envelope_said, first_seq_be, expires_at_be) \
+             VALUES ($1, $2, $3, $4, $5) \
+             ON CONFLICT (recipient, exn_said) DO UPDATE SET \
+                 first_envelope_said = EXCLUDED.first_envelope_said, \
+                 first_seq_be = EXCLUDED.first_seq_be, \
+                 expires_at_be = EXCLUDED.expires_at_be",
+        )
+        .bind(&recipient)
+        .bind(&exn_said)
+        .bind(envelope.envelope_said.to_qb64())
+        .bind(u64_be(receipt.seq.value()).as_slice())
+        .bind(u64_be(enqueue.replay_expires_at_unix_s).as_slice())
+        .execute(&mut *tx)
+        .await
+        .map_err(|err| pg_refused_before_commit(PostgresSideTableFault::Sqlx(err)))?;
+        commit_durable(tx).await?;
+        Ok(receipt)
+    }
+
+    /// Forget every `exn` that may be forgotten at `evaluated_at_unix_s`, answering how many.
+    async fn evict_external_replays(
+        &self,
+        evict: &EvictExpiredExternalReplays,
+    ) -> Result<u64, PgWriteHalt<StoreFault>> {
+        let mut tx = begin_read_committed(&self.pool)
+            .await
+            .map_err(pg_refused_before_commit)?;
+        let gone = sqlx::query("DELETE FROM selo.relay_external_replays WHERE expires_at_be <= $1")
+            .bind(u64_be(evict.evaluated_at_unix_s).as_slice())
+            .execute(&mut *tx)
+            .await
+            .map_err(|err| pg_refused_before_commit(PostgresSideTableFault::Sqlx(err)))?
+            .rows_affected();
+        if gone > 0 {
+            commit_durable(tx).await?;
+        }
+        Ok(gone)
+    }
+
+    /// Queue `envelope` in `tx` as sent by a sender of `class`, unless its mailbox already
+    /// queues it. `mailbox` is what the locked mailbox counts. Nothing is committed.
+    async fn append(
+        &self,
+        tx: &mut Transaction<'_, Postgres>,
+        mailbox: MailboxCounts,
+        envelope: &MailboxEnqueue,
+        sender_class: MailboxSenderClass,
+    ) -> Result<RelayEnqueueReceipt, PgWriteHalt<RelayEnqueueRefusal>> {
+        let recipient = envelope.recipient_node.to_qb64();
+        let envelope_said = envelope.envelope_said.to_qb64();
+        let sender_aid = envelope.sender_aid.to_qb64();
+        let class_code = encode_sender_class(sender_class);
 
         let existing_seq: Option<Vec<u8>> = sqlx::query_scalar(
             "SELECT seq_be FROM selo.relay_envelopes \
@@ -333,7 +455,7 @@ impl PostgresRelayQueue {
         )
         .bind(&recipient)
         .bind(&envelope_said)
-        .fetch_optional(&mut *tx)
+        .fetch_optional(&mut **tx)
         .await
         .map_err(|err| pg_refused_before_commit(PostgresSideTableFault::Sqlx(err)))?;
         if let Some(seq_bytes) = existing_seq {
@@ -344,17 +466,17 @@ impl PostgresRelayQueue {
             });
         }
 
-        let sender_bytes = read_sender_held(&mut tx, &recipient, class_code, &sender_aid)
+        let sender_bytes = read_sender_held(tx, &recipient, class_code, &sender_aid)
             .await
             .map_err(pg_refused_before_commit)?;
         let held = SliceUsage {
-            slice_bytes: mailbox.held(enqueue.sender_class),
+            slice_bytes: mailbox.held(sender_class),
             sender_bytes,
         };
         let sealed_len = envelope.sealed_envelope.as_bytes().len();
         let charged = self
             .policy
-            .charged(enqueue.sender_class, held, sealed_len)
+            .charged(sender_class, held, sealed_len)
             .map_err(|quota| PgWriteHalt::Refused(RelayEnqueueRefusal::OverQuota(quota)))?;
         let Some(seq) = mailbox.next else {
             return Err(PgWriteHalt::Refused(
@@ -369,7 +491,7 @@ impl PostgresRelayQueue {
             .map_err(pg_refused_before_commit)?;
         let updated_counts = MailboxCounts {
             next: seq.next(),
-            ..mailbox.holding(enqueue.sender_class, charged.slice_bytes)
+            ..mailbox.holding(sender_class, charged.slice_bytes)
         };
         let write = PendingEnqueueWrite {
             recipient: &recipient,
@@ -382,11 +504,9 @@ impl PostgresRelayQueue {
             charged_sender_bytes: charged.sender_bytes,
             updated_counts,
         };
-        persist_enqueue_write(&mut tx, &write)
+        persist_enqueue_write(tx, &write)
             .await
             .map_err(pg_refused_before_commit)?;
-
-        commit_durable(tx).await?;
         Ok(RelayEnqueueReceipt {
             seq,
             disposition: EnqueueDisposition::Enqueued,
@@ -508,21 +628,18 @@ impl Service<EnqueueEnvelope, StoreFault> for PostgresRelayQueue {
 }
 
 impl Service<EnqueueExternalEnvelope, StoreFault> for PostgresRelayQueue {
-    type Runner = ();
+    type Runner = Self;
 
-    fn prepare(&mut self) {}
+    fn prepare(&mut self) -> Self {
+        self.clone()
+    }
 
-    /// This backend does not remember signed messages yet, so it queues no envelope on the
-    /// strength of one: without that memory the same message could deliver any number. It
-    /// refuses every one without touching the database.
-    fn run(
-        (): (),
-        operation: EnqueueExternalEnvelope,
-    ) -> impl Future<Output = Outcome<EnqueueExternalEnvelope, StoreFault>> + Send + 'static {
-        ready(Outcome::Rejected {
-            operation,
-            reason: StoreFault::unserved("externally proven enqueues").into(),
-        })
+    async fn run(
+        table: Self,
+        enqueue: EnqueueExternalEnvelope,
+    ) -> Outcome<EnqueueExternalEnvelope, StoreFault> {
+        let result = table.enqueue_external(&enqueue).await;
+        settle_pg_write(enqueue, result)
     }
 }
 
@@ -549,5 +666,21 @@ impl Service<AckEnvelopes, StoreFault> for PostgresRelayQueue {
     async fn run(table: Self, ack: AckEnvelopes) -> Outcome<AckEnvelopes, StoreFault> {
         let result = table.acknowledge(&ack).await;
         settle_pg_write(ack, result)
+    }
+}
+
+impl Service<EvictExpiredExternalReplays, StoreFault> for PostgresRelayQueue {
+    type Runner = Self;
+
+    fn prepare(&mut self) -> Self {
+        self.clone()
+    }
+
+    async fn run(
+        table: Self,
+        evict: EvictExpiredExternalReplays,
+    ) -> Outcome<EvictExpiredExternalReplays, StoreFault> {
+        let result = table.evict_external_replays(&evict).await;
+        settle_pg_write(evict, result)
     }
 }

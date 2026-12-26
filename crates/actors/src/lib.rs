@@ -28,6 +28,7 @@ mod oauth_grants;
 mod receipt_store;
 mod registrar;
 mod registrar_cut;
+mod registrar_revocation;
 mod relay_queue;
 mod store_fault;
 mod store_instant;
@@ -102,10 +103,9 @@ pub use oauth_grant_store::{
 pub use oauth_grants::{
     AuthCodeRedemptionAnswer, DeviceFlowPollAnswer, OAuthGrantBackend, OAuthGrantCommand,
     OAuthGrantIngress, OAuthGrantOperation, OAuthGrantOperationKind, OAuthGrantOutcome,
-    OAuthGrantRecordAnswer, OAuthGrantSettlement, OAuthGrantSweepActions, OAuthGrantSweepActor,
-    OAuthGrantSweepCommand, OAuthGrantSweepCounters, OAuthGrantTicket, OAuthGrantWorker,
-    OAuthGrantWrite, ParConsumptionAnswer, PeriodicOAuthGrantSweeper, VleiPresentationAnswer,
-    VleiPresentationListAnswer,
+    OAuthGrantRecordAnswer, OAuthGrantSettlement, OAuthGrantSweepActor, OAuthGrantSweepCounters,
+    OAuthGrantTicket, OAuthGrantWorker, OAuthGrantWrite, ParConsumptionAnswer,
+    VleiPresentationAnswer, VleiPresentationListAnswer,
 };
 pub use receipt_store::{
     InMemoryReceiptStore, InMemoryReceiptTable, PlaceReceipt, ReadReceipt, ReadReceiptRange,
@@ -115,14 +115,15 @@ pub use receipt_store::{
 };
 pub use registrar::{
     DeviceStandingAnswer, DirectoryPublishAnswer, HandleClaimAnswer, HandleResolutionAnswer,
-    HostedDirectoryAllowlists, NoOpRevocationSink, RecordDeviceWithdrawal, RegistrarBackend,
-    RegistrarCommand, RegistrarIngress, RegistrarOperation, RegistrarOperationKind,
-    RegistrarOutcome, RegistrarSettlement, RegistrarTicket, RegistrarWorker,
-    ResolveControllerKeyState, ResolvedControllerState, TrustedSendersAnswer,
+    HostedDirectoryAllowlists, RegistrarBackend, RegistrarCommand, RegistrarIngress,
+    RegistrarOperation, RegistrarOperationKind, RegistrarOutcome, RegistrarSettlement,
+    RegistrarTicket, RegistrarWorker, ResolveControllerKeyState, ResolvedControllerState,
+    TrustedSendersAnswer,
 };
 pub use registrar_cut::{
     AnnounceRegistrarCut, NoOpCutAnnouncer, RegistrarCutAnnouncer, TopicRegistrarCutAnnouncer,
 };
+pub use registrar_revocation::{NoOpRevocationSink, RecordDeviceWithdrawal, WithdrawalEnforcement};
 pub use relay_queue::{
     AckEnvelopes, EnqueueEnvelope, EnqueueExternalEnvelope, EvictExpiredExternalReplays,
     ExternalSenderClass, FetchEnvelopes, InMemoryRelayQueue, InMemoryRelayTable,
@@ -167,8 +168,9 @@ pub use witness_query::{
 };
 pub use witness_quorum::{
     DEFAULT_MAX_CONCURRENT_VERIFICATIONS, DEFAULT_QUORUM_GRACE, DEFAULT_WITNESS_FETCH_TIMEOUT,
-    KelHistoryDecision, KelResolutionError, PersistedKelHistory, ResolvedWitnessKel,
-    WitnessPoolClient, WitnessTailStatus, default_witness_quorum, reconcile_kel_history,
+    HostedWitnessKels, KelHistoryDecision, KelResolutionError, PersistedKelHistory,
+    ResolvedWitnessKel, WitnessPoolClient, WitnessTailStatus, default_witness_quorum,
+    reconcile_kel_history,
 };
 pub use witness_receipting::{
     WitnessKelEvent, WitnessReceipting, WitnessTicket, WitnessedKelEvent, WitnessingRefusal,
@@ -176,7 +178,8 @@ pub use witness_receipting::{
 };
 pub use witness_signer::{
     CustodyWitnessSigner, DEFAULT_CLASSIC_MAX_SIGNABLE_BODY_BYTES,
-    GCP_KMS_ML_DSA_65_MAX_SIGNABLE_BODY_BYTES, ReceiptFramingFault, RemoteCustodyWitnessSigner,
-    SignEventBody, SignWitnessReceipt, SignedWitnessReceipt, SigningFault, SoftwareWitnessSigner,
-    WitnessSigner, WitnessSigningRefusal,
+    GCP_KMS_ML_DSA_65_MAX_SIGNABLE_BODY_BYTES, GCP_KMS_RAW_DATA_MAX_SIGNABLE_BODY_BYTES,
+    ReceiptFramingFault, RemoteCustodyWitnessSigner, SignEventBody, SignWitnessReceipt,
+    SignedWitnessReceipt, SigningFault, SoftwareWitnessSigner, WitnessSigner,
+    WitnessSigningRefusal,
 };

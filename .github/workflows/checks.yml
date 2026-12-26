@@ -53,6 +53,8 @@ jobs:
               selo-postgres-test
               selo-node-smoke
               selo-node-image-smoke
+              selo-kms-pkcs11-smoke
+              selo-kms-pkcs11-image-smoke
     steps:
       - name: Checkout repository
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7

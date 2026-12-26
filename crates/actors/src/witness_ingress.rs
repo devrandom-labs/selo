@@ -20,7 +20,7 @@ pub type WitnessClock = fn() -> Result<StoreInstant, ClockFault>;
 /// - `submit` is mutating and forwards the submitter's [`ReplyHandle`] to [`WitnessActor`];
 /// - `query_kel_range` and `query_receipt_range` take `&self` (`OperationMutability::ReadOnly`),
 ///   enabling parallel read-only queries across witness pools.
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 pub struct WitnessIngress {
     witness: ActorRef<StopOnShutdown<WitnessActor>>,
     queries: Option<ActorRef<StopOnShutdown<WitnessQueryWorker<KelEventsScope>>>>,

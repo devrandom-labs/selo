@@ -62,6 +62,24 @@ impl Folder {
         Ok(())
     }
 
+    /// Move the last record of the closed table `table` under `key`, unchanged.
+    pub(crate) fn refile_the_last_record(
+        &self,
+        table: &str,
+        key: Vec<u8>,
+    ) -> Result<(), Box<dyn Error>> {
+        let database = Database::builder(self.0.path()).open()?;
+        let records = database.keyspace(table, KeyspaceCreateOptions::default)?;
+        let (filed_under, record) = records
+            .last_key_value()
+            .ok_or("the table holds no record")?
+            .into_inner()?;
+        records.remove(filed_under)?;
+        records.insert(key, record)?;
+        database.persist(PersistMode::SyncAll)?;
+        Ok(())
+    }
+
     pub(crate) fn remove(self) -> Result<(), io::Error> {
         self.0.close()
     }

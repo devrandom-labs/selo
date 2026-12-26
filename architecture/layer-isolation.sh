@@ -79,6 +79,39 @@ check_forbidden() {
   fi
 }
 
+# Fail unless every package named `dependency` in the tree of `crate` is required directly by
+# `sole_parent` and by nothing else.
+check_only_beneath() {
+  local crate="$1"
+  local dependency="$2"
+  local sole_parent="$3"
+  shift 3
+  if ! has_pkg "$crate"; then
+    return 0
+  fi
+  local tree strays
+  if ! tree="$(cargo tree --locked ${OFFLINE_FLAG[@]+"${OFFLINE_FLAG[@]}"} -p "$crate" --edges normal,build --target all --prefix depth "$@")"; then
+    echo "error[layer-isolation]: cargo tree failed for $crate ($*)" >&2
+    failed=1
+    return 0
+  fi
+  # `--prefix depth` prints `<depth><name> v<version>`, parents before children.
+  strays="$(awk -v dependency="$dependency" -v sole_parent="$sole_parent" '
+    match($0, /^[0-9]+/) {
+      depth = substr($0, 1, RLENGTH) + 0
+      split(substr($0, RLENGTH + 1), words, " ")
+      name[depth] = words[1]
+      if (words[1] == dependency && (depth == 0 || name[depth - 1] != sole_parent)) {
+        print "  " (depth == 0 ? "(root)" : name[depth - 1]) " -> " words[1] " " words[2]
+      }
+    }' <<< "$tree")"
+  if [[ -n "$strays" ]]; then
+    echo "error[layer-isolation]: $crate may reach $dependency only through $sole_parent ($*)" >&2
+    printf '%s\n' "$strays" >&2
+    failed=1
+  fi
+}
+
 # Tier 1 (#![no_std] + alloc, wasm32-clean TCB Foundation; keri-codec uses no_std+alloc serde_json internally,
 # while selo-verify itself forbids direct serde_json dependencies at depth 1)
 verify_banned='(^|[[:space:]])(mnesis|tokio|bombay|zenoh|axum|fjall|sqlx|jsonschema|tracing|cryptoki)([-_][a-z0-9_-]+)? v'
@@ -96,8 +129,10 @@ conformance_banned='(^|[[:space:]])(axum|cryptoki)([-_][a-z0-9_-]+)? v'
 # Tier 3 (Infrastructure Binaries, Out-of-Process HSM Helper & Dev Sandbox)
 # Note (`B6`): `selo-push` retains its strict HLD v2 zero-DB (`fjall`/`sqlx`) wall until
 # `docs/high-level-design.md` and `AGENTS.md` explicitly authorize an isolated token store.
-node_banned='(^|[[:space:]])(axum|tower[-_]http|cryptoki)([-_][a-z0-9_-]+)? v'
-pkcs11_banned='(^|[[:space:]])(bombay[-_]zenoh|zenoh|mnesis|fjall|sqlx|axum)([-_][a-z0-9_-]+)? v'
+# `tower-http` is banned for `selo-node` too, by `check_only_beneath` below: `reqwest` cannot be
+# built without its client-side redirect layer, and no other crate may bring it in.
+node_banned='(^|[[:space:]])(axum|cryptoki|aws[-_]lc|tonic)([-_][a-z0-9_-]+)? v'
+pkcs11_banned='(^|[[:space:]])(bombay|selo[-_]bombay|zenoh|mnesis|fjall|sqlx|axum|aws[-_]lc|tonic)([-_][a-z0-9_-]+)? v'
 push_banned='(^|[[:space:]])(axum|fjall|mnesis[-_]fjall|mnesis[-_]postgres|sqlx|selo[-_]node|cryptoki)([-_][a-z0-9_-]+)? v'
 gateway_banned='(^|[[:space:]])(fjall|mnesis[-_]fjall|mnesis[-_]postgres|sqlx|selo[-_]node|cryptoki)([-_][a-z0-9_-]+)? v'
 dev_banned='(^|[[:space:]])(mnesis[-_]postgres|sqlx|cryptoki)([-_][a-z0-9_-]+)? v'
@@ -131,6 +166,8 @@ check_forbidden selo-store-conformance "$conformance_banned" --all-features
 
 check_forbidden selo-node "$node_banned"
 check_forbidden selo-node "$node_banned" --all-features
+check_only_beneath selo-node tower-http reqwest
+check_only_beneath selo-node tower-http reqwest --all-features
 
 check_forbidden selo-kms-pkcs11 "$pkcs11_banned"
 check_forbidden selo-kms-pkcs11 "$pkcs11_banned" --all-features
