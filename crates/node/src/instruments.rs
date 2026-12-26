@@ -78,11 +78,25 @@ pub(crate) fn serving_changed(roles: &'static str, change: ServingChange) {
 /// A check found the witness key custody `standing`, another standing than before, because of
 /// `fault` if it cannot sign.
 pub(crate) fn custody_standing_changed(standing: KmsCustodyStanding, fault: Option<&StoreFault>) {
-    let label = standing_label(standing);
     match standing {
-        KmsCustodyStanding::Healthy => custody_recovered(),
-        KmsCustodyStanding::Degraded => custody_lost(fault),
+        KmsCustodyStanding::Healthy => log_custody_healthy(),
+        KmsCustodyStanding::Degraded => log_custody_degraded(fault),
     }
+    record_custody_standing_telemetry(standing_label(standing), fault);
+}
+
+fn log_custody_healthy() {
+    tracing::info!("the witness key custody can sign");
+}
+
+fn log_custody_degraded(fault: Option<&StoreFault>) {
+    tracing::warn!(
+        error = fault.map(as_error),
+        "the witness key custody cannot sign"
+    );
+}
+
+fn record_custody_standing_telemetry(label: &'static str, fault: Option<&StoreFault>) {
     counter("selo.custody.standing.transitions").add(1, &[KeyValue::new("standing", label)]);
     let mut span = global::tracer(SCOPE).start("selo.custody.standing.transition");
     span.set_attribute(KeyValue::new("standing", label));
@@ -90,17 +104,6 @@ pub(crate) fn custody_standing_changed(standing: KmsCustodyStanding, fault: Opti
         span.set_status(Status::error(with_causes(fault)));
     }
     span.end();
-}
-
-fn custody_recovered() {
-    tracing::info!("the witness key custody can sign");
-}
-
-fn custody_lost(fault: Option<&StoreFault>) {
-    tracing::warn!(
-        error = fault.map(as_error),
-        "the witness key custody cannot sign"
-    );
 }
 
 /// A signature asked of the key custody of the kind `custody` failed with `fault`.
@@ -125,4 +128,86 @@ pub(crate) fn escrow_swept(evicted: u64) {
 pub(crate) fn escrow_sweep_failed(fault: Option<&StoreFault>) {
     tracing::warn!(error = fault.map(as_error), "an escrow sweep failed");
     counter("selo.escrow.sweeps").add(1, &[KeyValue::new("outcome", "failed")]);
+}
+
+#[cfg(test)]
+mod tests {
+    use std::io;
+
+    use super::*;
+
+    fn read_http_post_body(mut stream: std::net::TcpStream) -> Vec<u8> {
+        let mut buf = Vec::new();
+        let mut chunk = [0_u8; 4096];
+        loop {
+            let n = std::io::Read::read(&mut stream, &mut chunk).unwrap_or(0);
+            if n == 0 {
+                break;
+            }
+            buf.extend_from_slice(&chunk[..n]);
+            if let Some(header_end) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                let body_offset = header_end + 4;
+                let headers = String::from_utf8_lossy(&buf[..header_end]);
+                let expected_len = headers
+                    .lines()
+                    .find_map(|line| {
+                        let (k, v) = line.split_once(':')?;
+                        k.eq_ignore_ascii_case("content-length")
+                            .then(|| v.trim().parse::<usize>().ok())
+                            .flatten()
+                    })
+                    .unwrap_or(0);
+                if buf.len() >= body_offset + expected_len {
+                    break;
+                }
+            }
+        }
+        let _ = std::io::Write::write_all(
+            &mut stream,
+            b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+        );
+        buf
+    }
+
+    #[test]
+    fn custody_standing_transitions_export_otlp_counter_and_span()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0")?;
+        let addr = listener.local_addr()?;
+        let (tx, rx) = std::sync::mpsc::channel::<Vec<u8>>();
+        let server = std::thread::spawn(move || {
+            for _req in 0..2 {
+                if let Ok((stream, _peer)) = listener.accept() {
+                    let _ = tx.send(read_http_post_body(stream));
+                }
+            }
+        });
+        let guard = crate::init_otlp_telemetry(&crate::OtlpTelemetryConfig {
+            endpoint: format!("http://{addr}"),
+            service_name: "instruments-unit".to_owned(),
+            export_interval: std::time::Duration::from_secs(60),
+            export_timeout: std::time::Duration::from_secs(5),
+        })?;
+        let fault = StoreFault::new(io::Error::other("sidecar disconnected"));
+        custody_standing_changed(KmsCustodyStanding::Degraded, Some(&fault));
+        custody_standing_changed(KmsCustodyStanding::Healthy, None);
+        guard.shutdown()?;
+        let first = rx.recv_timeout(std::time::Duration::from_secs(5))?;
+        let second = rx.recv_timeout(std::time::Duration::from_secs(5))?;
+        let _ = server.join();
+        let combined = [first, second].concat();
+        let metric_wire = b"\x21selo.custody.standing.transitions";
+        assert!(
+            combined
+                .windows(metric_wire.len())
+                .any(|w| w == metric_wire),
+            "OTLP export must include selo.custody.standing.transitions metric"
+        );
+        let span_wire = b"\x20selo.custody.standing.transition";
+        assert!(
+            combined.windows(span_wire.len()).any(|w| w == span_wire),
+            "OTLP export must include selo.custody.standing.transition span"
+        );
+        Ok(())
+    }
 }

@@ -151,7 +151,9 @@ impl<Login: TokenLogin> TokenSigner<Login> {
         let mut hold = self.session.borrow_mut();
         match &*hold {
             SessionHold::Open(session) => match operation(session) {
-                Err(refusal) if refusal.session_is_lost() => report_loss(&refusal),
+                Err(refusal) if refusal.session_is_lost() => {
+                    tracing::warn!(cause = %with_causes(&refusal), "the token session was lost");
+                }
                 settled => return settled,
             },
             SessionHold::Lost => {}
@@ -160,27 +162,27 @@ impl<Login: TokenLogin> TokenSigner<Login> {
         // The lost session is closed before the login: a token that counts it as open would
         // otherwise keep the login state it had.
         *hold = SessionHold::Lost;
-        let session = self.login.log_in().map_err(|error| {
-            if refuses_pin(&error) {
-                *hold = SessionHold::PinRefused;
-            }
-            TokenRefusal::Reopen(error)
-        })?;
-        report_reopening();
+        let session = self.reopen_session(&mut hold)?;
         let answered = operation(&session);
         if !matches!(&answered, Err(refusal) if refusal.session_is_lost()) {
             *hold = SessionHold::Open(session);
         }
         answered
     }
-}
 
-fn report_loss(refusal: &TokenRefusal) {
-    tracing::warn!(cause = %with_causes(refusal), "the token session was lost");
-}
-
-fn report_reopening() {
-    tracing::info!("the token session was opened again");
+    fn reopen_session(
+        &self,
+        hold: &mut SessionHold<Login::Session>,
+    ) -> Result<Login::Session, TokenRefusal> {
+        let session = self.login.log_in().map_err(|error| {
+            if refuses_pin(&error) {
+                *hold = SessionHold::PinRefused;
+            }
+            TokenRefusal::Reopen(error)
+        })?;
+        tracing::info!("the token session was opened again");
+        Ok(session)
+    }
 }
 
 /// The signature of `payload` with `key`, checked against the key's public half, so a token

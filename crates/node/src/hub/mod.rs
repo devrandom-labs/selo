@@ -42,6 +42,8 @@ pub use self::gateway::{
 #[cfg(feature = "postgres")]
 pub(crate) use self::local::start_local_over;
 pub use self::local::{LocalHub, LocalHubNode, start_local_hub};
+#[cfg(feature = "postgres")]
+pub(crate) use self::meshed::start_directory_wired_over;
 pub use self::meshed::start_meshed_hub_with_directory;
 #[cfg(feature = "postgres")]
 pub(crate) use self::single_mesh::start_meshed_over;

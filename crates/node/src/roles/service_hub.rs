@@ -28,8 +28,8 @@ use selo_core::{ControllerAid, DeviceNodeAid};
 use super::{RoleDirectoryWiring, UNKNOWN_HINT_IN_FLIGHT};
 use crate::external_replay_sweep::ExternalReplaySweepActor;
 use crate::hub::{
-    GatewayServicesConfig, HubShutdownError, HubStartupError, RoutingMode, WitnessPoolKels,
-    boxed_startup, combine_shutdown_results, gated_topic_config,
+    GatewayServicesConfig, HubDurability, HubGraphFault, HubStartupError, RoutingMode,
+    WitnessPoolKels, boxed_startup, gated_topic_config,
 };
 use crate::mesh_directory::{
     DeviceWithdrawalCoordinator, DirectoryRefreshActor, DirectoryRefresherHandle,
@@ -73,10 +73,12 @@ impl ServiceHubConfig {
     }
 }
 
-/// Running service hub (`--role registrar,relay` or `--role registrar,relay,router`).
-pub struct MeshedServiceHubNode<Id: MeshIdentity + 'static> {
+/// Running service hub (`--role registrar,relay` or `--role registrar,relay,router`) over
+/// `Durability`.
+pub struct MeshedServiceHub<Id: MeshIdentity + 'static, Durability: HubDurability = NodeDurability>
+{
     lifecycle: AppLifecycle<ConfiguredIdentity<Id>>,
-    durability: NodeDurability,
+    durability: Durability,
     registrar_ingress: ActorRef<RegistrarIngress>,
     tel_registry_ingress: ActorRef<TelRegistryIngress>,
     oauth_grant_ingress: ActorRef<OAuthGrantIngress>,
@@ -88,7 +90,10 @@ pub struct MeshedServiceHubNode<Id: MeshIdentity + 'static> {
     wake_publisher: Arc<TopicPublisher<RelayWakeSignal, Id>>,
 }
 
-impl<Id: MeshIdentity + 'static> MeshedServiceHubNode<Id> {
+/// Running service hub backed by Fjall (`Durability::SyncAll`).
+pub type MeshedServiceHubNode<Id> = MeshedServiceHub<Id, NodeDurability>;
+
+impl<Id: MeshIdentity + 'static, Durability: HubDurability> MeshedServiceHub<Id, Durability> {
     /// Handle requesting graceful stop.
     #[must_use]
     pub fn stop_handle(&self) -> StopHandle {
@@ -155,11 +160,17 @@ impl<Id: MeshIdentity + 'static> MeshedServiceHubNode<Id> {
         &self.mesh_control
     }
 
-    /// Withdraw topics, shut down actors and mesh session, and close Fjall cleanly.
+    /// Companion side tables.
+    #[must_use]
+    pub fn side_tables(&self) -> &Durability::SideTables {
+        self.durability.side_tables()
+    }
+
+    /// Withdraw topics, shut down actors and mesh session, and close storage cleanly.
     ///
     /// # Errors
-    /// Returns [`HubShutdownError`] if shutdown or Fjall close fails.
-    pub async fn shutdown(self) -> Result<(), HubShutdownError> {
+    /// Returns `Durability::ShutdownFault` if shutdown or store close fails.
+    pub async fn shutdown(self) -> Result<(), Durability::ShutdownFault> {
         let Self {
             lifecycle,
             durability,
@@ -182,9 +193,8 @@ impl<Id: MeshIdentity + 'static> MeshedServiceHubNode<Id> {
         drop(tel_registry_ingress);
         drop(oauth_grant_ingress);
         drop(mailboxes);
-        let app_result = lifecycle.shutdown().await;
-        let storage_result = durability.close().await;
-        combine_shutdown_results(app_result, storage_result)
+        let stopped = lifecycle.shutdown().await;
+        durability.close_after(stopped).await
     }
 }
 
@@ -199,10 +209,6 @@ impl<Id: MeshIdentity + 'static> MeshedServiceHubNode<Id> {
 /// # Errors
 /// Returns [`HubStartupError`] if storage, startup reconciliation, mesh startup, or topic
 /// publishing fails.
-#[allow(
-    clippy::too_many_lines,
-    reason = "single unified static Bombay App builder graph for registrar+relay service hub"
-)]
 pub async fn start_meshed_service_hub<Id>(
     data_dir: impl AsRef<Path>,
     config: ServiceHubConfig,
@@ -212,29 +218,70 @@ pub async fn start_meshed_service_hub<Id>(
 where
     Id: MeshIdentity + 'static,
 {
-    let handle_host = handle_hosting(config.registrar.idle_passivate_after)?;
-    let directory_host = bada_directory_hosting(config.registrar.idle_passivate_after)?;
-    let quota_host = tel_quota_hosting(config.gateway.idle_passivate_after)?;
-    let credential_host = credential_status_hosting(config.gateway.idle_passivate_after)?;
-    let tel_registry_host = tel_registry_hosting(config.gateway.idle_passivate_after)?;
-    let wake_topic = TopicName::try_from(SeloTopic::RelayWakeSignal)?;
-    let wake_cfg = gated_topic_config("selo-relay-wake")?;
-    let revoked_topic = TopicName::try_from(SeloTopic::TelRevoked)?;
-    let revoked_cfg = gated_topic_config("selo-tel-revoked")?;
-    let cut_topic = TopicName::try_from(SeloTopic::RegistrarCut)?;
-    let cut_cfg = gated_topic_config("selo-registrar-cut")?;
-
     let durability = NodeDurability::open(data_dir).await?;
-    let store_config = durability.store_config();
+    let started =
+        boxed_startup(|| start_service_hub_over(durability, config, identity, directory)).await;
+    Ok(started?)
+}
 
-    let relay_queue = durability.side_tables().relay(config.relay.quota_policy);
-    let dir_store = durability.side_tables().mesh_directory();
+/// Start a service hub over the opened `durability`, which is closed again if startup or BADA
+/// withdrawal reconciliation fails.
+#[allow(
+    clippy::too_many_lines,
+    reason = "single unified static Bombay App builder graph for registrar+relay service hub"
+)]
+pub(crate) async fn start_service_hub_over<Id, Durability>(
+    durability: Durability,
+    config: ServiceHubConfig,
+    identity: Id,
+    directory: RoleDirectoryWiring,
+) -> Result<MeshedServiceHub<Id, Durability>, HubGraphFault>
+where
+    Id: MeshIdentity + 'static,
+    Durability: HubDurability,
+{
+    let init = (|| -> Result<_, HubGraphFault> {
+        Ok((
+            handle_hosting(config.registrar.idle_passivate_after)?,
+            bada_directory_hosting(config.registrar.idle_passivate_after)?,
+            tel_quota_hosting(config.gateway.idle_passivate_after)?,
+            credential_status_hosting(config.gateway.idle_passivate_after)?,
+            tel_registry_hosting(config.gateway.idle_passivate_after)?,
+            TopicName::try_from(SeloTopic::RelayWakeSignal)?,
+            gated_topic_config("selo-relay-wake")?,
+            TopicName::try_from(SeloTopic::TelRevoked)?,
+            gated_topic_config("selo-tel-revoked")?,
+            TopicName::try_from(SeloTopic::RegistrarCut)?,
+            gated_topic_config("selo-registrar-cut")?,
+        ))
+    })();
+    let (
+        handle_host,
+        directory_host,
+        quota_host,
+        credential_host,
+        tel_registry_host,
+        wake_topic,
+        wake_cfg,
+        revoked_topic,
+        revoked_cfg,
+        cut_topic,
+        cut_cfg,
+    ) = match init {
+        Ok(init) => init,
+        Err(err) => {
+            durability.abandon().await;
+            return Err(err);
+        }
+    };
+
+    let store_config = durability.store_config();
+    let relay_queue = durability.relay(config.relay.quota_policy);
+    let dir_store = durability.mesh_directory();
     let registrar_cfg = config.registrar.clone();
     let relay_cfg = config.relay.clone();
     let tel_events = durability.event_store();
-    let oauth_store = durability
-        .side_tables()
-        .oauth_grants(config.gateway.oauth_limits);
+    let oauth_store = durability.oauth_grants(config.gateway.oauth_limits);
     let oauth_for_sweeper = oauth_store.clone();
     let relay_for_sweeper = relay_queue.clone();
     let gateway_cfg = config.gateway.clone();
@@ -458,8 +505,8 @@ where
     let prepared = match prepared {
         Ok(prepared) => prepared,
         Err(err) => {
-            let _ = durability.close().await;
-            return Err(HubStartupError::App(err));
+            durability.abandon().await;
+            return Err(HubGraphFault::App(err));
         }
     };
 
@@ -481,8 +528,8 @@ where
         drop(bada_entities);
         drop(directory_handle);
         let _ = prepared.shutdown().await;
-        let _ = durability.close().await;
-        return Err(HubStartupError::Reconciliation(err));
+        durability.abandon().await;
+        return Err(HubGraphFault::Reconciliation(err));
     }
     drop(bada_entities);
 
@@ -490,8 +537,8 @@ where
         Ok(app) => app,
         Err(err) => {
             drop(directory_handle);
-            let _ = durability.close().await;
-            return Err(HubStartupError::App(err));
+            durability.abandon().await;
+            return Err(HubGraphFault::App(err));
         }
     };
 
@@ -513,7 +560,7 @@ where
     let mesh_control = app.mesh_control();
     let wake_publisher = app.registered_topic_publisher::<RelayWakeSignal, _>();
 
-    Ok(MeshedServiceHubNode {
+    Ok(MeshedServiceHub {
         lifecycle: app.into_lifecycle(),
         durability,
         registrar_ingress,

@@ -360,7 +360,7 @@ jobs:
             exit 0
           fi
           nix develop -c bash -euo pipefail <<'SH'
-            shard_count=$(cargo-mutants mutants --in-diff pr.diff --shard "$MUTANTS_SHARD" --sharding slice --list | wc -l)
+            shard_count=$(cargo-mutants mutants --all-features --in-diff pr.diff --shard "$MUTANTS_SHARD" --sharding slice --list | wc -l)
             echo "Shard ${MUTANTS_SHARD} assigned ${shard_count} mutant(s)."
             if (( shard_count == 0 )); then
               echo "No mutants assigned to shard ${MUTANTS_SHARD} — skipping."
@@ -369,6 +369,7 @@ jobs:
             status=0
             CARGO_PROFILE_DEV_DEBUG=0 CARGO_PROFILE_TEST_DEBUG=0 \
             PROPTEST_CASES=64 cargo-mutants mutants \
+              --all-features \
               --in-diff pr.diff \
               --shard "$MUTANTS_SHARD" \
               --sharding slice \

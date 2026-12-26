@@ -3,6 +3,7 @@
 use std::error::Error;
 use std::num::NonZeroUsize;
 use std::path::PathBuf;
+use std::process::Command;
 
 use clap::error::ErrorKind;
 use selo_kms_pkcs11::{Pkcs11SidecarConfig, Pkcs11SidecarError, parse_cli_args};
@@ -92,4 +93,30 @@ fn help_and_version_are_answered_without_the_required_options() {
         Some("selo-kms-pkcs11 0.1.0\n")
     );
     assert!(asked("--help").is_some_and(|help| help.starts_with("PKCS#11 signing sidecar")));
+}
+
+#[test]
+fn runtime_startup_failure_exits_nonzero_with_formatted_cause() -> Result<(), Box<dyn Error>> {
+    let output = Command::new(env!("CARGO_BIN_EXE_selo-kms-pkcs11"))
+        .args([
+            "--module",
+            "/nonexistent-selo-pkcs11.so",
+            "--slot",
+            "0",
+            "--pin-file",
+            "/nonexistent-selo-pkcs11.pin",
+            "--socket",
+            "/nonexistent-dir/kms.sock",
+        ])
+        .output()?;
+    assert!(
+        !output.status.success(),
+        "missing PIN/module must exit with failure status"
+    );
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        stderr.contains("selo-kms-pkcs11 failed:"),
+        "stderr must report failure prefix, got: {stderr}"
+    );
+    Ok(())
 }

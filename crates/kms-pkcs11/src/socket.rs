@@ -121,16 +121,71 @@ impl BoundSocket {
     }
 }
 
-/// Whether the peer of `stream` runs as the user this process runs as.
-pub(crate) fn is_own_user(stream: &UnixStream) -> bool {
+/// Whether the peer of `stream` runs as `expected_uid`.
+pub(crate) fn peer_uid_matches(stream: &UnixStream, expected_uid: u32) -> bool {
     stream
         .peer_cred()
-        .is_ok_and(|peer| peer.uid() == geteuid().as_raw())
+        .is_ok_and(|peer| peer.uid() == expected_uid)
 }
 
 fn socket_fault(path: &Path, source: io::Error) -> Pkcs11SidecarError {
     Pkcs11SidecarError::Socket {
         path: path.to_path_buf(),
         source,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use tempfile::TempDir;
+
+    use super::*;
+
+    #[tokio::test]
+    async fn socket_place_accepts_existing_socket_and_bound_socket_close_handles_removed_or_locked()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let temp = TempDir::new()?;
+        let folder = temp.path().join("sockdir");
+        fs::create_dir_all(&folder)?;
+        fs::set_permissions(&folder, Permissions::from_mode(FOLDER_MODE))?;
+
+        let existing_sock = folder.join("existing.sock");
+        let prebound = UnixListener::bind(&existing_sock)?;
+        drop(prebound);
+        let prepared_existing = SocketPlace::prepare(&existing_sock);
+        assert!(
+            prepared_existing.is_ok(),
+            "existing stale socket file must be accepted by SocketPlace::prepare"
+        );
+
+        let regular = folder.join("regular.txt");
+        fs::write(&regular, b"not a socket")?;
+        let prepared_regular = SocketPlace::prepare(&regular);
+        assert!(
+            matches!(prepared_regular, Err(Pkcs11SidecarError::Socket { .. })),
+            "regular file at socket path must be refused"
+        );
+
+        let bound = SocketPlace::prepare(&existing_sock)?.bind().await?;
+        fs::remove_file(&existing_sock)?;
+        bound.close()?;
+
+        if geteuid().as_raw() != 0 {
+            let locked_sock = folder.join("locked.sock");
+            let locked_bound = SocketPlace::prepare(&locked_sock)?.bind().await?;
+            fs::set_permissions(&folder, Permissions::from_mode(0o500))?;
+            let close_locked = locked_bound.close();
+            fs::set_permissions(&folder, Permissions::from_mode(FOLDER_MODE))?;
+            assert!(
+                matches!(close_locked, Err(Pkcs11SidecarError::Socket { .. })),
+                "unremovable socket must surface io error from BoundSocket::close"
+            );
+        }
+
+        let (left, _right) = UnixStream::pair()?;
+        let own_uid = geteuid().as_raw();
+        assert!(peer_uid_matches(&left, own_uid));
+        assert!(!peer_uid_matches(&left, own_uid.wrapping_add(1)));
+        Ok(())
     }
 }

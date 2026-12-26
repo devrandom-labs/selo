@@ -19,7 +19,9 @@ use super::inputs::{ValidatedInputs, resolve_witness_peer_nodes};
 use super::signer::{OpenedWitnessSigner, WitnessKeyChoice, open_witness_signer};
 use super::{DaemonError, ShutdownSignals};
 use crate::cli::{DaemonCliConfig, NodeRoleProfile};
-use crate::hub::{HubNodeConfig, MeshedHubNode, RoutingMode, start_meshed_hub_with_directory};
+use crate::hub::{
+    HubDurability, HubNodeConfig, MeshedHub, RoutingMode, start_meshed_hub_with_directory,
+};
 use crate::instruments::{self, ServingChange};
 use crate::kms_custody::{CustodyWatch, DEFAULT_CUSTODY_PROBE_INTERVAL, WitnessKeyCustody};
 use crate::mesh_directory::{
@@ -28,13 +30,13 @@ use crate::mesh_directory::{
 };
 #[cfg(feature = "postgres")]
 use crate::postgres::{
-    PostgresRoleNode, start_meshed_postgres_hub_with_directory, start_meshed_postgres_service_hub,
+    start_meshed_postgres_hub_with_directory, start_meshed_postgres_service_hub,
     start_meshed_postgres_witness,
 };
 use crate::readiness::ReadinessGate;
 use crate::roles::{
-    DedicatedWitnessConfig, MeshedServiceHubNode, MeshedWitnessNode, RoleDirectoryWiring,
-    ServiceHubConfig, start_meshed_service_hub, start_meshed_witness,
+    DedicatedWitnessConfig, MeshedServiceHub, MeshedWitness, RoleDirectoryWiring, ServiceHubConfig,
+    start_meshed_service_hub, start_meshed_witness,
 };
 use crate::witness::WitnessRoleConfig;
 
@@ -316,7 +318,12 @@ trait ServedNode {
     fn retire(self) -> impl Future<Output = Result<(), DaemonError>>;
 }
 
-impl<Id: MeshIdentity + 'static> ServedNode for MeshedWitnessNode<Id> {
+impl<Id, Durability> ServedNode for MeshedWitness<Id, Durability>
+where
+    Id: MeshIdentity + 'static,
+    Durability: HubDurability,
+    DaemonError: From<Durability::ShutdownFault>,
+{
     async fn stopped(&self) {
         self.wait_stopped().await;
     }
@@ -326,7 +333,12 @@ impl<Id: MeshIdentity + 'static> ServedNode for MeshedWitnessNode<Id> {
     }
 }
 
-impl<Id: MeshIdentity + 'static> ServedNode for MeshedServiceHubNode<Id> {
+impl<Id, Durability> ServedNode for MeshedServiceHub<Id, Durability>
+where
+    Id: MeshIdentity + 'static,
+    Durability: HubDurability,
+    DaemonError: From<Durability::ShutdownFault>,
+{
     async fn stopped(&self) {
         self.wait_stopped().await;
     }
@@ -336,18 +348,12 @@ impl<Id: MeshIdentity + 'static> ServedNode for MeshedServiceHubNode<Id> {
     }
 }
 
-impl<Id: MeshIdentity + 'static> ServedNode for MeshedHubNode<Id> {
-    async fn stopped(&self) {
-        self.wait_stopped().await;
-    }
-
-    async fn retire(self) -> Result<(), DaemonError> {
-        self.shutdown().await.map_err(DaemonError::from)
-    }
-}
-
-#[cfg(feature = "postgres")]
-impl<Id: MeshIdentity + 'static> ServedNode for PostgresRoleNode<Id> {
+impl<Id, Durability> ServedNode for MeshedHub<Id, Durability>
+where
+    Id: MeshIdentity + 'static,
+    Durability: HubDurability,
+    DaemonError: From<Durability::ShutdownFault>,
+{
     async fn stopped(&self) {
         self.wait_stopped().await;
     }

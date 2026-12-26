@@ -74,8 +74,9 @@ pub use readiness::{
 pub use registrar::RegistrarRoleConfig;
 pub use relay::{LocalSilentWakeAnnouncer, RelayRoleConfig};
 pub use roles::{
-    DedicatedWitnessConfig, MeshedServiceHubNode, MeshedWitnessNode, RoleDirectoryWiring,
-    ServiceHubConfig, start_meshed_service_hub, start_meshed_witness,
+    DedicatedWitnessConfig, MeshedServiceHub, MeshedServiceHubNode, MeshedWitness,
+    MeshedWitnessNode, RoleDirectoryWiring, ServiceHubConfig, start_meshed_service_hub,
+    start_meshed_witness,
 };
 pub use side_tables::{SideTableFault, SideTables};
 pub use storage::{

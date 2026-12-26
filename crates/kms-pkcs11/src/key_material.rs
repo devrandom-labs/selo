@@ -227,3 +227,65 @@ fn point_of_length(ec_point: &[u8], length: usize) -> Option<&[u8]> {
         .filter(|content| content.len() == length)
         .or_else(|| (ec_point.len() == length).then_some(ec_point))
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn mismatched_key_type_and_curve_oid_are_refused() {
+        let ed_on_ec = TokenPublicKey::read(
+            KeyType::EC,
+            &[
+                Attribute::EcParams(ED25519_OID.to_vec()),
+                Attribute::EcPoint(vec![0x11; 32]),
+            ],
+        );
+        assert!(
+            matches!(
+                ed_on_ec,
+                Err(KeyMaterialRefusal::UnsupportedCurve { key_type }) if key_type == KeyType::EC
+            ),
+            "expected UnsupportedCurve for EC + Ed25519 OID, got {ed_on_ec:?}"
+        );
+
+        let p256_on_edwards = TokenPublicKey::read(
+            KeyType::EC_EDWARDS,
+            &[
+                Attribute::EcParams(SECP256R1_OID.to_vec()),
+                Attribute::EcPoint(vec![0x02; 33]),
+            ],
+        );
+        assert!(
+            matches!(
+                p256_on_edwards,
+                Err(KeyMaterialRefusal::UnsupportedCurve { key_type })
+                    if key_type == KeyType::EC_EDWARDS
+            ),
+            "expected UnsupportedCurve for EC_EDWARDS + P-256 OID, got {p256_on_edwards:?}"
+        );
+    }
+
+    #[test]
+    fn point_of_length_accepts_exact_der_or_bare_and_refuses_mismatched_der_length() {
+        let mut valid_der = vec![OCTET_STRING, 32];
+        valid_der.extend_from_slice(&[0xAB; 32]);
+        assert_eq!(point_of_length(&valid_der, 32), Some(&[0xAB; 32][..]));
+
+        let mut wrong_declared_der = vec![OCTET_STRING, 5];
+        wrong_declared_der.extend_from_slice(&[0xCD; 32]);
+        assert_eq!(
+            point_of_length(&wrong_declared_der, 32),
+            None,
+            "34-byte buffer with wrong DER declared length 5 must not strip 2-byte prefix"
+        );
+
+        let mut bare_starting_with_0x04 = vec![OCTET_STRING, 0x99];
+        bare_starting_with_0x04.extend_from_slice(&[0xEF; 30]);
+        assert_eq!(
+            point_of_length(&bare_starting_with_0x04, 32),
+            Some(bare_starting_with_0x04.as_slice()),
+            "32-byte bare point whose first byte happens to equal 0x04 must read bare"
+        );
+    }
+}

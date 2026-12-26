@@ -117,3 +117,97 @@ where
         })
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use std::future::{Future, ready};
+    use std::io;
+    use std::time::{Duration, UNIX_EPOCH};
+
+    use super::*;
+    use crate::oauth_grant_store::OAuthGrantStoreRefusal;
+    use crate::store_instant::{ClockFault, StoreInstant};
+
+    #[allow(
+        clippy::unnecessary_wraps,
+        reason = "matches WitnessClock fn() -> Result<StoreInstant, ClockFault> signature"
+    )]
+    fn fixed_clock() -> Result<StoreInstant, ClockFault> {
+        Ok(StoreInstant::from_unix_millis(25_000))
+    }
+
+    fn broken_clock() -> Result<StoreInstant, ClockFault> {
+        StoreInstant::at(UNIX_EPOCH - Duration::from_secs(1))
+    }
+
+    #[derive(Clone)]
+    enum FakeGrantSweep {
+        Evict(u64),
+        Fail,
+    }
+
+    impl Service<EvictExpiredOAuthGrants, StoreFault> for FakeGrantSweep {
+        type Runner = Self;
+
+        fn prepare(&mut self) -> Self {
+            self.clone()
+        }
+
+        fn run(
+            runner: Self,
+            operation: EvictExpiredOAuthGrants,
+        ) -> impl Future<Output = Outcome<EvictExpiredOAuthGrants, StoreFault>> + Send + 'static
+        {
+            let outcome = match runner {
+                Self::Evict(count) => Outcome::Completed(count),
+                Self::Fail => Outcome::Rejected {
+                    operation,
+                    reason: OAuthGrantStoreRefusal::Unavailable(StoreFault::new(io::Error::other(
+                        "grant sweep refused",
+                    ))),
+                },
+            };
+            ready(outcome)
+        }
+    }
+
+    #[tokio::test]
+    async fn sweeper_records_evictions_and_counts_store_or_clock_failures() {
+        let sweeper = OAuthGrantSweepActor::new(fixed_clock, FakeGrantSweep::Evict(3));
+        assert_eq!(sweeper.counters(), OAuthGrantSweepCounters::default());
+        let after_ok = sweeper.sweep_now().await;
+        assert_eq!(
+            after_ok,
+            OAuthGrantSweepCounters {
+                completed_sweeps: 1,
+                evicted_records: 3,
+                failed_sweeps: 0,
+            }
+        );
+        assert_eq!(sweeper.counters(), after_ok);
+
+        let failing_store = OAuthGrantSweepActor::new(fixed_clock, FakeGrantSweep::Fail);
+        let after_store_fail = failing_store.sweep_now().await;
+        assert_eq!(
+            after_store_fail,
+            OAuthGrantSweepCounters {
+                completed_sweeps: 0,
+                evicted_records: 0,
+                failed_sweeps: 1,
+            }
+        );
+        assert_eq!(failing_store.counters(), after_store_fail);
+
+        let failing_clock = OAuthGrantSweepActor::new(broken_clock, FakeGrantSweep::Evict(5));
+        let after_clock_fail = failing_clock.sweep_now().await;
+        assert_eq!(
+            after_clock_fail,
+            OAuthGrantSweepCounters {
+                completed_sweeps: 0,
+                evicted_records: 0,
+                failed_sweeps: 1,
+            }
+        );
+        assert_eq!(failing_clock.counters(), after_clock_fail);
+    }
+}

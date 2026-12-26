@@ -8,6 +8,7 @@ use std::time::Duration;
 
 use futures::stream::FuturesUnordered;
 use futures::{SinkExt as _, StreamExt as _};
+use rustix::process::geteuid;
 use selo_core::{
     KMS_UDS_WIRE_VERSION, KmsWireEnvelope, KmsWireReply, KmsWireRequest, MAX_KMS_UDS_FRAME_BYTES,
 };
@@ -19,7 +20,7 @@ use tokio_util::bytes::Bytes;
 use tokio_util::codec::{Framed, LengthDelimitedCodec};
 
 use crate::session::TokenLogin;
-use crate::socket::{BoundSocket, is_own_user};
+use crate::socket::{BoundSocket, peer_uid_matches};
 use crate::token::TokenSigner;
 
 /// Longest a peer may leave the sidecar waiting for its next frame before it is dropped, so
@@ -34,12 +35,13 @@ pub(crate) async fn serve_until_stopped<Login: TokenLogin>(
 ) -> io::Result<()> {
     let stopped = stop_signal()?;
     tokio::pin!(stopped);
+    let own_uid = geteuid().as_raw();
     let mut clients = FuturesUnordered::new();
     loop {
         tokio::select! {
             () = &mut stopped => return Ok(()),
             accepted = socket.listener().accept(), if clients.len() < max_clients.get() => {
-                if let Some(stream) = admitted(accepted) {
+                if let Some(stream) = admitted(accepted, own_uid) {
                     clients.push(serve_peer(stream, token));
                 }
             }
@@ -71,12 +73,12 @@ enum AcceptRefusal {
     Accept(#[source] io::Error),
 }
 
-/// The accepted stream, when it is a peer running as this user.
-fn admitted(accepted: io::Result<(UnixStream, SocketAddr)>) -> Option<UnixStream> {
+/// The accepted stream, when it is a peer running as `own_uid`.
+fn admitted(accepted: io::Result<(UnixStream, SocketAddr)>, own_uid: u32) -> Option<UnixStream> {
     accepted
         .map_err(AcceptRefusal::Accept)
         .and_then(|(stream, _)| {
-            is_own_user(&stream)
+            peer_uid_matches(&stream, own_uid)
                 .then_some(stream)
                 .ok_or(AcceptRefusal::ForeignUser)
         })

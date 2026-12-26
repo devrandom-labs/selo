@@ -15,11 +15,9 @@
 mod escrow;
 mod hub;
 mod mesh_directory;
-mod meshed;
 mod oauth_grants;
 mod receipts;
 mod relay;
-mod roles;
 
 use bombay::actors::external::Outcome;
 use bombay::behavior::OwnedItem;
@@ -38,16 +36,16 @@ use sqlx::{PgConnection, PgPool, Postgres, Transaction};
 
 pub use self::escrow::PostgresEscrowStore;
 pub use self::hub::{
-    LocalPostgresHubNode, MeshedPostgresHubNode, PostgresHubShutdownError, PostgresHubStartupError,
-    start_local_postgres_hub, start_meshed_postgres_hub,
+    LocalPostgresHubNode, MeshedPostgresHubNode, MeshedPostgresServiceHubNode,
+    MeshedPostgresWitnessNode, PostgresHubShutdownError, PostgresHubStartupError,
+    start_local_postgres_hub, start_meshed_postgres_hub, start_meshed_postgres_hub_with_directory,
+    start_meshed_postgres_service_hub, start_meshed_postgres_witness,
 };
 pub use self::mesh_directory::PostgresMeshDirectoryStore;
-pub use self::meshed::{PostgresRoleNode, start_meshed_postgres_hub_with_directory};
 use self::oauth_grants::OAUTH_GRANT_DDL;
 pub use self::oauth_grants::PostgresOAuthGrantStore;
 pub use self::receipts::PostgresReceiptStore;
 pub use self::relay::PostgresRelayQueue;
-pub use self::roles::{start_meshed_postgres_service_hub, start_meshed_postgres_witness};
 
 /// Failure executing a PostgreSQL side-table query or validating stored records.
 #[derive(Debug, thiserror::Error)]

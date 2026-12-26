@@ -8,10 +8,10 @@ use bombay::ports::identity::{ConcreteSegmentError, IdentityNameError};
 use bombay::prelude::{ShutdownError, StartupError};
 use mnesis::Version;
 use mnesis_store::inbox::PolicyInbox;
-use mnesis_store::{RawEventStore, SnapshotStore, Store, WakeSource};
+use mnesis_store::{RawEventStore, SnapshotStore, Store, StreamLister, WakeSource};
 use selo_actors::{
     EscrowLimits, EscrowStore, EvictExpiredExternalReplays, KelCborCodec, MailboxQuotaPolicy,
-    OAuthGrantLimits, OAuthGrantStore, ReceiptStore, RelayQueue, StoreFault,
+    MeshDirectoryStore, OAuthGrantLimits, OAuthGrantStore, ReceiptStore, RelayQueue, StoreFault,
 };
 
 use bombay::actors::external::Service;
@@ -22,6 +22,7 @@ use crate::fjall_escrow::FjallEscrowStore;
 use crate::fjall_oauth_grants::FjallOAuthGrantStore;
 use crate::fjall_receipts::FjallReceiptStore;
 use crate::fjall_relay::FjallRelayQueue;
+use crate::mesh_directory::FjallMeshDirectoryStore;
 use crate::side_tables::SideTables;
 use crate::storage::{NodeDurability, NodeStorageFault};
 
@@ -34,6 +35,7 @@ pub(crate) mod sealed {
 pub trait HubDurability: sealed::Sealed + Send + Sync + 'static {
     /// The event store hosting every aggregate.
     type Events: PolicyInbox
+        + StreamLister<Error: std::error::Error + Send + Sync>
         + WakeSource<Error: Send + Sync + 'static>
         + RawEventStore<AllStream: Unpin>
         + SnapshotStore<Vec<u8>, Version>
@@ -54,9 +56,13 @@ pub trait HubDurability: sealed::Sealed + Send + Sync + 'static {
         + 'static;
     /// The gateways' OAuth grant records.
     type Grants: OAuthGrantStore + Clone + Sync + 'static;
+    /// The node's verified mesh key directory and terminal device revocations.
+    type MeshDirectory: MeshDirectoryStore + Clone + Sync + 'static;
     /// Why a hub over this storage did not stop cleanly.
     type ShutdownFault;
 
+    /// The raw event store backend, for startup stream enumeration.
+    fn events(&self) -> &Self::Events;
     /// The tables beside the event store.
     fn side_tables(&self) -> &Self::SideTables;
     /// How an application hosts its aggregates in the event store.
@@ -71,6 +77,8 @@ pub trait HubDurability: sealed::Sealed + Send + Sync + 'static {
     fn relay(&self, policy: MailboxQuotaPolicy) -> Self::Relay;
     /// The gateways' OAuth grant records, bounded by `limits`.
     fn oauth_grants(&self, limits: OAuthGrantLimits) -> Self::Grants;
+    /// The node's verified mesh key directory and terminal device revocations.
+    fn mesh_directory(&self) -> Self::MeshDirectory;
     /// Close the storage once the application over it has stopped as `stopped` says.
     fn close_after(
         self,
@@ -89,7 +97,12 @@ impl HubDurability for NodeDurability {
     type Escrow = FjallEscrowStore;
     type Relay = FjallRelayQueue;
     type Grants = FjallOAuthGrantStore;
+    type MeshDirectory = FjallMeshDirectoryStore;
     type ShutdownFault = HubShutdownError;
+
+    fn events(&self) -> &FjallStore {
+        self.events()
+    }
 
     fn side_tables(&self) -> &SideTables {
         self.side_tables()
@@ -119,6 +132,10 @@ impl HubDurability for NodeDurability {
         self.side_tables().oauth_grants(limits)
     }
 
+    fn mesh_directory(&self) -> FjallMeshDirectoryStore {
+        self.side_tables().mesh_directory()
+    }
+
     async fn close_after(self, stopped: Result<(), ShutdownError>) -> Result<(), HubShutdownError> {
         combine_shutdown_results(stopped, self.close().await)
     }
@@ -145,6 +162,9 @@ pub(crate) enum HubGraphFault {
     /// The name of a topic publisher actor was refused.
     #[error("invalid topic publisher actor name: {0:?}")]
     ActorName(IdentityNameError),
+    /// Startup reconciliation failed fail-closed before exposing the mesh.
+    #[error("startup reconciliation failed before exposing mesh: {0}")]
+    Reconciliation(#[source] StoreFault),
 }
 
 impl From<HubGraphFault> for HubStartupError {
@@ -154,6 +174,7 @@ impl From<HubGraphFault> for HubStartupError {
             HubGraphFault::App(source) => Self::App(source),
             HubGraphFault::TopicName(source) => Self::TopicName(source),
             HubGraphFault::ActorName(refused) => Self::ActorName(refused),
+            HubGraphFault::Reconciliation(source) => Self::Reconciliation(source),
         }
     }
 }

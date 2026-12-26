@@ -26,13 +26,12 @@ use selo_bombay::{
 };
 use selo_core::{ControllerAid, DeviceNodeAid};
 
-use super::durability::HubDurability;
+use super::durability::{HubDurability, HubGraphFault};
 use super::single_mesh::{MeshedHub, MeshedHubNode, MeshedServices};
 use super::{
     HubNodeConfig, HubStartupError, RoutingMode, WitnessPoolKels, boxed_startup, gated_topic_config,
 };
 use crate::external_replay_sweep::ExternalReplaySweepActor;
-use crate::fjall_escrow::FjallEscrowStore;
 use crate::mesh_directory::{
     DeviceWithdrawalCoordinator, DirectoryRefreshActor, DirectoryRefresherHandle,
     DirectorySyncWorker, LiveDeviceControllers, MeshDirectoryActor, MeshDirectoryHandle,
@@ -44,7 +43,7 @@ use crate::storage::{
     NodeDurability, bada_directory_hosting, credential_status_hosting, duplicity_hosting,
     handle_hosting, kel_hosting, tel_quota_hosting, tel_registry_hosting,
 };
-use crate::witness::{EscrowSweepActor, EscrowSweeperHandle, fjall_witness_service};
+use crate::witness::{EscrowSweepActor, EscrowSweeperHandle, compose_witness_service};
 
 const UNKNOWN_HINT_IN_FLIGHT: usize = 4;
 
@@ -55,7 +54,7 @@ pub(super) struct DirectoryHandles<Id: MeshIdentity + 'static> {
     sync_worker: DirectorySyncWorker<Id>,
 }
 
-impl<Id: MeshIdentity + 'static> MeshedHubNode<Id> {
+impl<Id: MeshIdentity + 'static, Durability: HubDurability> MeshedHub<Id, Durability> {
     /// Single-writer [`MeshDirectoryHandle`] when started with live directory wiring.
     #[must_use]
     pub fn directory_handle(&self) -> Option<&MeshDirectoryHandle> {
@@ -96,53 +95,116 @@ where
     Id: MeshIdentity + 'static,
     Signer: WitnessSigner + Clone + Sync + 'static,
 {
-    boxed_startup(|| start_directory_wired_hub(data_dir, config, identity, signer, directory)).await
+    let durability = NodeDurability::open(data_dir).await?;
+    let started = boxed_startup(|| {
+        start_directory_wired_over(durability, config, identity, signer, directory)
+    })
+    .await;
+    Ok(started?)
 }
 
+/// Start a directory-wired `--role all` meshed hub over the opened `durability`, which is
+/// closed again if startup or BADA withdrawal reconciliation fails.
 #[allow(
     clippy::too_many_lines,
     reason = "single unified static Bombay App builder graph for all-roles daemon with live mesh directory"
 )]
-async fn start_directory_wired_hub<Id, Signer>(
-    data_dir: impl AsRef<Path>,
+pub(crate) async fn start_directory_wired_over<Id, Durability, Signer>(
+    durability: Durability,
     config: HubNodeConfig,
     identity: Id,
     signer: Signer,
     directory: RoleDirectoryWiring,
-) -> Result<MeshedHubNode<Id>, HubStartupError>
+) -> Result<MeshedHub<Id, Durability>, HubGraphFault>
 where
     Id: MeshIdentity + 'static,
+    Durability: HubDurability,
     Signer: WitnessSigner + Clone + Sync + 'static,
 {
-    let kel_host = kel_hosting(
-        config.witness.snapshot_cadence,
-        config.witness.idle_passivate_after,
-    )?;
-    let handle_host = handle_hosting(config.registrar.idle_passivate_after)?;
-    let directory_host = bada_directory_hosting(config.registrar.idle_passivate_after)?;
-    let duplicity_host = duplicity_hosting(config.watcher.idle_passivate_after)?;
-    let receipt_topic = TopicName::try_from(SeloTopic::WitnessReceipted)?;
-    let wake_topic = TopicName::try_from(SeloTopic::RelayWakeSignal)?;
-    let receipt_cfg = gated_topic_config("selo-witness-receipted")?;
-    let wake_cfg = gated_topic_config("selo-relay-wake")?;
-    let cut_topic = TopicName::try_from(SeloTopic::RegistrarCut)?;
-    let cut_cfg = gated_topic_config("selo-registrar-cut")?;
-    let quota_host = tel_quota_hosting(config.gateway.idle_passivate_after)?;
-    let credential_host = credential_status_hosting(config.gateway.idle_passivate_after)?;
-    let tel_registry_host = tel_registry_hosting(config.gateway.idle_passivate_after)?;
-    let revoked_topic = TopicName::try_from(SeloTopic::TelRevoked)?;
-    let revoked_cfg = gated_topic_config("selo-tel-revoked")?;
+    let hostings = match (
+        kel_hosting(
+            config.witness.snapshot_cadence,
+            config.witness.idle_passivate_after,
+        ),
+        handle_hosting(config.registrar.idle_passivate_after),
+        bada_directory_hosting(config.registrar.idle_passivate_after),
+        duplicity_hosting(config.watcher.idle_passivate_after),
+        tel_quota_hosting(config.gateway.idle_passivate_after),
+        credential_status_hosting(config.gateway.idle_passivate_after),
+        tel_registry_hosting(config.gateway.idle_passivate_after),
+    ) {
+        (
+            Ok(kel),
+            Ok(handle),
+            Ok(directory_host),
+            Ok(duplicity),
+            Ok(quota),
+            Ok(credential),
+            Ok(tel_registry),
+        ) => (
+            kel,
+            handle,
+            directory_host,
+            duplicity,
+            quota,
+            credential,
+            tel_registry,
+        ),
+        (Err(err), _, _, _, _, _, _)
+        | (_, Err(err), _, _, _, _, _)
+        | (_, _, Err(err), _, _, _, _)
+        | (_, _, _, Err(err), _, _, _)
+        | (_, _, _, _, Err(err), _, _)
+        | (_, _, _, _, _, Err(err), _)
+        | (_, _, _, _, _, _, Err(err)) => {
+            durability.abandon().await;
+            return Err(HubGraphFault::Family(err));
+        }
+    };
+    let (
+        kel_host,
+        handle_host,
+        directory_host,
+        duplicity_host,
+        quota_host,
+        credential_host,
+        tel_registry_host,
+    ) = hostings;
+    let topics = (|| -> Result<_, HubGraphFault> {
+        Ok((
+            TopicName::try_from(SeloTopic::WitnessReceipted)?,
+            gated_topic_config("selo-witness-receipted")?,
+            TopicName::try_from(SeloTopic::RelayWakeSignal)?,
+            gated_topic_config("selo-relay-wake")?,
+            TopicName::try_from(SeloTopic::RegistrarCut)?,
+            gated_topic_config("selo-registrar-cut")?,
+            TopicName::try_from(SeloTopic::TelRevoked)?,
+            gated_topic_config("selo-tel-revoked")?,
+        ))
+    })();
+    let (
+        receipt_topic,
+        receipt_cfg,
+        wake_topic,
+        wake_cfg,
+        cut_topic,
+        cut_cfg,
+        revoked_topic,
+        revoked_cfg,
+    ) = match topics {
+        Ok(topics) => topics,
+        Err(err) => {
+            durability.abandon().await;
+            return Err(err);
+        }
+    };
 
-    let durability = NodeDurability::open(data_dir).await?;
     let store_config = durability.store_config();
-
-    let receipts = durability.side_tables().receipts();
+    let receipts = durability.receipts();
     let receipts_for_query = receipts.clone();
-    let escrow = durability
-        .side_tables()
-        .escrow(config.witness.escrow_limits);
-    let relay_queue = durability.side_tables().relay(config.relay.quota_policy);
-    let dir_store = durability.side_tables().mesh_directory();
+    let escrow = durability.escrow(config.witness.escrow_limits);
+    let relay_queue = durability.relay(config.relay.quota_policy);
+    let dir_store = durability.mesh_directory();
     let witness_cfg = config.witness.clone();
     let witness_aid_for_query = config.witness.witness_aid.clone();
     let registrar_cfg = config.registrar.clone();
@@ -170,9 +232,7 @@ where
     let peers_for_tel = witness_peers.clone();
     let peers_for_senders = witness_peers.clone();
     let tel_events = durability.event_store();
-    let oauth_store = durability
-        .side_tables()
-        .oauth_grants(config.gateway.oauth_limits);
+    let oauth_store = durability.oauth_grants(config.gateway.oauth_limits);
     let oauth_for_sweeper = oauth_store.clone();
     let relay_for_sweeper = relay_queue.clone();
     let gateway_cfg = config.gateway.clone();
@@ -238,8 +298,14 @@ where
                 let logs = ctx.entities::<KelEntity, _>();
                 let announcer =
                     TopicReceiptAnnouncer::new(ctx.topic_publisher::<WitnessReceipted, _>());
-                let service =
-                    fjall_witness_service(logs, signer, receipts, escrow, announcer, &witness_cfg);
+                let service = compose_witness_service(
+                    logs,
+                    signer,
+                    receipts,
+                    escrow,
+                    announcer,
+                    &witness_cfg,
+                );
                 WitnessActor::new(witness_cfg.in_flight)
                     .with_max_signable_body_bytes(witness_cfg.max_signable_body_bytes)
                     .stop_on_shutdown()
@@ -395,7 +461,7 @@ where
             .actor_with(move |ctx| {
                 custody_watch
                     .probe(EscrowSweeperHandle::new(
-                        ctx.actor::<EscrowSweepActor<FjallEscrowStore>, _>(),
+                        ctx.actor::<EscrowSweepActor<Durability::Escrow>, _>(),
                     ))
                     .supervise()
             })
@@ -443,7 +509,7 @@ where
         Ok(prepared) => prepared,
         Err(err) => {
             durability.abandon().await;
-            return Err(HubStartupError::App(err));
+            return Err(HubGraphFault::App(err));
         }
     };
 
@@ -465,7 +531,7 @@ where
         drop(directory_handle);
         let _ = prepared.shutdown().await;
         durability.abandon().await;
-        return Err(HubStartupError::Reconciliation(err));
+        return Err(HubGraphFault::Reconciliation(err));
     }
     drop(bada_entities);
 
@@ -474,7 +540,7 @@ where
         Err(err) => {
             drop(directory_handle);
             durability.abandon().await;
-            return Err(HubStartupError::App(err));
+            return Err(HubGraphFault::App(err));
         }
     };
 
@@ -505,7 +571,7 @@ where
         },
         mailboxes: app.virtual_actors::<DeviceMailboxActor, DeviceNodeAid, _>(),
         escrow_sweeper: EscrowSweeperHandle::new(
-            app.actor::<EscrowSweepActor<FjallEscrowStore>, _>(),
+            app.actor::<EscrowSweepActor<Durability::Escrow>, _>(),
         ),
         kel_logs: app.entities::<KelEntity, _>(),
         duplicities,

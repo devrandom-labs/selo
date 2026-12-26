@@ -9,7 +9,7 @@
 //! write of the other share no transaction: a delegator event committed after the read is
 //! seen by the next submission.
 
-mod hosted_logs;
+pub(crate) mod hosted_logs;
 mod proof;
 mod read_handle;
 #[cfg(test)]

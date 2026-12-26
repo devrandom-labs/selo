@@ -28,7 +28,6 @@ use bombay::prelude::{
     ActorExt, ActorRef, App, AppLifecycle, MethodCalls, StopHandle, StopOnShutdown,
 };
 use bombay::remote::{ConfiguredIdentity, MeshControl, MeshIdentity, TopicPublisher};
-use mnesis_fjall::FjallStore;
 use selo_actors::{
     KelCborCodec, KelEntity, KelReadHandle, TopicReceiptAnnouncer, WitnessActor, WitnessIngress,
     WitnessKelQuery, WitnessPoolClient, WitnessQueryWorker, WitnessReceiptQuery,
@@ -37,11 +36,13 @@ use selo_actors::{
 use selo_bombay::{SeloTopic, WitnessReceipted};
 use tokio::sync::watch;
 
-pub use self::service_hub::{MeshedServiceHubNode, ServiceHubConfig, start_meshed_service_hub};
-use crate::fjall_escrow::FjallEscrowStore;
+#[cfg(feature = "postgres")]
+pub(crate) use self::service_hub::start_service_hub_over;
+pub use self::service_hub::{
+    MeshedServiceHub, MeshedServiceHubNode, ServiceHubConfig, start_meshed_service_hub,
+};
 use crate::hub::{
-    HubShutdownError, HubStartupError, RoutingMode, boxed_startup, combine_shutdown_results,
-    gated_topic_config,
+    HubDurability, HubGraphFault, HubStartupError, RoutingMode, boxed_startup, gated_topic_config,
 };
 use crate::mesh_directory::{
     DirectoryRefreshActor, DirectoryRefresherHandle, DirectorySyncWorker, HintSenderSlot,
@@ -50,7 +51,7 @@ use crate::mesh_directory::{
 };
 use crate::storage::{NodeDurability, kel_hosting};
 use crate::witness::{
-    EscrowSweepActor, EscrowSweeperHandle, WitnessRoleConfig, fjall_witness_service,
+    EscrowSweepActor, EscrowSweeperHandle, WitnessRoleConfig, compose_witness_service,
 };
 
 const UNKNOWN_HINT_IN_FLIGHT: usize = 4;
@@ -78,13 +79,13 @@ pub struct DedicatedWitnessConfig {
     pub routing: RoutingMode,
 }
 
-/// Running dedicated witness node (`--role witness` or `--role witness,router`).
-pub struct MeshedWitnessNode<Id: MeshIdentity + 'static> {
+/// Running dedicated witness node (`--role witness` or `--role witness,router`) over `Durability`.
+pub struct MeshedWitness<Id: MeshIdentity + 'static, Durability: HubDurability = NodeDurability> {
     lifecycle: AppLifecycle<ConfiguredIdentity<Id>>,
-    durability: NodeDurability,
+    durability: Durability,
     witness_ingress: ActorRef<WitnessIngress>,
-    escrow_sweeper: EscrowSweeperHandle<FjallEscrowStore>,
-    kel_logs: Entities<KelEntity, FjallStore, KelCborCodec, Infallible, BackendSnapshots>,
+    escrow_sweeper: EscrowSweeperHandle<Durability::Escrow>,
+    kel_logs: Entities<KelEntity, Durability::Events, KelCborCodec, Infallible, BackendSnapshots>,
     directory_handle: MeshDirectoryHandle,
     directory_refresher: DirectoryRefresherHandle<Id>,
     sync_worker: DirectorySyncWorker<Id>,
@@ -92,7 +93,10 @@ pub struct MeshedWitnessNode<Id: MeshIdentity + 'static> {
     receipt_publisher: Arc<TopicPublisher<WitnessReceipted, Id>>,
 }
 
-impl<Id: MeshIdentity + 'static> MeshedWitnessNode<Id> {
+/// Running dedicated witness node backed by Fjall (`Durability::SyncAll`).
+pub type MeshedWitnessNode<Id> = MeshedWitness<Id, NodeDurability>;
+
+impl<Id: MeshIdentity + 'static, Durability: HubDurability> MeshedWitness<Id, Durability> {
     /// Handle requesting graceful stop.
     #[must_use]
     pub fn stop_handle(&self) -> StopHandle {
@@ -113,7 +117,7 @@ impl<Id: MeshIdentity + 'static> MeshedWitnessNode<Id> {
 
     /// Periodic escrow TTL sweeper handle.
     #[must_use]
-    pub const fn escrow_sweeper(&self) -> &EscrowSweeperHandle<FjallEscrowStore> {
+    pub const fn escrow_sweeper(&self) -> &EscrowSweeperHandle<Durability::Escrow> {
         &self.escrow_sweeper
     }
 
@@ -147,11 +151,17 @@ impl<Id: MeshIdentity + 'static> MeshedWitnessNode<Id> {
         &self.mesh_control
     }
 
-    /// Withdraw topics, shut down actors and mesh session, and close Fjall cleanly.
+    /// Companion side tables.
+    #[must_use]
+    pub fn side_tables(&self) -> &Durability::SideTables {
+        self.durability.side_tables()
+    }
+
+    /// Withdraw topics, shut down actors and mesh session, and close storage cleanly.
     ///
     /// # Errors
-    /// Returns [`HubShutdownError`] if shutdown or Fjall close fails.
-    pub async fn shutdown(self) -> Result<(), HubShutdownError> {
+    /// Returns `Durability::ShutdownFault` if shutdown or store close fails.
+    pub async fn shutdown(self) -> Result<(), Durability::ShutdownFault> {
         let Self {
             lifecycle,
             durability,
@@ -172,9 +182,8 @@ impl<Id: MeshIdentity + 'static> MeshedWitnessNode<Id> {
         drop(witness_ingress);
         drop(escrow_sweeper);
         drop(kel_logs);
-        let app_result = lifecycle.shutdown().await;
-        let storage_result = durability.close().await;
-        combine_shutdown_results(app_result, storage_result)
+        let stopped = lifecycle.shutdown().await;
+        durability.close_after(stopped).await
     }
 }
 
@@ -183,10 +192,6 @@ impl<Id: MeshIdentity + 'static> MeshedWitnessNode<Id> {
 ///
 /// # Errors
 /// Returns [`HubStartupError`] if storage, mesh startup, or topic publishing fails.
-#[allow(
-    clippy::too_many_lines,
-    reason = "single unified static Bombay App builder graph for dedicated witness role"
-)]
 pub async fn start_meshed_witness<Id, Signer>(
     data_dir: impl AsRef<Path>,
     config: DedicatedWitnessConfig,
@@ -198,22 +203,53 @@ where
     Id: MeshIdentity + 'static,
     Signer: WitnessSigner + Clone + Sync + 'static,
 {
-    let kel_host = kel_hosting(
-        config.witness.snapshot_cadence,
-        config.witness.idle_passivate_after,
-    )?;
-    let receipt_topic = TopicName::try_from(SeloTopic::WitnessReceipted)?;
-    let receipt_cfg = gated_topic_config("selo-witness-receipted")?;
-
     let durability = NodeDurability::open(data_dir).await?;
-    let store_config = durability.store_config();
+    let started =
+        boxed_startup(|| start_witness_over(durability, config, identity, signer, directory)).await;
+    Ok(started?)
+}
 
-    let receipts = durability.side_tables().receipts();
+/// Start a dedicated witness node over the opened `durability`, which is closed again if startup
+/// fails.
+#[allow(
+    clippy::too_many_lines,
+    reason = "single unified static Bombay App builder graph for dedicated witness role"
+)]
+pub(crate) async fn start_witness_over<Id, Durability, Signer>(
+    durability: Durability,
+    config: DedicatedWitnessConfig,
+    identity: Id,
+    signer: Signer,
+    directory: RoleDirectoryWiring,
+) -> Result<MeshedWitness<Id, Durability>, HubGraphFault>
+where
+    Id: MeshIdentity + 'static,
+    Durability: HubDurability,
+    Signer: WitnessSigner + Clone + Sync + 'static,
+{
+    let init = (|| -> Result<_, HubGraphFault> {
+        Ok((
+            kel_hosting(
+                config.witness.snapshot_cadence,
+                config.witness.idle_passivate_after,
+            )?,
+            TopicName::try_from(SeloTopic::WitnessReceipted)?,
+            gated_topic_config("selo-witness-receipted")?,
+        ))
+    })();
+    let (kel_host, receipt_topic, receipt_cfg) = match init {
+        Ok(init) => init,
+        Err(err) => {
+            durability.abandon().await;
+            return Err(err);
+        }
+    };
+
+    let store_config = durability.store_config();
+    let receipts = durability.receipts();
     let receipts_for_query = receipts.clone();
-    let escrow = durability
-        .side_tables()
-        .escrow(config.witness.escrow_limits);
-    let dir_store = durability.side_tables().mesh_directory();
+    let escrow = durability.escrow(config.witness.escrow_limits);
+    let dir_store = durability.mesh_directory();
     let witness_cfg = config.witness.clone();
     let witness_aid_for_query = config.witness.witness_aid.clone();
     let escrow_for_sweeper = escrow.clone();
@@ -284,8 +320,14 @@ where
                 let logs = ctx.entities::<KelEntity, _>();
                 let announcer =
                     TopicReceiptAnnouncer::new(ctx.topic_publisher::<WitnessReceipted, _>());
-                let service =
-                    fjall_witness_service(logs, signer, receipts, escrow, announcer, &witness_cfg);
+                let service = compose_witness_service(
+                    logs,
+                    signer,
+                    receipts,
+                    escrow,
+                    announcer,
+                    &witness_cfg,
+                );
                 WitnessActor::new(witness_cfg.in_flight)
                     .with_max_signable_body_bytes(witness_cfg.max_signable_body_bytes)
                     .stop_on_shutdown()
@@ -330,7 +372,7 @@ where
             .actor_with(move |ctx| {
                 custody_watch
                     .probe(EscrowSweeperHandle::new(
-                        ctx.actor::<EscrowSweepActor<FjallEscrowStore>, _>(),
+                        ctx.actor::<EscrowSweepActor<Durability::Escrow>, _>(),
                     ))
                     .supervise()
             })
@@ -340,8 +382,8 @@ where
     let prepared = match prepared {
         Ok(prepared) => prepared,
         Err(err) => {
-            let _ = durability.close().await;
-            return Err(HubStartupError::App(err));
+            durability.abandon().await;
+            return Err(HubGraphFault::App(err));
         }
     };
 
@@ -352,14 +394,14 @@ where
     let app = match prepared.expose_mesh().await {
         Ok(app) => app,
         Err(err) => {
-            let _ = durability.close().await;
-            return Err(HubStartupError::App(err));
+            durability.abandon().await;
+            return Err(HubGraphFault::App(err));
         }
     };
 
     let witness_ingress = app.actor::<WitnessIngress, _>();
     let escrow_sweeper =
-        EscrowSweeperHandle::new(app.actor::<EscrowSweepActor<FjallEscrowStore>, _>());
+        EscrowSweeperHandle::new(app.actor::<EscrowSweepActor<Durability::Escrow>, _>());
     let kel_logs = app.entities::<KelEntity, _>();
     let directory_handle =
         MeshDirectoryHandle::new(app.actor::<StopOnShutdown<MeshDirectoryActor>, _>());
@@ -377,7 +419,7 @@ where
     let mesh_control = app.mesh_control();
     let receipt_publisher = app.registered_topic_publisher::<WitnessReceipted, _>();
 
-    Ok(MeshedWitnessNode {
+    Ok(MeshedWitness {
         lifecycle: app.into_lifecycle(),
         durability,
         witness_ingress,

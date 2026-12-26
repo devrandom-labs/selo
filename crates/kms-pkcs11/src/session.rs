@@ -182,3 +182,103 @@ fn describe_slot(pkcs11: &Pkcs11, slot: Slot) -> Result<String, Pkcs11SidecarErr
         token_info.label().trim()
     ))
 }
+
+#[cfg(test)]
+mod tests {
+    use std::env;
+    use std::error::Error;
+    use std::fs;
+    use std::process::Command;
+
+    use tempfile::TempDir;
+
+    use super::*;
+
+    #[test]
+    fn module_login_resolves_slot_id_describes_token_and_verifies_login_state()
+    -> Result<(), Box<dyn Error>> {
+        if env::var_os("SELO_KMS_SESSION_UNIT_ISOLATED").is_none() {
+            let temp = TempDir::new()?;
+            let tokens = temp.path().join("tokens");
+            fs::create_dir_all(&tokens)?;
+            let conf = temp.path().join("softhsm2.conf");
+            fs::write(
+                &conf,
+                format!(
+                    "directories.tokendir = {}\nobjectstore.backend = file\nlog.level = ERROR\n",
+                    tokens.display()
+                ),
+            )?;
+            let init = Command::new("softhsm2-util")
+                .env("SOFTHSM2_CONF", &conf)
+                .args([
+                    "--init-token",
+                    "--free",
+                    "--label",
+                    "unit-slot-token",
+                    "--so-pin",
+                    "87654321",
+                    "--pin",
+                    "654321",
+                ])
+                .status()?;
+            assert!(init.success(), "softhsm2-util --init-token must succeed");
+            let child = Command::new(env::current_exe()?)
+                .env("SELO_KMS_SESSION_UNIT_ISOLATED", "1")
+                .env("SOFTHSM2_CONF", &conf)
+                .args([
+                    "--exact",
+                    "session::tests::module_login_resolves_slot_id_describes_token_and_verifies_login_state",
+                    "--nocapture",
+                ])
+                .status()?;
+            assert!(child.success(), "isolated SoftHSM session unit test failed");
+            return Ok(());
+        }
+        let module_path = Path::new(
+            &env::var("SOFTHSM2_MODULE")
+                .map_err(|_missing| "SOFTHSM2_MODULE must be set in nix develop")?,
+        )
+        .to_path_buf();
+
+        let login = ModuleLogin::load(
+            &module_path,
+            &TokenChoice::Label("unit-slot-token"),
+            AuthPin::new("654321".into()),
+        )?;
+        let actual_slot_id = login.slot.id();
+        let description = login.slot_description().to_owned();
+        assert!(
+            description.contains(&format!("slot {actual_slot_id}"))
+                && description.contains("unit-slot-token"),
+            "slot_description must include slot id and token label, got: {description}"
+        );
+
+        let found = find_slot(&login.pkcs11, &TokenChoice::Slot(actual_slot_id))?;
+        assert_eq!(found, login.slot);
+        let missing = find_slot(
+            &login.pkcs11,
+            &TokenChoice::Slot(actual_slot_id.wrapping_add(999_999)),
+        );
+        assert!(
+            matches!(missing, Err(Pkcs11SidecarError::TokenNotFound { .. })),
+            "mismatched slot id must return TokenNotFound, got {missing:?}"
+        );
+
+        let public_session = login.pkcs11.open_ro_session(login.slot)?;
+        let unlogged = TokenSession::check_logged_in(&public_session);
+        assert!(
+            matches!(
+                unlogged,
+                Err(TokenError::Pkcs11(RvError::UserNotLoggedIn, _))
+            ),
+            "RoPublic session must fail check_logged_in, got {unlogged:?}"
+        );
+        drop(public_session);
+
+        let logged_in = login.log_in()?;
+        TokenSession::check_logged_in(&logged_in)?;
+        let _ = logged_in.logout();
+        Ok(())
+    }
+}
