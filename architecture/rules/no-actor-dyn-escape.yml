@@ -1,0 +1,62 @@
+id: no-actor-dyn-escape
+language: Rust
+severity: error
+message: Selo actor runtime crates must not escape actor mailboxes through `dyn` trait objects such as `Arc<dyn ...Port>` or `Pin<Box<dyn Future>>`; only `dyn std::error::Error` / `dyn core::error::Error` is allowed.
+note: |-
+  Source: AGENTS.md rule #10, Zero Escape. The other no-actor-escape bans cover every
+  `crates/*/src`; this one keeps its audited runtime-crate scope because `selo-verify`
+  (`#![no_std]`, HLD §3.1) borrows `&dyn CredentialSchema` for schema validation.
+  Fix: Use `#[bombay::actor]` / `#[bombay::actor(remote)]` (`CallContext`, `ReplyHandle`), `Entities<A>`, `KeyedPool`, `FifoPool`, `DynamicSupervisor`, `Topic`, `MnesisReminders`, and `Service<Op, U>`. If `bombay-rs` lacks a primitive, implement it upstream in `devrandom-labs/bombay` first.
+files:
+  - crates/bombay/src/**/*.rs
+  - crates/actors/src/**/*.rs
+  - crates/node/src/**/*.rs
+  - crates/kms-pkcs11/src/**/*.rs
+  - crates/push/src/**/*.rs
+  - crates/gateway/src/**/*.rs
+  - crates/dev/src/**/*.rs
+  - crates/mobile/src/**/*.rs
+utils:
+  # Only pure `#[cfg(test)]`, `#[cfg(kani)]`, or `#[cfg(any(test, kani))]` modules are exempt;
+  # mixed production modules like `#[cfg(any(test, unix))]` or `#[cfg(any(test, true))]` are scanned!
+  cfg-test-attr:
+    kind: attribute_item
+    has:
+      kind: attribute
+      all:
+        - has: {kind: identifier, regex: '^(r#)?cfg$'}
+        - has:
+            field: arguments
+            kind: token_tree
+            all:
+              - has: {kind: identifier, regex: '^(r#)?(test|kani)$', stopBy: end}
+              - not:
+                  has:
+                    stopBy: end
+                    not:
+                      any:
+                        - {regex: '^(\(|\)|,)$'}
+                        - {kind: token_tree}
+                        - {kind: line_comment}
+                        - {kind: block_comment}
+                        - {kind: identifier, regex: '^(r#)?(test|kani|any)$'}
+  cfg-test-mod:
+    kind: mod_item
+    follows:
+      matches: cfg-test-attr
+      stopBy:
+        not:
+          any:
+            - {kind: attribute_item}
+            - {kind: line_comment}
+            - {kind: block_comment}
+  in-cfg-test:
+    any:
+      - matches: cfg-test-mod
+      - inside: {matches: cfg-test-mod, stopBy: end}
+rule:
+  all:
+    - not: {matches: in-cfg-test}
+    - kind: dynamic_type
+      not:
+        regex: '(^|[[:space:]])(::)?(std|core)::error::Error([[:space:]]|\+|$)'

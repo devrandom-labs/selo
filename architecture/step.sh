@@ -727,26 +727,43 @@ fi
 if [ -f "$here/design/fitness.sh" ] && printf '%s\n' "$changed_files" | grep -Eq '^crates/[^/]+/src/.*\.rs$'; then
   base_fit=$(bash "$here/design/fitness.sh" "$merge_base" crates)
   head_fit=$(bash "$here/design/fitness.sh" HEAD crates)
-  hard_regressions=$(awk -F '\t' '
+  # Unbypassable signals: no `Design:` trailer can justify a rise.
+  hard_signals='dyn-erasure raw-lock raw-tokio-spawn manual-remote-actor deref-polymorphism hand-rolled-jwk-json ticket-map-worker raw-behavior-impl in-actor-command-queue unsupervised-app-actor'
+  for signal in $hard_signals; do
+    if ! grep -q "^${signal}"$'\t''[0-9][0-9]*$' <<< "$base_fit" || ! grep -q "^${signal}"$'\t''[0-9][0-9]*$' <<< "$head_fit"; then
+      echo "error[step-internal]: architecture/design/fitness.sh did not report hard signal '$signal' (failing closed)" >&2
+      exit 1
+    fi
+  done
+  # shellcheck disable=SC2016
+  ratchet_awk='
+    BEGIN { n = split(hard_signals, names, " "); for (i = 1; i <= n; i++) hard[names[i]] = 1 }
     NR == FNR { before[$1] = $2 + 0; next }
-    ($1 == "dyn-erasure" || $1 == "raw-lock" || $1 == "raw-tokio-spawn" || $1 == "manual-remote-actor" || $1 == "deref-polymorphism" || $1 == "hand-rolled-jwk-json") && ($2 + 0) > (before[$1] + 0) {
+    (want_hard ? ($1 in hard) : !($1 in hard)) && ($2 + 0) > (before[$1] + 0) {
       printf "  %s: %d -> %d (+%d)\n", $1, before[$1] + 0, $2 + 0, ($2 - before[$1])
     }
-  ' <(printf '%s\n' "$base_fit") <(printf '%s\n' "$head_fit"))
+  '
+  hard_regressions=$(awk -F '\t' -v hard_signals="$hard_signals" -v want_hard=1 "$ratchet_awk" \
+    <(printf '%s\n' "$base_fit") <(printf '%s\n' "$head_fit"))
   if [ -n "$hard_regressions" ]; then
-    echo 'error[actor-purity-ratchet]: unbypassable actor-purity / anti-hand-rolling regressions detected in crates/ (zero Design: bypass):'
+    echo 'error[actor-purity-ratchet]: unbypassable actor-purity / OTP-supervision / anti-hand-rolling regressions detected in crates/ (zero Design: bypass):'
     echo "$hard_regressions"
-    echo 'note: Source: AGENTS.md rules #4 & #10 (Zero Hand-Rolling & Pure Bombay Actor Law).'
-    echo '      Fix: use pure Bombay actors/entities/pools/Service interpreters and cesr::crypto::jwk / JOSE crates instead of hand-rolling.'
-    echo '           If bombay-rs lacks a primitive, file an upstream-request in devrandom-labs/bombay and exit STEP blocked devrandom-labs/bombay#N.'
+    echo 'note: Source: AGENTS.md rules #4 & #10 (Zero Hand-Rolling & Canonical OTP Supervision / Zero-Ad-Hoc Actor Law).'
+    echo '      Every actor must use one of the 5 canonical supervised Bombay OTP constructs:'
+    echo '        1. supervised method actor: #[bombay::actor] / #[bombay::actor(remote)] + .supervise() / .restart_limit(..) (+ .expose())'
+    echo '        2. supervised FIFO pool: .workers(n).supervise() (+ .backlog(..), .expose())'
+    echo '        3. supervised keyed pool: .keyed_workers(n).supervise() + .retention(KeyRetentionPolicy::EvictIdleLru) (+ .expose_keyed())'
+    echo '        4. bounded hosted entities: AggregateHosting::new(..).idle_passivate_after(..) + StoreFaultEscalation,'
+    echo '           or VirtualActorsSpec::with_factory(policy, ..)'
+    echo '        5. dynamic session/ceremony supervisor: App::dynamic_supervisor(DynamicSupervisorPolicy::standard())'
+    echo '      .every(..) / .with_periodic(..) only for periodic timer actors, never request/reply RPC workers.'
+    echo '      Never add a raw impl Behavior, a *Ticket-keyed / CallReply-valued map worker, an in-actor VecDeque<*Command>'
+    echo '      queue, or an unsupervised .actor(..) / .actor_with(..) registration; use cesr::crypto::jwk / JOSE crates for JWKs.'
+    echo '      Upstream first: if bombay-rs lacks a primitive, file an upstream-request in devrandom-labs/bombay and exit STEP blocked devrandom-labs/bombay#N.'
     failed=1
   fi
-  regressions=$(awk -F '\t' '
-    NR == FNR { before[$1] = $2 + 0; next }
-    !($1 == "dyn-erasure" || $1 == "raw-lock" || $1 == "raw-tokio-spawn" || $1 == "manual-remote-actor" || $1 == "deref-polymorphism" || $1 == "hand-rolled-jwk-json") && ($2 + 0) > (before[$1] + 0) {
-      printf "  %s: %d -> %d (+%d)\n", $1, before[$1] + 0, $2 + 0, ($2 - before[$1])
-    }
-  ' <(printf '%s\n' "$base_fit") <(printf '%s\n' "$head_fit"))
+  regressions=$(awk -F '\t' -v hard_signals="$hard_signals" -v want_hard=0 "$ratchet_awk" \
+    <(printf '%s\n' "$base_fit") <(printf '%s\n' "$head_fit"))
   if [ -n "$regressions" ]; then
     design_reasons=$(git log --format='%(trailers:key=Design,valueonly,unfold)' "$base..HEAD")
     if ! grep -q '[^[:space:]]' <<< "$design_reasons"; then

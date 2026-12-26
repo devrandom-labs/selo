@@ -209,6 +209,9 @@ rule:
 ---
 id: test-module
 language: Rust
+# Blank pure `#[cfg(test)]`, `#[cfg(kani)]`, and `#[cfg(any(test, kani))]` module
+# bodies, matching cfg-test-attr in architecture/rules/*.yml. Mixed attributes such
+# as `#[cfg(any(test, unix))]` or `#[cfg(any(test, true))]` keep their bodies.
 rule:
   kind: declaration_list
   pattern: $BODY
@@ -225,14 +228,16 @@ rule:
               field: arguments
               kind: token_tree
               all:
-                - has: {kind: identifier, regex: '^(r#)?test$'}
+                - has: {kind: identifier, regex: '^(r#)?(test|kani)$', stopBy: end}
                 - not:
                     has:
+                      stopBy: end
                       not:
                         any:
                           - {regex: '^(\(|\)|,)$'}
+                          - {kind: token_tree}
                           - {kind: 'line_comment, block_comment'}
-                          - {kind: identifier, regex: '^(r#)?test$'}
+                          - {kind: identifier, regex: '^(r#)?(test|kani|any)$'}
       stopBy:
         not: {any: [{kind: attribute_item}, {kind: line_comment}, {kind: block_comment}]}
 transform:
@@ -458,3 +463,241 @@ rule:
   any:
     - inside: {kind: function_item, stopBy: end, has: {field: name, pattern: $SCOPE}}
     - kind: field_expression
+---
+# OTP anti-ad-hoc signals (AGENTS.md rule #10). fitness.sh counts each one and
+# step.sh ratchets them under error[actor-purity-ratchet] with no Design: bypass.
+# A hand-written mailbox loop: `impl Behavior for X`, matched on the trait's AST
+# kind so multi-line headers, `bombay::Behavior`, and `Behavior <Scope>` with a
+# space before the generics all count, while `impl RetryBehavior for X` does not.
+# A trait impl whose body declares both `type Protocol` and `fn transition` is a
+# Behavior impl under any re-exported or wrapped trait path.
+id: otp-raw-behavior-impl
+language: Rust
+utils:
+  behavior-name: {regex: '^(r#)?Behavior$'}
+  behavior-path:
+    any:
+      - {kind: type_identifier, matches: behavior-name}
+      - {kind: scoped_type_identifier, has: {field: name, matches: behavior-name}}
+  behavior-trait:
+    any:
+      - matches: behavior-path
+      - {kind: generic_type, has: {field: type, matches: behavior-path}}
+  protocol-type:
+    kind: 'associated_type, type_item'
+    has: {field: name, regex: '^(r#)?Protocol$'}
+  transition-fn:
+    kind: function_item
+    has: {field: name, regex: '^(r#)?transition$'}
+rule:
+  kind: impl_item
+  any:
+    - has: {field: trait, matches: behavior-trait}
+    - has:
+        field: body
+        all:
+          - has: {matches: protocol-type}
+          - has: {matches: transition-fn}
+---
+# A copy-pasted ticket-map worker: a `BTreeMap` / `HashMap` / `IndexMap` whose
+# key names a `*Ticket` type anywhere (`MyTicket`, `(Scope, MyTicket)`) or whose
+# value names a reply handle (`CallReply<..>`, `Reply`, `ReplyHandle<..>`).
+id: otp-ticket-map-worker
+language: Rust
+utils:
+  non-comment: {not: {kind: 'line_comment, block_comment'}}
+  map-name: {regex: '^(r#)?(BTreeMap|HashMap|IndexMap)$'}
+  ticket-type: {kind: type_identifier, regex: 'Ticket$'}
+  reply-type: {kind: type_identifier, regex: '^(r#)?(CallReply|Reply|ReplyHandle)$'}
+rule:
+  kind: generic_type
+  all:
+    - has:
+        field: type
+        any:
+          - {kind: type_identifier, matches: map-name}
+          - {kind: scoped_type_identifier, has: {field: name, matches: map-name}}
+    - has:
+        field: type_arguments
+        any:
+          - has:
+              nthChild: {position: 1, ofRule: {matches: non-comment}}
+              any:
+                - matches: ticket-type
+                - has: {matches: ticket-type, stopBy: end}
+          - has:
+              nthChild: {position: 2, ofRule: {matches: non-comment}}
+              any:
+                - matches: reply-type
+                - has: {matches: reply-type, stopBy: end}
+---
+# An unbounded in-actor command queue: a named field, tuple-struct field, or
+# tuple-variant field holding `VecDeque<..Command|Submission|Request|Call|Reply..>`.
+# Sliding-window history such as `VecDeque<StoreInstant>` or `VecDeque<CommandSaid>`
+# does not match.
+id: otp-in-actor-command-queue
+language: Rust
+utils:
+  command-deque:
+    kind: generic_type
+    all:
+      - has:
+          field: type
+          any:
+            - {kind: type_identifier, regex: '^(r#)?VecDeque$'}
+            - {kind: scoped_type_identifier, has: {field: name, regex: '^(r#)?VecDeque$'}}
+      - has:
+          field: type_arguments
+          has:
+            stopBy: end
+            kind: type_identifier
+            regex: '(Command|Submission|Request|Call|Reply|CallReply)$'
+  holds-command-deque:
+    any:
+      - matches: command-deque
+      - has: {matches: command-deque, stopBy: end}
+rule:
+  any:
+    - kind: field_declaration
+      has: {field: type, matches: holds-command-deque}
+    - kind: 'generic_type, tuple_type, reference_type, pointer_type, array_type, scoped_type_identifier'
+      matches: holds-command-deque
+      inside: {kind: ordered_field_declaration_list}
+---
+# An App registration `.actor(reg)` / `.actor_with(|ctx| reg)` / UFCS
+# `App::actor(app, reg)` whose registered value carries no supervision marker.
+# Only the receiver spine of the registered value is read: a method call's
+# receiver, `?`, and parentheses. Arguments, closures passed as arguments, and
+# non-tail block statements never count, so `MyIngress::new(x.supervise())` and
+# `{ let _decoy = A.supervise(); B }.expose()` stay unsupervised. A spine marker
+# is a `.supervise()` / `.restart_limit(..)` / `.with_periodic(..)` / `.every(..)`
+# method call or a `VirtualActorsSpec::..` / `AggregateHosting::..` /
+# `*_hosting(..)` root constructor. The audited `AggregateHosting` bindings
+# (`kel_host`, ..) count only as the whole registered value. A block, closure,
+# or `if` counts when it has no early `return`, and an `if` needs an `else`
+# whose branches are both supervised. The zero-argument lookup
+# `ctx.actor::<A, _>()` never matches.
+id: otp-unsupervised-app-actor
+language: Rust
+utils:
+  non-comment: {not: {kind: 'line_comment, block_comment'}}
+  supervision-method:
+    kind: field_expression
+    has: {field: field, regex: '^(r#)?(supervise|restart_limit|with_periodic|every)$'}
+  root-type:
+    any:
+      - {kind: 'identifier, type_identifier', regex: '^(r#)?(VirtualActorsSpec|AggregateHosting)$'}
+      - kind: 'scoped_identifier, scoped_type_identifier'
+        has: {field: name, regex: '^(r#)?(VirtualActorsSpec|AggregateHosting)$'}
+      - {kind: generic_type, has: {field: type, matches: root-type}}
+      - {kind: bracketed_type, has: {matches: root-type}}
+      - {kind: qualified_type, has: {field: type, matches: root-type}}
+  hosting-fn-name:
+    regex: '^(r#)?(kel|handle|bada_directory|duplicity|issuer_tel_quota|tel_registry|credential_status)_hosting$'
+  root-constructor:
+    any:
+      - {kind: scoped_identifier, has: {field: path, matches: root-type}}
+      - {kind: identifier, matches: hosting-fn-name}
+      - {kind: scoped_identifier, has: {field: name, matches: hosting-fn-name}}
+  marker-callee:
+    any:
+      - matches: supervision-method
+      - matches: root-constructor
+      - kind: generic_function
+        has:
+          field: function
+          any:
+            - matches: supervision-method
+            - matches: root-constructor
+  # Walks only call_expression -> function (field_expression, or generic_function
+  # -> field_expression) -> value, `?`, and parentheses; never into arguments.
+  supervised-chain:
+    any:
+      - kind: call_expression
+        has: {field: function, matches: marker-callee}
+      - kind: call_expression
+        has:
+          field: function
+          any:
+            - {kind: field_expression, has: {field: value, matches: supervised-chain}}
+            - kind: generic_function
+              has:
+                field: function
+                kind: field_expression
+                has: {field: value, matches: supervised-chain}
+      - {kind: try_expression, has: {matches: supervised-chain}}
+      - {kind: parenthesized_expression, has: {matches: supervised-chain}}
+  no-early-return:
+    not:
+      has:
+        kind: return_expression
+        stopBy: {kind: 'closure_expression, function_item, async_block'}
+  supervised-value:
+    any:
+      - matches: supervised-chain
+      - {kind: identifier, regex: '^(r#)?(kel|handle|directory|duplicity|quota|tel|cred)_host$'}
+      - {kind: parenthesized_expression, has: {matches: supervised-value}}
+      - kind: block
+        all:
+          - matches: no-early-return
+          - not: {has: {kind: label}}
+          - has:
+              matches: supervised-value
+              nthChild: {position: 1, reverse: true, ofRule: {matches: non-comment}}
+      - kind: closure_expression
+        all:
+          - matches: no-early-return
+          - has: {field: body, matches: supervised-value}
+      - kind: if_expression
+        all:
+          - matches: no-early-return
+          - has: {field: consequence, matches: supervised-value}
+          - has: {field: alternative, kind: else_clause, has: {matches: supervised-value}}
+  registration-method:
+    kind: field_expression
+    has: {field: field, regex: '^(r#)?(actor|actor_with)$'}
+  app-type:
+    any:
+      - {kind: 'identifier, type_identifier', regex: '^(r#)?App$'}
+      - {kind: 'scoped_identifier, scoped_type_identifier', has: {field: name, regex: '^(r#)?App$'}}
+      - {kind: generic_type, has: {field: type, matches: app-type}}
+      - {kind: bracketed_type, has: {matches: app-type}}
+      - {kind: qualified_type, has: {field: type, matches: app-type}}
+  ufcs-registration:
+    kind: scoped_identifier
+    all:
+      - has: {field: name, regex: '^(r#)?(actor|actor_with)$'}
+      - has: {field: path, matches: app-type}
+rule:
+  kind: call_expression
+  any:
+    - all:
+        - has:
+            field: function
+            any:
+              - matches: registration-method
+              - {kind: generic_function, has: {field: function, matches: registration-method}}
+        - has:
+            field: arguments
+            all:
+              - has: {nthChild: {position: 1, ofRule: {matches: non-comment}}}
+              - not: {has: {nthChild: {position: 2, ofRule: {matches: non-comment}}}}
+              - not:
+                  has:
+                    nthChild: {position: 1, ofRule: {matches: non-comment}}
+                    matches: supervised-value
+    - all:
+        - has:
+            field: function
+            any:
+              - matches: ufcs-registration
+              - {kind: generic_function, has: {field: function, matches: ufcs-registration}}
+        - has:
+            field: arguments
+            all:
+              - has: {nthChild: {position: 2, ofRule: {matches: non-comment}}}
+              - not: {has: {nthChild: {position: 3, ofRule: {matches: non-comment}}}}
+              - not:
+                  has:
+                    nthChild: {position: 2, ofRule: {matches: non-comment}}
+                    matches: supervised-value
