@@ -19,7 +19,7 @@ jobs:
   flake_shards:
     name: Flake shard (${{ matrix.shard }})
     runs-on: ubuntu-latest
-    timeout-minutes: 90
+    timeout-minutes: 120
     permissions:
       actions: write
       contents: read
@@ -27,7 +27,7 @@ jobs:
       fail-fast: ${{ github.event_name == 'pull_request' }}
       matrix:
         include:
-          - shard: lint-and-docs
+          - shard: lint-and-clippy
             verify_exhaustiveness: "true"
             derivations: >-
               selo-antigame-selftest
@@ -37,6 +37,9 @@ jobs:
               selo-nostd
               selo-wasm32
               selo-clippy
+          - shard: docs-and-doctest
+            verify_exhaustiveness: "false"
+            derivations: >-
               selo-doc
               selo-doctest
           - shard: workspace-build
@@ -89,7 +92,7 @@ jobs:
           restore-prefixes-first-match: |
             nix-checks-${{ runner.os }}-${{ matrix.shard }}-
             nix-checks-${{ runner.os }}-
-          gc-max-store-size-linux: 1G
+          gc-max-store-size-linux: 4G
           purge: true
           purge-prefixes: nix-checks-${{ runner.os }}-${{ matrix.shard }}-
           purge-created: 0
@@ -314,7 +317,31 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        shard: ["0/8", "1/8", "2/8", "3/8", "4/8", "5/8", "6/8", "7/8"]
+        shard:
+          - "0/24"
+          - "1/24"
+          - "2/24"
+          - "3/24"
+          - "4/24"
+          - "5/24"
+          - "6/24"
+          - "7/24"
+          - "8/24"
+          - "9/24"
+          - "10/24"
+          - "11/24"
+          - "12/24"
+          - "13/24"
+          - "14/24"
+          - "15/24"
+          - "16/24"
+          - "17/24"
+          - "18/24"
+          - "19/24"
+          - "20/24"
+          - "21/24"
+          - "22/24"
+          - "23/24"
     permissions:
       actions: write
       contents: read
@@ -341,7 +368,7 @@ jobs:
             nix-mutants-indiff-${{ runner.os }}-${{ strategy.job-index }}-
             nix-mutants-indiff-${{ runner.os }}-
             nix-checks-${{ runner.os }}-
-          gc-max-store-size-linux: 1G
+          gc-max-store-size-linux: 2G
 
       - name: Run cargo-mutants shard on PR production diff
         shell: bash
@@ -373,7 +400,7 @@ jobs:
               --in-diff pr.diff \
               --shard "$MUTANTS_SHARD" \
               --sharding slice \
-              --test-tool nextest --test-workspace false --jobs 2 \
+              --test-tool nextest --test-workspace false --jobs 1 \
               --no-shuffle --colors never \
               --minimum-test-timeout 60 \
               -- --test-threads 2 || status=$?

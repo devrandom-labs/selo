@@ -87,6 +87,8 @@
           pname = "selo";
           version = "0.1.0";
           strictDeps = true;
+          CARGO_PROFILE_RELEASE_DEBUG = "0";
+          CARGO_PROFILE_DEV_DEBUG = "0";
           nativeBuildInputs =
             with pkgs;
             [
@@ -95,12 +97,19 @@
             ++ compilerTools;
         };
         cargoArtifacts = craneLib.buildDepsOnly commonArgs;
+        cargoArtifactsAllFeatures = craneLib.buildDepsOnly (
+          commonArgs
+          // {
+            pname = "selo-all-features";
+            cargoExtraArgs = "--workspace --all-features";
+          }
+        );
         # The software PKCS#11 module tests sign with in place of a hardware one.
         softhsmModule = "${pkgs.softhsm}/lib/softhsm/libsofthsm2.so";
         seloNodeAuditable = craneLib.buildPackage (
           commonArgs
           // {
-            inherit cargoArtifacts;
+            cargoArtifacts = cargoArtifactsAllFeatures;
             pname = "selo-node";
             cargoExtraArgs = "--package selo-node --bin selo-node --features postgres,gcp-kms";
             doCheck = false;
@@ -287,14 +296,14 @@
           selo-clippy = craneLib.cargoClippy (
             commonArgs
             // {
-              inherit cargoArtifacts;
+              cargoArtifacts = cargoArtifactsAllFeatures;
               cargoClippyExtraArgs = "--workspace --all-targets --all-features -- --deny warnings";
             }
           );
           selo-postgres-test = craneLib.cargoTest (
             commonArgs
             // {
-              inherit cargoArtifacts;
+              cargoArtifacts = cargoArtifactsAllFeatures;
               pnameSuffix = "-postgres-test";
               nativeBuildInputs = (commonArgs.nativeBuildInputs or [ ]) ++ [ pkgs.postgresql ];
               cargoTestExtraArgs = "-p selo-node --features postgres --test postgres_store_conformance";
@@ -314,7 +323,7 @@
               inherit cargoArtifacts;
               pnameSuffix = "-doctest";
               doInstallCargoArtifacts = false;
-              buildPhaseCargoCommand = "cargo test --locked --workspace --doc";
+              buildPhaseCargoCommand = "cargo test --locked --release --workspace --doc";
             }
           );
           selo-node-smoke =

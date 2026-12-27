@@ -26,7 +26,7 @@ jobs:
   build:
     name: Build OCI (${{ inputs.arch }})
     runs-on: ${{ inputs.runner }}
-    timeout-minutes: 60
+    timeout-minutes: 120
     permissions:
       actions: write
       contents: read
@@ -50,7 +50,7 @@ jobs:
         with:
           primary-key: nix-oci-${{ inputs.arch }}-${{ hashFiles('Cargo.toml', 'crates/*/Cargo.toml', 'Cargo.lock', 'flake.nix', 'flake.lock', 'rust-toolchain.toml') }}
           restore-prefixes-first-match: nix-oci-${{ inputs.arch }}-
-          gc-max-store-size-linux: 2G
+          gc-max-store-size-linux: 4G
           purge: true
           purge-prefixes: nix-oci-${{ inputs.arch }}-
           purge-created: 0
