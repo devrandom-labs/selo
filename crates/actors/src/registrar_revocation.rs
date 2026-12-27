@@ -45,14 +45,12 @@ pub enum WithdrawalEnforcement {
 pub struct NoOpRevocationSink;
 
 impl Service<RecordDeviceWithdrawal, StoreFault> for NoOpRevocationSink {
-    type Runner = Self;
+    type Runner = ();
 
-    fn prepare(&mut self) -> Self {
-        *self
-    }
+    fn prepare(&mut self) {}
 
     fn run(
-        _sink: Self,
+        (): (),
         _operation: RecordDeviceWithdrawal,
     ) -> impl Future<Output = Outcome<RecordDeviceWithdrawal, StoreFault>> + Send + 'static {
         ready(Outcome::Completed(WithdrawalEnforcement::Unverified))
