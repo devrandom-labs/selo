@@ -2,9 +2,13 @@
 //! witness receipts (`R3-H1`), terminal device revocations (`R2-M1`), and scoped pending
 //! cross-controller cut tombstones (`R2-H3`).
 
-use fjall::{PersistMode, Readable, SingleWriterTxDatabase, SingleWriterTxKeyspace};
+use bombay::actors::external::{Outcome, Service};
+use fjall::{Readable, SingleWriterTxDatabase, SingleWriterTxKeyspace, SingleWriterWriteTx};
 use mnesis_store::SerdeFormat;
-use selo_actors::Cbor;
+use selo_actors::{
+    Cbor, LoadDirectoryState, PutPendingTombstone, PutTerminalRevocation, PutVerifiedKel,
+    StoreFault,
+};
 pub use selo_actors::{
     KelPersistOutcome, LoadedDirectoryState, PendingDeviceTombstone, PersistedVerifiedKel,
     TerminalDeviceRevocation, principal_of_controller,
@@ -13,7 +17,10 @@ use selo_bombay::device_principal;
 use selo_core::{ControllerAid, DeviceNodeAid};
 use tokio::task::spawn_blocking;
 
-use crate::side_tables::SideTableFault;
+use crate::side_tables::{
+    SideTableFault, WriteHalt, commit, durable_write, read_record, refused_before_writing,
+    settle_read, settle_write,
+};
 
 const KEL_PREFIX: &[u8] = b"kel:";
 const REVOKED_PREFIX: &[u8] = b"rev:";
@@ -37,7 +44,8 @@ impl FjallMeshDirectoryStore {
     /// Load every persisted verified KEL, terminal revocation, and pending tombstone at startup.
     ///
     /// # Errors
-    /// Returns [`SideTableFault`] if Fjall reading or CBOR decoding fails.
+    /// Returns [`SideTableFault`] if Fjall reading or CBOR decoding fails, or a revocation does
+    /// not name the device it is kept for: a revocation left out would restore a revoked device.
     pub async fn load_all(&self) -> Result<LoadedDirectoryState, SideTableFault> {
         let store = self.clone();
         spawn_blocking(move || store.load_all_sync()).await?
@@ -54,12 +62,15 @@ impl FjallMeshDirectoryStore {
             loaded.kels.insert(record.subject.clone(), record);
         }
         for guard in tx.prefix(&self.keyspace, REVOKED_PREFIX) {
-            let (_key, raw) = guard.into_inner()?;
+            let (key, raw) = guard.into_inner()?;
             let record: TerminalDeviceRevocation =
                 Cbor.deserialize(&raw).map_err(SideTableFault::Record)?;
-            if let Ok(principal) = device_principal(&record.device) {
-                loaded.revoked_devices.insert(principal, record);
+            if *key != *revoked_key(&record.device) {
+                return Err(SideTableFault::MisfiledRevocation);
             }
+            let principal =
+                device_principal(&record.device).map_err(SideTableFault::RevokedDevice)?;
+            loaded.revoked_devices.insert(principal, record);
         }
         for guard in tx.prefix(&self.keyspace, PENDING_CUT_PREFIX) {
             let (_key, raw) = guard.into_inner()?;
@@ -70,50 +81,33 @@ impl FjallMeshDirectoryStore {
         Ok(loaded)
     }
 
-    /// Persist `record` durably (`PersistMode::SyncAll`), atomically promoting any matching
-    /// `(delegator, device)` pending cut tombstone in the same transaction (`R2-H3`).
-    ///
-    /// # Errors
-    /// Returns [`SideTableFault`] if CBOR encoding or Fjall commit fails.
-    pub async fn put_verified_kel(
+    /// Keep a verified log, turning the withdrawal its delegator left pending for its subject
+    /// into a terminal revocation in the same transaction.
+    fn put_verified_kel_write(
         &self,
-        record: PersistedVerifiedKel,
-    ) -> Result<KelPersistOutcome, SideTableFault> {
-        let store = self.clone();
-        spawn_blocking(move || store.put_verified_kel_sync(&record)).await?
-    }
-
-    fn put_verified_kel_sync(
-        &self,
-        record: &PersistedVerifiedKel,
-    ) -> Result<KelPersistOutcome, SideTableFault> {
-        let encoded = Cbor.serialize(record).map_err(SideTableFault::Record)?;
-        let kel_key = kel_key(&record.subject);
-        let mut tx = self
-            .database
-            .write_tx()
-            .durability(Some(PersistMode::SyncAll));
-        tx.insert(&self.keyspace, kel_key, encoded);
-
-        let mut promoted = false;
-        if let Some(delegator) = &record.delegator
-            && let Ok(device) = DeviceNodeAid::parse(&record.subject.to_qb64())
-        {
-            let pcut_key = pending_cut_key(delegator, &device);
-            if tx.get(&self.keyspace, &pcut_key)?.is_some() {
-                tx.remove(&self.keyspace, pcut_key);
-                let revocation = TerminalDeviceRevocation {
-                    device: device.clone(),
-                    controller: delegator.clone(),
-                };
-                let rev_bytes = Cbor
-                    .serialize(&revocation)
-                    .map_err(SideTableFault::Record)?;
-                tx.insert(&self.keyspace, revoked_key(&device), rev_bytes);
-                promoted = true;
-            }
+        put: &PutVerifiedKel,
+    ) -> Result<KelPersistOutcome, WriteHalt<StoreFault>> {
+        let record = &put.record;
+        let encoded = Cbor
+            .serialize(record)
+            .map_err(|fault| refused_before_writing(SideTableFault::Record(fault)))?;
+        let mut tx = durable_write(&self.database);
+        let settled = tombstone_settled_by(record);
+        let promoted = match &settled {
+            Some(tombstone) => tx
+                .get(
+                    &self.keyspace,
+                    pending_cut_key(&tombstone.controller, &tombstone.device),
+                )
+                .map_err(|fault| refused_before_writing(SideTableFault::Engine(fault)))?
+                .is_some(),
+            None => false,
+        };
+        tx.insert(&self.keyspace, kel_key(&record.subject), encoded);
+        if let Some(PendingDeviceTombstone { controller, device }) = settled.filter(|_| promoted) {
+            self.revoke(&mut tx, &TerminalDeviceRevocation { device, controller })?;
         }
-        tx.commit()?;
+        commit(tx)?;
         Ok(if promoted {
             KelPersistOutcome::StoredAndPromotedRevocation
         } else {
@@ -121,61 +115,127 @@ impl FjallMeshDirectoryStore {
         })
     }
 
-    /// Persist a terminal device revocation (`PersistMode::SyncAll`) once `device`'s KEL has
-    /// proven `delegator == controller` (`R2-H3`, `R2-M1`, Low #1).
-    ///
-    /// # Errors
-    /// Returns [`SideTableFault`] if CBOR encoding or Fjall commit fails.
-    pub async fn put_terminal_revocation(
+    fn put_terminal_revocation_write(
         &self,
-        revocation: TerminalDeviceRevocation,
-    ) -> Result<(), SideTableFault> {
-        let store = self.clone();
-        spawn_blocking(move || store.put_terminal_revocation_sync(&revocation)).await?
+        put: &PutTerminalRevocation,
+    ) -> Result<(), WriteHalt<StoreFault>> {
+        let mut tx = durable_write(&self.database);
+        self.revoke(&mut tx, &put.revocation)?;
+        commit(tx)
     }
 
-    fn put_terminal_revocation_sync(
+    /// Keep a pending tombstone, unless its controller's revocation of the device is already
+    /// terminal.
+    fn put_pending_tombstone_write(
         &self,
+        put: &PutPendingTombstone,
+    ) -> Result<(), WriteHalt<StoreFault>> {
+        let tombstone = &put.tombstone;
+        nameable(&tombstone.device)?;
+        let encoded = Cbor
+            .serialize(tombstone)
+            .map_err(|fault| refused_before_writing(SideTableFault::Record(fault)))?;
+        let mut tx = durable_write(&self.database);
+        let revoked: Option<TerminalDeviceRevocation> =
+            read_record(&tx, &self.keyspace, &revoked_key(&tombstone.device))
+                .map_err(refused_before_writing)?;
+        if revoked.is_some_and(|revoked| revoked.controller == tombstone.controller) {
+            return Ok(());
+        }
+        tx.insert(
+            &self.keyspace,
+            pending_cut_key(&tombstone.controller, &tombstone.device),
+            encoded,
+        );
+        commit(tx)
+    }
+
+    /// Keep `revocation` in `tx`, and drop the pending tombstone it settles.
+    fn revoke(
+        &self,
+        tx: &mut SingleWriterWriteTx<'_>,
         revocation: &TerminalDeviceRevocation,
-    ) -> Result<(), SideTableFault> {
-        let encoded = Cbor.serialize(revocation).map_err(SideTableFault::Record)?;
-        let pcut_key = pending_cut_key(&revocation.controller, &revocation.device);
-        let mut tx = self
-            .database
-            .write_tx()
-            .durability(Some(PersistMode::SyncAll));
-        tx.remove(&self.keyspace, pcut_key);
+    ) -> Result<(), WriteHalt<StoreFault>> {
+        nameable(&revocation.device)?;
+        let encoded = Cbor
+            .serialize(revocation)
+            .map_err(|fault| refused_before_writing(SideTableFault::Record(fault)))?;
+        tx.remove(
+            &self.keyspace,
+            pending_cut_key(&revocation.controller, &revocation.device),
+        );
         tx.insert(&self.keyspace, revoked_key(&revocation.device), encoded);
-        tx.commit()?;
         Ok(())
     }
+}
 
-    /// Persist a scoped pending cut tombstone `(controller, device)` when `device`'s KEL is
-    /// not yet known (`R2-H3`). Never revokes an unverified device on its own.
-    ///
-    /// # Errors
-    /// Returns [`SideTableFault`] if CBOR encoding or Fjall commit fails.
-    pub async fn put_pending_tombstone(
-        &self,
-        tombstone: PendingDeviceTombstone,
-    ) -> Result<(), SideTableFault> {
-        let store = self.clone();
-        spawn_blocking(move || store.put_pending_tombstone_sync(&tombstone)).await?
+/// Refuse a write about a `device` no mesh principal can name: the directory it is loaded into
+/// could not hold it.
+fn nameable(device: &DeviceNodeAid) -> Result<(), WriteHalt<StoreFault>> {
+    device_principal(device)
+        .map(drop)
+        .map_err(|fault| WriteHalt::Refused(StoreFault::new(fault)))
+}
+
+/// The withdrawal that the delegator `record` names would have left for its subject, or `None`
+/// for a log that is not a delegated device's.
+fn tombstone_settled_by(record: &PersistedVerifiedKel) -> Option<PendingDeviceTombstone> {
+    let controller = record.delegator.clone()?;
+    let device = DeviceNodeAid::parse(&record.subject.to_qb64()).ok()?;
+    Some(PendingDeviceTombstone { controller, device })
+}
+
+impl Service<LoadDirectoryState, StoreFault> for FjallMeshDirectoryStore {
+    type Runner = Self;
+
+    fn prepare(&mut self) -> Self {
+        self.clone()
     }
 
-    fn put_pending_tombstone_sync(
-        &self,
-        tombstone: &PendingDeviceTombstone,
-    ) -> Result<(), SideTableFault> {
-        let encoded = Cbor.serialize(tombstone).map_err(SideTableFault::Record)?;
-        let key = pending_cut_key(&tombstone.controller, &tombstone.device);
-        let mut tx = self
-            .database
-            .write_tx()
-            .durability(Some(PersistMode::SyncAll));
-        tx.insert(&self.keyspace, key, encoded);
-        tx.commit()?;
-        Ok(())
+    async fn run(store: Self, load: LoadDirectoryState) -> Outcome<LoadDirectoryState, StoreFault> {
+        settle_read(load, move |_| store.load_all_sync()).await
+    }
+}
+
+impl Service<PutVerifiedKel, StoreFault> for FjallMeshDirectoryStore {
+    type Runner = Self;
+
+    fn prepare(&mut self) -> Self {
+        self.clone()
+    }
+
+    async fn run(store: Self, put: PutVerifiedKel) -> Outcome<PutVerifiedKel, StoreFault> {
+        settle_write(put, move |put| store.put_verified_kel_write(put)).await
+    }
+}
+
+impl Service<PutTerminalRevocation, StoreFault> for FjallMeshDirectoryStore {
+    type Runner = Self;
+
+    fn prepare(&mut self) -> Self {
+        self.clone()
+    }
+
+    async fn run(
+        store: Self,
+        put: PutTerminalRevocation,
+    ) -> Outcome<PutTerminalRevocation, StoreFault> {
+        settle_write(put, move |put| store.put_terminal_revocation_write(put)).await
+    }
+}
+
+impl Service<PutPendingTombstone, StoreFault> for FjallMeshDirectoryStore {
+    type Runner = Self;
+
+    fn prepare(&mut self) -> Self {
+        self.clone()
+    }
+
+    async fn run(
+        store: Self,
+        put: PutPendingTombstone,
+    ) -> Outcome<PutPendingTombstone, StoreFault> {
+        settle_write(put, move |put| store.put_pending_tombstone_write(put)).await
     }
 }
 

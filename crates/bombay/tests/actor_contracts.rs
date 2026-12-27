@@ -99,16 +99,16 @@ fn probes_answer_on_the_selo_protocol_names() {
     assert_eq!(REGISTRAR_PROTOCOL, "selo.registrar");
     assert_eq!(DEVICE_MAILBOX_PROTOCOL, "selo.relay");
     assert_eq!(WATCHER_PROTOCOL, "selo.watcher");
-    assert_eq!(<WitnessProbe as RemoteActor>::PROTOCOL, WITNESS_PROTOCOL);
+    assert_eq!(<WitnessProbe as RemoteProtocol>::PROTOCOL, WITNESS_PROTOCOL);
     assert_eq!(
-        <RegistrarProbe as RemoteActor>::PROTOCOL,
+        <RegistrarProbe as RemoteProtocol>::PROTOCOL,
         REGISTRAR_PROTOCOL
     );
     assert_eq!(
-        <MailboxProbe as RemoteActor>::PROTOCOL,
+        <MailboxProbe as RemoteProtocol>::PROTOCOL,
         DEVICE_MAILBOX_PROTOCOL
     );
-    assert_eq!(<WatcherProbe as RemoteActor>::PROTOCOL, WATCHER_PROTOCOL);
+    assert_eq!(<WatcherProbe as RemoteProtocol>::PROTOCOL, WATCHER_PROTOCOL);
 }
 
 #[test]

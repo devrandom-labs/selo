@@ -8,7 +8,7 @@
 
 mod mesh_support;
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::future::{Future, ready};
 use std::num::{NonZeroU32, NonZeroU64};
 use std::sync::Arc;
@@ -17,12 +17,12 @@ use std::time::{Duration, UNIX_EPOCH};
 
 use bombay::actors::external::{Outcome, Service};
 use bombay::ports::identity::{
-    ActorName, CallContext, CallerSession, OperationPermission, PrincipalAid, RuntimeSessionId,
-    TopicName,
+    ActorName, CallContext, CallerSession, NodeAid, OperationPermission, PrincipalAid,
+    RuntimeSessionId, TopicName,
 };
 use bombay::ports::topic::TopicSubscriberConfig;
-use bombay::prelude::App;
-use bombay::remote::TopicRecv;
+use bombay::prelude::{App, AppLifecycle};
+use bombay::remote::{ConfiguredIdentity, TopicRecv, TopicSubscriber};
 use bytes::{Bytes, BytesMut};
 use cesr::core::counter::CounterCodeV1;
 use cesr::core::matter::builder::MatterBuilder;
@@ -32,8 +32,9 @@ use cesr_stream::encode::EncodeCount;
 use cesr_stream::group::{ControllerIdxSigs, TransIdxSigGroups};
 use cesr_stream::version::{CesrEncode, V1};
 use mesh_support::{
-    CALL_TIMEOUT, Fallible, GATEWAY_SEED, HUB_SEED, LAPTOP_SEED, LoopbackDeployment, MeshPlacement,
-    PHONE_SEED, PUSH_SEED, TestOutcome, custody, infra_aid, infra_key, infra_node,
+    CALL_TIMEOUT, Fallible, GATEWAY_SEED, HUB_SEED, InfraMesh, LAPTOP_SEED, LoopbackDeployment,
+    MeshHousehold, MeshPlacement, PHONE_SEED, PUSH_SEED, TestOutcome, custody, infra_aid,
+    infra_key, infra_node,
 };
 use selo_actors::{
     ClockFault, EscrowLimits, MailboxOwnerRefusal, ReadReceipt, ReceiptCoordinate, ReceiptLookup,
@@ -44,13 +45,13 @@ use selo_bombay::{
     DEVICE_DIRECTORY_ROLE, DeviceDirectoryPublication, DuplicityStanding, EnqueueDisposition,
     HandleClaim, HandleResolution, KelRangeLimit, KelRangeQuery, MailboxCursor, MailboxEnqueue,
     MailboxFetch, MailboxFetchLimit, MailboxSeq, NormalizedHandle, RangeCompleteness,
-    RegistrarRefusal, RelayRefusal, RelayWakeSignal, SeloTopic, TRUSTED_MAILBOX_SENDER_ROLE,
-    WitnessAck, device_principal,
+    RegistrarCutNotice, RegistrarRefusal, RelayRefusal, RelayWakeSignal, SeloTopic,
+    TRUSTED_MAILBOX_SENDER_ROLE, VerifiedRegistrarCutNotice, WitnessAck, device_principal,
 };
 use selo_core::{
     CesrFrame, ControllerAid, DeviceNodeAid, EnvelopeSaid, EventSaid, InceptionConfig,
-    KeyAlgorithm, RotationCommandId, RotationPlan, SenderAid, SequenceNo, Signer, SoftwareCustody,
-    delegate_incept, finalize_rotation, incept, interact, prepare_rotation,
+    InfraNodeAid, KeyAlgorithm, RotationCommandId, RotationPlan, SenderAid, SequenceNo, Signer,
+    SoftwareCustody, delegate_incept, finalize_rotation, incept, interact, prepare_rotation,
 };
 use selo_node::{
     HubNodeConfig, MeshDirectorySnapshot, NodeStorageLayout, RoleDirectoryWiring, RoutingMode,
@@ -891,6 +892,88 @@ async fn startup_bada_reconciliation_recovers_withdrawal_with_empty_mesh_directo
     Ok(())
 }
 
+/// The only cut announced on `selo/registrar/cut` is `controller`'s withdrawal of `device`:
+/// a refused cut never reaches subscribers, and the hub signs the one notice it publishes.
+async fn expect_sole_cut_notice(
+    cut_sub: &mut TopicSubscriber<RegistrarCutNotice, InfraMesh>,
+    controller: &ControllerAid,
+    device: &DeviceNodeAid,
+    hub_aid: &InfraNodeAid,
+) -> TestOutcome {
+    let announced = within(cut_sub.recv()).await?;
+    let TopicRecv::Delivered(delivery) = announced else {
+        return Err(format!("expected a RegistrarCutNotice delivery, got {announced:?}").into());
+    };
+    assert_eq!(
+        delivery.payload(),
+        &RegistrarCutNotice::new(controller.clone(), device.clone(), SequenceNo::ZERO)
+    );
+    let verified = VerifiedRegistrarCutNotice::admit(
+        &delivery.binding().publisher,
+        delivery.payload().clone(),
+        &BTreeSet::from([hub_aid.clone()]),
+    )?;
+    assert_eq!(verified.controller(), controller);
+    assert_eq!(verified.device(), device);
+    assert_eq!(verified.kel_sn(), SequenceNo::ZERO);
+    Ok(())
+}
+
+/// The household controller's root-signed `/end/role/cut` naming `device`.
+fn owner_cut_publication(
+    household: &MeshHousehold,
+    device: &DeviceNodeAid,
+    second: u8,
+) -> Fallible<DeviceDirectoryPublication> {
+    let custody = LoopbackDeployment::controller_custody()?;
+    let inception_said = EventSaid::new(
+        household
+            .controller_kel
+            .event_at(0)
+            .ok_or("missing household controller inception")?
+            .coordinate()
+            .said()
+            .clone(),
+    );
+    build_device_cut_publication(
+        &ReplySigner {
+            controller: &household.controller,
+            establishment_sn: 0,
+            establishment_said: &inception_said,
+            custody: &custody,
+        },
+        device,
+        second,
+    )
+}
+
+async fn subscribe_registrar_cuts(
+    deployment: &LoopbackDeployment,
+    hub_node: &NodeAid,
+) -> Fallible<(
+    AppLifecycle<ConfiguredIdentity<InfraMesh>>,
+    TopicSubscriber<RegistrarCutNotice, InfraMesh>,
+)> {
+    let push_app = within(
+        App::new()
+            .identity(deployment.infra_mesh(PUSH_SEED, MeshPlacement::Connecting)?)
+            .actor(PushSubscriberAnchor)
+            .start(),
+    )
+    .await??;
+    let cut_actor = ActorName::try_from(Box::<str>::from("selo-push-cut-subscriber"))
+        .map_err(|err| format!("actor name refused: {err:?}"))?;
+    let cut_sub = within(
+        push_app.topic_subscriber::<PushSubscriberAnchor, RegistrarCutNotice, _>(
+            TopicName::try_from(SeloTopic::RegistrarCut)?,
+            TopicSubscriberConfig::standard().with_actor_name(cut_actor),
+        ),
+    )
+    .await??;
+    let _admitted = within(cut_sub.request_replay(hub_node, None, CALL_TIMEOUT)).await??;
+    Ok((push_app.into_lifecycle(), cut_sub))
+}
+
 fn build_device_cut_publication(
     signer: &ReplySigner<'_>,
     device: &DeviceNodeAid,
@@ -930,7 +1013,7 @@ async fn cross_controller_cut_never_evicts_another_controllers_device_on_meshed_
     let controllers = StaticDeviceControllers {
         owners: BTreeMap::from([(phone.clone(), alice.clone())]),
     };
-    let mut cfg = HubNodeConfig::standard(hub_aid);
+    let mut cfg = HubNodeConfig::standard(hub_aid.clone());
     cfg.witness.admission = WitnessAdmissionPolicy::AcceptAnyValidEvent;
     cfg.routing = RoutingMode::ForwardingEnabled;
 
@@ -949,6 +1032,7 @@ async fn cross_controller_cut_never_evicts_another_controllers_device_on_meshed_
             .start(),
     ))
     .await??;
+    let (push_app, mut cut_sub) = subscribe_registrar_cuts(&deployment, &hub_node).await?;
 
     for frame in [
         household.controller_inception.clone(),
@@ -983,26 +1067,7 @@ async fn cross_controller_cut_never_evicts_another_controllers_device_on_meshed_
     assert_eq!(after_mallory.items(), []);
 
     // Now Alice (true owner) publishes `/end/role/cut` naming Phone -> Phone MUST be evicted!
-    let alice_custody = LoopbackDeployment::controller_custody()?;
-    let alice_icp_said = EventSaid::new(
-        household
-            .controller_kel
-            .event_at(0)
-            .ok_or("missing household controller inception")?
-            .coordinate()
-            .said()
-            .clone(),
-    );
-    let alice_cut = build_device_cut_publication(
-        &ReplySigner {
-            controller: &alice,
-            establishment_sn: 0,
-            establishment_said: &alice_icp_said,
-            custody: &alice_custody,
-        },
-        &phone,
-        11,
-    )?;
+    let alice_cut = owner_cut_publication(household, &phone, 11)?;
     let _ = within(hub.registrar_ingress().publish_directory(alice_cut)).await???;
 
     let mut evicted = false;
@@ -1021,6 +1086,9 @@ async fn cross_controller_cut_never_evicts_another_controllers_device_on_meshed_
         "true owner's /end/role/cut must permanently evict Phone on start_meshed_hub"
     );
 
+    expect_sole_cut_notice(&mut cut_sub, &alice, &phone, &hub_aid).await?;
+    drop(cut_sub);
+    within(push_app.shutdown()).await??;
     within(phone_app.shutdown()).await??;
     Box::pin(within(hub.shutdown())).await??;
     Ok(())

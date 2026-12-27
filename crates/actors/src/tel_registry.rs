@@ -313,7 +313,7 @@ impl Behavior for TelRegistryWorker {
 }
 
 /// Remote ingress actor serving `selo.tel` over `wire = "binary"`.
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 pub struct TelRegistryIngress {
     worker: ActorRef<StopOnShutdown<TelRegistryWorker>>,
 }

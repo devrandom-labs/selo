@@ -19,8 +19,12 @@ bytes = { workspace = true }
 cesr = { workspace = true, features = ["core", "crypto", "std"] }
 ciborium = { workspace = true }
 clap = { workspace = true }
+crc = { workspace = true, optional = true }
 fjall = { version = "3.1", features = ["bytes_1"] }
 futures-util = "0.3"
+google-cloud-gax = { workspace = true, optional = true }
+google-cloud-kms-v1 = { workspace = true, optional = true }
+google-cloud-lro = { workspace = true, optional = true }
 hex = "0.4"
 keri = { workspace = true, features = ["std"] }
 keri-events = { workspace = true, features = ["std"] }
@@ -28,12 +32,26 @@ mnesis = { workspace = true }
 mnesis-store = { workspace = true }
 mnesis-fjall = { workspace = true, features = ["snapshot"] }
 mnesis-postgres = { workspace = true, features = ["snapshot"], optional = true }
+opentelemetry = { workspace = true }
+opentelemetry-otlp = { workspace = true }
+opentelemetry_sdk = { workspace = true }
+p256 = { workspace = true, optional = true }
+pkcs8 = { workspace = true, optional = true }
+reqwest = { workspace = true }
+rustix = { workspace = true }
+rustls = { workspace = true }
+secrecy = { workspace = true }
 serde = { workspace = true, features = ["std", "derive"] }
 serde_json = { workspace = true }
+sha2 = { workspace = true }
 sqlx = { workspace = true, optional = true }
+subtle = { version = "2.6.1", default-features = false }
 tempfile = { workspace = true }
 thiserror = { workspace = true, features = ["std"] }
-tokio = { workspace = true, features = ["rt", "rt-multi-thread", "signal", "sync", "time"] }
+tokio = { workspace = true, features = ["io-util", "net", "rt", "rt-multi-thread", "signal", "sync", "time"] }
+tokio-util = { workspace = true }
+tracing = { workspace = true }
+tracing-subscriber = { workspace = true }
 zeroize = "1.9"
 
 [dev-dependencies]
@@ -41,13 +59,25 @@ cesr = { workspace = true, features = ["core", "crypto", "std"] }
 cesr-stream = { workspace = true, features = ["std"] }
 keri = { workspace = true, features = ["std"] }
 keri-events = { workspace = true, features = ["std"] }
-p256 = { version = "0.13.2", default-features = false, features = ["ecdsa"] }
+p256 = { workspace = true }
+proptest = { workspace = true }
 selo-store-conformance = { workspace = true }
 selo-verify = { workspace = true, features = ["std"] }
 tempfile = { workspace = true }
 tokio = { workspace = true, features = ["macros", "rt-multi-thread", "sync", "time"] }
 
 [features]
+# On by default, so tests and mutation runs always compile the Cloud KMS custody.
+default = ["gcp-kms"]
+# Witness signing with a Google Cloud KMS key, over its REST interface.
+gcp-kms = [
+    "dep:crc",
+    "dep:google-cloud-gax",
+    "dep:google-cloud-kms-v1",
+    "dep:google-cloud-lro",
+    "dep:p256",
+    "dep:pkcs8",
+]
 # The Postgres event store, for deployments that run one.
 postgres = ["dep:mnesis-postgres", "dep:sqlx"]
 

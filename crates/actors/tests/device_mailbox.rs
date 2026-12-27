@@ -502,7 +502,7 @@ async fn assert_phone_fetch_open_and_ack(
 #[test]
 fn device_mailbox_protocol_matches_selo_bombay_constant() {
     assert_eq!(
-        <DeviceMailboxActor as bombay::remote::RemoteActor>::PROTOCOL,
+        <DeviceMailboxActor as bombay::remote::RemoteProtocol>::PROTOCOL,
         DEVICE_MAILBOX_PROTOCOL
     );
 }

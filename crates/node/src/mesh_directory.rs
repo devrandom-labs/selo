@@ -45,9 +45,8 @@ pub use self::records::{
 };
 pub use self::refresh::{
     DeviceWithdrawalCoordinator, DirectoryRefreshActor, DirectoryRefreshResult,
-    DirectoryRefresherHandle, DirectorySyncWorker, PeriodicDirectoryRefresher,
-    QuorumRegistrarKeyStates, UnknownAidHint, UnknownAidHintActor,
-    reconcile_bada_withdrawals_on_startup,
+    DirectoryRefresherHandle, DirectorySyncWorker, QuorumRegistrarKeyStates, UnknownAidHint,
+    UnknownAidHintActor, reconcile_bada_withdrawals_on_startup,
 };
 
 /// Maximum in-memory transferable KEL entries retained in [`MeshDirectorySnapshot`].

@@ -206,25 +206,29 @@ impl RunningRegistrar {
 #[test]
 fn registrar_protocol_and_read_only_mutability_match_spec() {
     assert_eq!(
-        <RegistrarIngress as bombay::remote::RemoteActor>::PROTOCOL,
+        <RegistrarIngress as bombay::remote::RemoteProtocol>::PROTOCOL,
         REGISTRAR_PROTOCOL
     );
     assert_eq!(
-        <RegistrarIngress as bombay::remote::RemoteActor>::operation_mutability("resolve_handle"),
+        <RegistrarIngress as bombay::remote::RemoteProtocol>::operation_mutability(
+            "resolve_handle"
+        ),
         Some(OperationMutability::ReadOnly)
     );
     assert_eq!(
-        <RegistrarIngress as bombay::remote::RemoteActor>::operation_mutability(
+        <RegistrarIngress as bombay::remote::RemoteProtocol>::operation_mutability(
             "resolve_trusted_senders"
         ),
         Some(OperationMutability::ReadOnly)
     );
     assert_eq!(
-        <RegistrarIngress as bombay::remote::RemoteActor>::operation_mutability("device_standing"),
+        <RegistrarIngress as bombay::remote::RemoteProtocol>::operation_mutability(
+            "device_standing"
+        ),
         Some(OperationMutability::ReadOnly)
     );
     assert_eq!(
-        <RegistrarIngress as bombay::remote::RemoteActor>::operation_mutability("claim_handle"),
+        <RegistrarIngress as bombay::remote::RemoteProtocol>::operation_mutability("claim_handle"),
         Some(OperationMutability::Mutating)
     );
 }

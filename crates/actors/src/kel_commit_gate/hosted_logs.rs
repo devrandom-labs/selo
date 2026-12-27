@@ -45,7 +45,7 @@ pub enum KelDecisionFault {
     WriteUnresolved(#[source] StoreFault),
 }
 
-pub(super) mod sealed {
+pub(crate) mod sealed {
     /// Only the hostings this crate vouches for answer as hosted key event logs.
     pub trait Sealed {}
 }

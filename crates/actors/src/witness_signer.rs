@@ -33,8 +33,14 @@ use crate::receipt_store::ReceiptCoordinate;
 /// a witness admits.
 pub const DEFAULT_CLASSIC_MAX_SIGNABLE_BODY_BYTES: usize = 131_072;
 
+/// Largest event body Google Cloud KMS signs with a key it is sent the body itself for, which
+/// is an Ed25519 or an ML-DSA-65 key
+/// (<https://cloud.google.com/kms/docs/create-validate-signatures>).
+pub const GCP_KMS_RAW_DATA_MAX_SIGNABLE_BODY_BYTES: usize = 65_536;
+
 /// Largest event body Google Cloud KMS signs with an ML-DSA-65 key.
-pub const GCP_KMS_ML_DSA_65_MAX_SIGNABLE_BODY_BYTES: usize = 65_536;
+pub const GCP_KMS_ML_DSA_65_MAX_SIGNABLE_BODY_BYTES: usize =
+    GCP_KMS_RAW_DATA_MAX_SIGNABLE_BODY_BYTES;
 
 /// Sign the serialized `body` of one key event with a key held outside the node.
 ///

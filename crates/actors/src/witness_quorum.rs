@@ -7,6 +7,7 @@
 //! superseding-recovery reconciliation.
 
 mod gatherer;
+mod hosted;
 mod verify;
 
 use std::collections::BTreeMap;
@@ -29,6 +30,7 @@ use self::gatherer::{
 use self::verify::select_quorum_verified_kel;
 use crate::WitnessIngress;
 
+pub use self::hosted::HostedWitnessKels;
 pub use self::verify::reconcile_kel_history;
 
 /// Page size per witness KEL / receipt range request (`64` items per page).

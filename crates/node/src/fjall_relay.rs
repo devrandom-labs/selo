@@ -1,19 +1,19 @@
 //! The relay's device mailboxes, kept in a Fjall side table.
 
 use std::collections::BTreeMap;
-use std::future::{Future, ready};
 
 use bombay::actors::external::{Outcome, Service};
-use fjall::{Readable, SingleWriterTxDatabase, SingleWriterTxKeyspace};
+use fjall::{Readable, SingleWriterTxDatabase, SingleWriterTxKeyspace, SingleWriterWriteTx};
 use selo_actors::{
-    AckEnvelopes, EnqueueEnvelope, EnqueueExternalEnvelope, FetchEnvelopes, MailboxQuotaPolicy,
-    MailboxSenderClass, RelayEnqueueRefusal, SliceUsage, StoreFault,
+    AckEnvelopes, EnqueueEnvelope, EnqueueExternalEnvelope, EvictExpiredExternalReplays,
+    FetchEnvelopes, MailboxQuotaPolicy, MailboxSenderClass, RelayEnqueueRefusal, SliceUsage,
+    StoreFault,
 };
 use selo_bombay::{
-    EnqueueDisposition, MAX_FRAME_BATCH_BYTES, MailboxBatch, MailboxCursor, MailboxSeq,
-    RelayAckReceipt, RelayEnqueueReceipt, RelayQueuedItem,
+    EnqueueDisposition, MAX_FRAME_BATCH_BYTES, MailboxBatch, MailboxCursor, MailboxEnqueue,
+    MailboxSeq, RelayAckReceipt, RelayEnqueueReceipt, RelayQueuedItem,
 };
-use selo_core::SenderAid;
+use selo_core::{EnvelopeSaid, SenderAid};
 use serde::{Deserialize, Serialize};
 
 use crate::side_tables::{
@@ -34,6 +34,13 @@ const POSITION: u8 = b'p';
 /// Marks the key of a queued envelope, by its position. It is the greatest of the marks,
 /// so a mailbox's queued envelopes are its last keys.
 const QUEUED: u8 = b'q';
+
+/// Begins the key of every signed `exn` the relay remembers, by recipient and `exn` SAID. It
+/// is no Base64 character, so no mailbox's keys begin with it.
+const REPLAY: &[u8] = b"!r";
+
+/// Begins the key that orders every remembered `exn` by when it may be forgotten.
+const REPLAY_EXPIRY: &[u8] = b"!e";
 
 /// The last position a mailbox can give.
 const LAST_POSITION: MailboxSeq = MailboxSeq::new(std::num::NonZeroU64::MAX);
@@ -57,6 +64,59 @@ fn held_key(prefix: &[u8], class: StoredSenderClass, sender: &SenderAid) -> Vec<
         .chain([HELD, class.key_mark()])
         .chain(sender.to_qb64().bytes())
         .collect()
+}
+
+/// The key of the `exn` SAID `exn_qb64` used towards the mailbox whose keys begin with `prefix`.
+fn replay_key(prefix: &[u8], exn_qb64: &str) -> Vec<u8> {
+    REPLAY
+        .iter()
+        .chain(prefix)
+        .chain(exn_qb64.as_bytes())
+        .copied()
+        .collect()
+}
+
+/// How many lowercase hexadecimal digits an expiry index key writes its time in.
+const EXPIRY_DIGITS: usize = 16;
+
+/// The key that orders the `exn` remembered under `replay` by `expires_at_unix_s`. Keys
+/// ascend with the time because its lowercase hexadecimal digits are of a fixed width.
+fn replay_expiry_key(expires_at_unix_s: u64, replay: &[u8]) -> Vec<u8> {
+    REPLAY_EXPIRY
+        .iter()
+        .copied()
+        .chain(format!("{expires_at_unix_s:0EXPIRY_DIGITS$x}").into_bytes())
+        .chain(replay.iter().copied())
+        .collect()
+}
+
+/// The time and the replay key an expiry index key names.
+fn split_replay_expiry_key(key: &[u8]) -> Option<(u64, &[u8])> {
+    let (expiry, replay) = key
+        .strip_prefix(REPLAY_EXPIRY)?
+        .split_first_chunk::<EXPIRY_DIGITS>()?;
+    let digits = expiry
+        .iter()
+        .all(|digit| matches!(digit, b'0'..=b'9' | b'a'..=b'f'))
+        .then(|| str::from_utf8(expiry).ok())
+        .flatten()?;
+    let expires_at_unix_s = u64::from_str_radix(digits, 16).ok()?;
+    Some((expires_at_unix_s, replay))
+}
+
+/// What a relay remembers of the envelope an `exn` delivered, once the envelope is gone.
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct StoredReplay {
+    first_envelope_said: EnvelopeSaid,
+    first_seq: MailboxSeq,
+    expires_at_unix_s: u64,
+}
+
+impl StoredReplay {
+    const fn is_live(&self, evaluated_at_unix_s: u64) -> bool {
+        self.expires_at_unix_s > evaluated_at_unix_s
+    }
 }
 
 /// The class a stored envelope's bytes are charged as.
@@ -176,37 +236,155 @@ impl FjallRelayQueue {
         &self,
         enqueue: &EnqueueEnvelope,
     ) -> Result<RelayEnqueueReceipt, WriteHalt<RelayEnqueueRefusal>> {
+        let mut writing = durable_write(&self.database);
+        let receipt = self.append(&mut writing, &enqueue.envelope, enqueue.sender_class)?;
+        if receipt.disposition == EnqueueDisposition::Enqueued {
+            commit(writing)?;
+        }
+        Ok(receipt)
+    }
+
+    /// Queue an envelope proven by a signed `exn`, unless the `exn` was used before.
+    ///
+    /// The `exn` is remembered in the transaction that queues its envelope, and outlives it.
+    fn enqueue_external(
+        &self,
+        enqueue: &EnqueueExternalEnvelope,
+    ) -> Result<RelayEnqueueReceipt, WriteHalt<RelayEnqueueRefusal>> {
         let envelope = &enqueue.envelope;
+        let prefix = identifier_prefix(&envelope.recipient_node.to_qb64());
+        let replay = replay_key(&prefix, &enqueue.exn_said.to_qb64());
+        let mut writing = durable_write(&self.database);
+        let remembered: Option<StoredReplay> =
+            read_record(&writing, &self.relay, &replay).map_err(refused_before_writing)?;
+        if let Some(used) = &remembered
+            && used.is_live(enqueue.evaluated_at_unix_s)
+        {
+            return if used.first_envelope_said == envelope.envelope_said {
+                Ok(RelayEnqueueReceipt {
+                    seq: used.first_seq,
+                    disposition: EnqueueDisposition::Deduplicated,
+                })
+            } else {
+                Err(WriteHalt::Refused(
+                    RelayEnqueueRefusal::ReplayedExternalExn {
+                        exn_said: enqueue.exn_said.clone(),
+                    },
+                ))
+            };
+        }
+        let receipt = self.append(
+            &mut writing,
+            envelope,
+            MailboxSenderClass::from(enqueue.sender_class),
+        )?;
+        if receipt.disposition == EnqueueDisposition::Deduplicated {
+            return Ok(receipt);
+        }
+        if let Some(expired) = remembered {
+            writing.remove(
+                &self.relay,
+                replay_expiry_key(expired.expires_at_unix_s, &replay),
+            );
+        }
+        let stored = written_record(&StoredReplay {
+            first_envelope_said: envelope.envelope_said.clone(),
+            first_seq: receipt.seq,
+            expires_at_unix_s: enqueue.replay_expires_at_unix_s,
+        })
+        .map_err(refused_before_writing)?;
+        writing.insert(
+            &self.relay,
+            replay_expiry_key(enqueue.replay_expires_at_unix_s, &replay),
+            Vec::new(),
+        );
+        writing.insert(&self.relay, replay, stored);
+        commit(writing)?;
+        Ok(receipt)
+    }
+
+    /// Forget every `exn` that may be forgotten at `evaluated_at_unix_s`, answering how many.
+    fn evict_external_replays(
+        &self,
+        evaluated_at_unix_s: u64,
+    ) -> Result<u64, WriteHalt<StoreFault>> {
+        let mut writing = durable_write(&self.database);
+        let expired = self
+            .expired_replays(&writing, evaluated_at_unix_s)
+            .map_err(refused_before_writing)?;
+        if expired.is_empty() {
+            return Ok(0);
+        }
+        let gone = u64::try_from(expired.len())
+            .map_err(|uncounted| WriteHalt::Refused(StoreFault::new(uncounted)))?;
+        for ExpiredReplay { indexed, replay } in expired {
+            writing.remove(&self.relay, replay);
+            writing.remove(&self.relay, indexed);
+        }
+        commit(writing)?;
+        Ok(gone)
+    }
+
+    /// The expiry index key and the replay key of every `exn` `source` remembers that may be
+    /// forgotten at `evaluated_at_unix_s`, earliest first.
+    fn expired_replays(
+        &self,
+        source: &impl Readable,
+        evaluated_at_unix_s: u64,
+    ) -> Result<Vec<ExpiredReplay>, SideTableFault> {
+        let mut expired = Vec::new();
+        for indexed in source.prefix(&self.relay, REPLAY_EXPIRY) {
+            let key = indexed.key()?;
+            let (expires_at_unix_s, replay) =
+                split_replay_expiry_key(&key).ok_or(SideTableFault::IndexKey)?;
+            if expires_at_unix_s > evaluated_at_unix_s {
+                break;
+            }
+            expired.push(ExpiredReplay {
+                indexed: key.to_vec(),
+                replay: replay.to_vec(),
+            });
+        }
+        Ok(expired)
+    }
+
+    /// Queue `envelope` in `writing` as sent by a sender of `class`, unless its mailbox
+    /// already queues it. Nothing is committed.
+    fn append(
+        &self,
+        writing: &mut SingleWriterWriteTx<'_>,
+        envelope: &MailboxEnqueue,
+        sender_class: MailboxSenderClass,
+    ) -> Result<RelayEnqueueReceipt, WriteHalt<RelayEnqueueRefusal>> {
         let prefix = identifier_prefix(&envelope.recipient_node.to_qb64());
         let position_key = mailbox_key(
             &prefix,
             POSITION,
             envelope.envelope_said.to_qb64().as_bytes(),
         );
-        let mut writing = durable_write(&self.database);
         let queued_at: Option<MailboxSeq> =
-            read_record(&writing, &self.relay, &position_key).map_err(refused_before_writing)?;
+            read_record(&*writing, &self.relay, &position_key).map_err(refused_before_writing)?;
         if let Some(seq) = queued_at {
             return Ok(RelayEnqueueReceipt {
                 seq,
                 disposition: EnqueueDisposition::Deduplicated,
             });
         }
-        let class = StoredSenderClass::of(enqueue.sender_class);
+        let class = StoredSenderClass::of(sender_class);
         let sender_key = held_key(&prefix, class, &envelope.sender_aid);
         let mailbox = self
-            .mailbox(&writing, &prefix)
+            .mailbox(&*writing, &prefix)
             .map_err(refused_before_writing)?;
         let held = SliceUsage {
             slice_bytes: mailbox.held(class),
             sender_bytes: self
-                .sender_bytes(&writing, &sender_key)
+                .sender_bytes(&*writing, &sender_key)
                 .map_err(refused_before_writing)?,
         };
         let charged = self
             .policy
             .charged(
-                enqueue.sender_class,
+                sender_class,
                 held,
                 envelope.sealed_envelope.as_bytes().len(),
             )
@@ -230,7 +408,6 @@ impl FjallRelayQueue {
         writing.insert(&self.relay, position_key, position);
         writing.insert(&self.relay, mailbox_key(&prefix, COUNTS, &[]), counted);
         writing.insert(&self.relay, sender_key, sender_held);
-        commit(writing)?;
         Ok(RelayEnqueueReceipt {
             seq,
             disposition: EnqueueDisposition::Enqueued,
@@ -389,16 +566,11 @@ impl Service<EnqueueExternalEnvelope, StoreFault> for FjallRelayQueue {
         self.clone()
     }
 
-    /// This backend does not remember signed messages yet, so it queues no envelope on the
-    /// strength of one: without that memory the same message could deliver any number.
-    fn run(
-        _table: Self,
-        operation: EnqueueExternalEnvelope,
-    ) -> impl Future<Output = Outcome<EnqueueExternalEnvelope, StoreFault>> + Send + 'static {
-        ready(Outcome::Rejected {
-            operation,
-            reason: StoreFault::unserved("externally proven enqueues").into(),
-        })
+    async fn run(
+        table: Self,
+        enqueue: EnqueueExternalEnvelope,
+    ) -> Outcome<EnqueueExternalEnvelope, StoreFault> {
+        settle_write(enqueue, move |enqueue| table.enqueue_external(enqueue)).await
     }
 }
 
@@ -423,5 +595,83 @@ impl Service<AckEnvelopes, StoreFault> for FjallRelayQueue {
 
     async fn run(table: Self, ack: AckEnvelopes) -> Outcome<AckEnvelopes, StoreFault> {
         settle_write(ack, move |ack| table.acknowledge(ack)).await
+    }
+}
+
+/// The keys under which one forgettable `exn` is remembered.
+struct ExpiredReplay {
+    /// Its key in the expiry index.
+    indexed: Vec<u8>,
+    /// Its replay key.
+    replay: Vec<u8>,
+}
+
+impl Service<EvictExpiredExternalReplays, StoreFault> for FjallRelayQueue {
+    type Runner = Self;
+
+    fn prepare(&mut self) -> Self {
+        self.clone()
+    }
+
+    async fn run(
+        table: Self,
+        evict: EvictExpiredExternalReplays,
+    ) -> Outcome<EvictExpiredExternalReplays, StoreFault> {
+        settle_write(evict, move |evict| {
+            table.evict_external_replays(evict.evaluated_at_unix_s)
+        })
+        .await
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use proptest::prelude::{Just, Strategy, any, prop_oneof};
+    use proptest::{collection, prop_assert_eq, proptest};
+
+    use super::{replay_expiry_key, split_replay_expiry_key};
+
+    fn expiry() -> impl Strategy<Value = u64> {
+        prop_oneof![
+            Just(0),
+            Just(1),
+            Just(u64::MAX - 1),
+            Just(u64::MAX),
+            any::<u64>()
+        ]
+    }
+
+    proptest! {
+        #[test]
+        fn expiry_keys_round_trip_and_order_by_time(
+            first in expiry(),
+            second in expiry(),
+            replay in collection::vec(any::<u8>(), 0..48),
+        ) {
+            let first_key = replay_expiry_key(first, &replay);
+            let second_key = replay_expiry_key(second, &replay);
+            prop_assert_eq!(split_replay_expiry_key(&first_key), Some((first, replay.as_slice())));
+            prop_assert_eq!(first_key.cmp(&second_key), first.cmp(&second));
+        }
+    }
+
+    #[test]
+    fn an_expiry_key_is_fixed_width_lowercase_hexadecimal() {
+        assert_eq!(
+            replay_expiry_key(0xab, b"!rx"),
+            b"!e00000000000000ab!rx".to_vec()
+        );
+    }
+
+    #[test]
+    fn keys_no_expiry_was_written_as_do_not_read() {
+        for key in [
+            b"!e00000000000000AB!rx".as_slice(),
+            b"!e+0000000000000ab!rx",
+            b"!e0000000000000ab",
+            b"!r00000000000000ab!rx",
+        ] {
+            assert_eq!(split_replay_expiry_key(key), None);
+        }
     }
 }

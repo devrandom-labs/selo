@@ -317,15 +317,15 @@ async fn assert_receipt_present(
 #[test]
 fn witness_ingress_exposes_read_only_query_kel_range() {
     assert_eq!(
-        <WitnessIngress as bombay::remote::RemoteActor>::PROTOCOL,
+        <WitnessIngress as bombay::remote::RemoteProtocol>::PROTOCOL,
         WITNESS_PROTOCOL
     );
     assert_eq!(
-        <WitnessIngress as bombay::remote::RemoteActor>::operation_mutability("query_kel_range"),
+        <WitnessIngress as bombay::remote::RemoteProtocol>::operation_mutability("query_kel_range"),
         Some(OperationMutability::ReadOnly)
     );
     assert_eq!(
-        <WitnessIngress as bombay::remote::RemoteActor>::operation_mutability("submit"),
+        <WitnessIngress as bombay::remote::RemoteProtocol>::operation_mutability("submit"),
         Some(OperationMutability::Mutating)
     );
 }

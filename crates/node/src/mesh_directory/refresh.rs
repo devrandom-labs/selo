@@ -1,6 +1,6 @@
 //! Witness-quorum directory synchronization (`DirectorySyncWorker`), Registrar key-state and
 //! withdrawal services (`QuorumRegistrarKeyStates`, `DeviceWithdrawalCoordinator`),
-//! rate-capped [`UnknownAidHintActor`] (`R3-M1`, Item #3), pure-Bombay [`Periodic`]
+//! rate-capped [`UnknownAidHintActor`] (`R3-M1`, Item #3), periodic
 //! [`DirectoryRefreshActor`] (`R2-H2`), and startup BADA reconciliation.
 
 use std::collections::{BTreeMap, BTreeSet};
@@ -12,20 +12,20 @@ use bombay::MailboxCapacity;
 use bombay::actors::external::{AsyncRequest, Outcome, Service};
 use bombay::behavior::{
     Actions, ActiveTurn, Behavior, BehaviorActed, BehaviorBase, EventLayer, InitializationTurn,
-    InterpreterRequests, MessageProtocol, Never, NoBirths, OwnedItem, SendLayer, User,
+    InterpreterRequests, MessageProtocol, Never, NoBirths, OwnedItem, User,
 };
 use bombay::durable::{OutboxStreamAddressing, ProtocolName, ReadOnlyEntities};
-use bombay::prelude::{ActorRef, LocalCallError, MailAddr, StopOnShutdown};
+use bombay::prelude::{
+    ActorRef, Answer, LocalCallError, MailAddr, MethodCalls, PeriodicActor, ShutdownSignal,
+};
 use bombay::remote::MeshIdentity;
-use bombay::timing::Periodic;
-use bombay::{Reply, ReplyToCaller};
 use futures_util::TryStreamExt;
-use mnesis_store::RawEventStore;
+use mnesis_store::StreamLister;
 use mnesis_store::inbox::PolicyInbox;
 use selo_actors::{
     BadaDirectoryEntity, BadaDirectoryId, DirectoryGrant, DirectoryStanding, KelCborCodec,
     RecordDeviceWithdrawal, ResolveControllerKeyState, ResolvedControllerState, StoreFault,
-    WitnessPoolClient,
+    WithdrawalEnforcement, WitnessPoolClient,
 };
 use selo_core::ControllerAid;
 use tokio::sync::watch;
@@ -33,7 +33,7 @@ use tokio::sync::watch;
 use crate::storage::{BADA_DIRECTORY_STREAM_FAMILY, NodeStorageFault};
 
 use super::MeshDirectorySnapshot;
-use super::coordinator::MeshDirectoryHandle;
+use super::coordinator::{DirectoryWithdrawalOutcome, MeshDirectoryHandle};
 
 const UNKNOWN_HINT_COOLDOWN: Duration = Duration::from_secs(2);
 const GLOBAL_HINT_WINDOW: Duration = Duration::from_secs(10);
@@ -196,7 +196,15 @@ impl Service<RecordDeviceWithdrawal, StoreFault> for DeviceWithdrawalCoordinator
             .record_withdrawal(operation.controller.clone(), operation.device.clone())
             .await
         {
-            Ok(_outcome) => Outcome::Completed(()),
+            Ok(DirectoryWithdrawalOutcome::RevokedAndEvicted) => {
+                Outcome::Completed(WithdrawalEnforcement::Withdrawn)
+            }
+            Ok(DirectoryWithdrawalOutcome::IgnoredDifferentDelegator) => {
+                Outcome::Completed(WithdrawalEnforcement::ForeignDevice)
+            }
+            Ok(DirectoryWithdrawalOutcome::StoredPendingTombstone) => {
+                Outcome::Completed(WithdrawalEnforcement::Unverified)
+            }
             Err(reason) => Outcome::Uncertain { operation, reason },
         }
     }
@@ -347,163 +355,76 @@ impl Behavior for UnknownAidHintActor {
     }
 }
 
-/// Operation requesting one bounded refresh sweep across all known active directory subjects.
-#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
-pub struct RefreshAllKnownSubjects;
-
-impl OwnedItem for RefreshAllKnownSubjects {
-    type Accepted = DirectoryRefreshResult;
-    type Rejection = StoreFault;
-    type Prerequisite = Never;
+/// Typed handle for triggering deterministic refreshes on a running [`DirectoryRefreshActor`].
+pub struct DirectoryRefresherHandle<Id: MeshIdentity + 'static> {
+    actor: ActorRef<DirectoryRefreshActor<Id>>,
 }
 
-impl<Id: MeshIdentity + 'static> Service<RefreshAllKnownSubjects, StoreFault>
-    for DirectorySyncWorker<Id>
-{
-    type Runner = Self;
-
-    fn prepare(&mut self) -> Self {
-        self.clone()
-    }
-
-    async fn run(
-        worker: Self,
-        _operation: RefreshAllKnownSubjects,
-    ) -> Outcome<RefreshAllKnownSubjects, StoreFault> {
-        Outcome::Completed(worker.refresh_all_known().await)
-    }
-}
-
-/// Commands accepted by [`DirectoryRefreshActor`].
-#[derive(Debug)]
-pub enum DirectoryRefreshCommand {
-    /// Trigger an immediate refresh sweep if one is not already running.
-    RefreshNow(Reply<DirectoryRefreshResult>),
-}
-
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-enum RefreshActivity {
-    Idle,
-    Running,
-}
-
-type RefreshOutcome = Outcome<RefreshAllKnownSubjects, StoreFault>;
-type RefreshEvent = EventLayer<RefreshOutcome, User<MailAddr, DirectoryRefreshCommand>>;
-type RefreshSends = SendLayer<
-    InterpreterRequests<AsyncRequest<RefreshAllKnownSubjects, StoreFault>>,
-    InterpreterRequests<ReplyToCaller<DirectoryRefreshResult>>,
->;
-type RefreshActions = Actions<MailAddr, Never, RefreshSends, NoBirths>;
-
-/// Registered periodic directory refresher actor wrapped in [`StopOnShutdown`].
-pub type PeriodicDirectoryRefresher = StopOnShutdown<Periodic<DirectoryRefreshActor>>;
-
-/// Typed handle for triggering deterministic refreshes on [`PeriodicDirectoryRefresher`].
-#[derive(Clone, Debug)]
-pub struct DirectoryRefresherHandle {
-    actor: ActorRef<PeriodicDirectoryRefresher>,
-}
-
-impl DirectoryRefresherHandle {
-    /// Wrap a running [`PeriodicDirectoryRefresher`] reference.
+impl<Id: MeshIdentity + 'static> DirectoryRefresherHandle<Id> {
+    /// Wrap a running [`DirectoryRefreshActor`] reference.
     #[must_use]
-    pub const fn new(actor: ActorRef<PeriodicDirectoryRefresher>) -> Self {
+    pub const fn new(actor: ActorRef<DirectoryRefreshActor<Id>>) -> Self {
         Self { actor }
     }
 
     /// Trigger one immediate refresh sweep and return its summary once settled.
     ///
     /// # Errors
-    /// Returns [`LocalCallError`] if the refresher actor has stopped.
+    /// Returns [`LocalCallError`] if the refresher actor has stopped, or
+    /// [`LocalCallError::Unanswered`] if the node stopped during the sweep.
     pub async fn refresh_now(&self) -> Result<DirectoryRefreshResult, LocalCallError> {
-        ActorRef::local(&self.actor)
-            .call(DirectoryRefreshCommand::RefreshNow)
-            .await
+        self.actor
+            .refresh_now()
+            .await?
+            .ok_or(LocalCallError::Unanswered)
     }
 }
 
-/// Pure-Bombay actor refreshing known directory entries on Bombay's [`Periodic`] timer
-/// (`R2-H2`, zero `tokio::time::interval`).
-#[derive(Debug)]
-pub struct DirectoryRefreshActor {
-    activity: RefreshActivity,
-    last_summary: DirectoryRefreshResult,
-    pending_replies: Vec<Reply<DirectoryRefreshResult>>,
+/// Refreshes the known directory entries, on a timer and whenever asked, one sweep at a time
+/// (`R2-H2`).
+///
+/// A sweep asks the witnesses of every known subject, and the actor reads nothing until it
+/// ends, so a sweep is given up once the node stops rather than holding its shutdown.
+pub struct DirectoryRefreshActor<Id: MeshIdentity + 'static> {
+    worker: DirectorySyncWorker<Id>,
+    stopping: ShutdownSignal,
 }
 
-impl Default for DirectoryRefreshActor {
-    fn default() -> Self {
+impl<Id: MeshIdentity + 'static> Clone for DirectoryRefreshActor<Id> {
+    fn clone(&self) -> Self {
         Self {
-            activity: RefreshActivity::Idle,
-            last_summary: DirectoryRefreshResult::default(),
-            pending_replies: Vec::new(),
+            worker: self.worker.clone(),
+            stopping: self.stopping.clone(),
         }
     }
 }
 
-impl DirectoryRefreshActor {
-    /// Wrap this actor in Bombay's [`Periodic`] timer firing every `interval`.
+#[bombay::actor]
+impl<Id: MeshIdentity + 'static> DirectoryRefreshActor<Id> {
+    /// Refresh now, after any sweep already running; `None` if the node stopped first.
+    pub async fn refresh_now(&self) -> Option<DirectoryRefreshResult> {
+        tokio::select! {
+            summary = self.worker.refresh_all_known() => Some(summary),
+            () = self.stopping.wait() => None,
+        }
+    }
+}
+
+impl<Id: MeshIdentity + 'static> DirectoryRefreshActor<Id> {
+    /// Refresh through `worker` every `interval`, until `stopping`.
     #[must_use]
-    pub fn periodic(interval: Duration) -> Periodic<Self> {
-        Periodic::new(Self::default(), interval, Self::on_tick)
+    pub fn periodic(
+        worker: DirectorySyncWorker<Id>,
+        interval: Duration,
+        stopping: ShutdownSignal,
+    ) -> PeriodicActor<Self> {
+        Self { worker, stopping }.every(interval, Self::tick)
     }
 
-    fn start_refresh(&mut self) -> RefreshActions {
-        if self.activity == RefreshActivity::Running {
-            return Actions::cont();
-        }
-        self.activity = RefreshActivity::Running;
-        Actions::cont().with_send(AsyncRequest::new(RefreshAllKnownSubjects))
-    }
-
-    fn on_tick(&mut self) -> RefreshActions {
-        self.start_refresh()
-    }
-
-    fn reply_all(&mut self) -> RefreshActions {
-        let mut actions = Actions::cont();
-        for reply in self.pending_replies.drain(..) {
-            actions = actions.with_send(reply.respond(self.last_summary));
-        }
-        actions
-    }
-}
-
-impl BehaviorBase for DirectoryRefreshActor {
-    type Base = Self;
-
-    fn base(&self) -> &Self {
-        self
-    }
-}
-
-impl Behavior for DirectoryRefreshActor {
-    type Protocol = MessageProtocol<MailAddr, DirectoryRefreshCommand>;
-    type Event = RefreshEvent;
-    type Sends = RefreshSends;
-    type Ph = Never;
-    type Birth = NoBirths;
-    type Error = Never;
-
-    fn init(&mut self, _: InitializationTurn) -> BehaviorActed<Self> {
-        Ok(Actions::cont())
-    }
-
-    fn transition(&mut self, _: ActiveTurn, event: Self::Event) -> BehaviorActed<Self> {
-        Ok(match event {
-            EventLayer::Inner(User { message, .. }) => match message {
-                DirectoryRefreshCommand::RefreshNow(reply) => {
-                    self.pending_replies.push(reply);
-                    self.start_refresh()
-                }
-            },
-            EventLayer::Owned(outcome) => {
-                self.activity = RefreshActivity::Idle;
-                if let Outcome::Completed(summary) = outcome {
-                    self.last_summary = summary;
-                }
-                self.reply_all()
-            }
+    fn tick(&mut self) -> Answer {
+        let refresher = self.clone();
+        Answer::effect(async move {
+            let _summary = refresher.refresh_now().await;
         })
     }
 }
@@ -517,12 +438,12 @@ fn bada_controller_from_stream_key(bytes: &[u8], family_prefix: &[u8]) -> Option
 }
 
 /// Reconcile EVERY persisted [`BadaDirectoryEntity`] device withdrawal against
-/// [`MeshDirectoryHandle`] at startup by scanning the raw event store (`read_all`) for all
-/// streams in [`BADA_DIRECTORY_STREAM_FAMILY`] (union with `known_controllers`), failing
+/// [`MeshDirectoryHandle`] at startup for every stream
+/// `StreamLister::list_streams()` names in [`BADA_DIRECTORY_STREAM_FAMILY`] (union with `known_controllers`), failing
 /// closed on any read or reconciliation error BEFORE any mesh actors are exposed.
 ///
 /// # Errors
-/// Returns [`StoreFault`] if scanning the event store, reading any persisted directory
+/// Returns [`StoreFault`] if listing the streams of the event store, reading any persisted directory
 /// aggregate, or reconciling a withdrawal fails.
 pub async fn reconcile_bada_withdrawals_on_startup<Store>(
     raw_store: &Store,
@@ -531,7 +452,7 @@ pub async fn reconcile_bada_withdrawals_on_startup<Store>(
     known_controllers: &[ControllerAid],
 ) -> Result<(), StoreFault>
 where
-    Store: PolicyInbox + RawEventStore + Send + Sync + 'static,
+    Store: PolicyInbox + StreamLister + Send + Sync + 'static,
     Store::Error: std::error::Error + Send + Sync,
 {
     let family = ProtocolName::try_from(Box::<str>::from(BADA_DIRECTORY_STREAM_FAMILY))
@@ -539,11 +460,9 @@ where
     let family_prefix =
         OutboxStreamAddressing::DedicatedFamily(family).stream_key_for_entity_id(b"");
     let mut controllers: BTreeSet<ControllerAid> = known_controllers.iter().cloned().collect();
-    let stream = raw_store.read_all(None).await.map_err(StoreFault::new)?;
+    let stream = raw_store.list_streams().await.map_err(StoreFault::new)?;
     let mut stream = pin!(stream);
-    while let Some((_pos, stream_key, _envelope)) =
-        stream.try_next().await.map_err(StoreFault::new)?
-    {
+    while let Some(stream_key) = stream.try_next().await.map_err(StoreFault::new)? {
         if let Some(controller) =
             bada_controller_from_stream_key(stream_key.as_bytes(), family_prefix.as_bytes())
         {

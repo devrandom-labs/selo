@@ -37,7 +37,7 @@ use crate::duplicity_entity::{
     DuplicityAggregateId, DuplicityEntity, DuplicityRejection, RecordVerifiedDuplicity,
 };
 use crate::mailbox_delivery::MailboxOwnerRefusal;
-use crate::registrar::RecordDeviceWithdrawal;
+use crate::registrar_revocation::{RecordDeviceWithdrawal, WithdrawalEnforcement};
 use crate::store_fault::StoreFault;
 
 /// Answer to [`WatcherIngress::query_standing`].
@@ -172,7 +172,7 @@ where
             Outcome::Rejected {
                 reason: MailboxOwnerRefusal::UnknownDevice,
                 ..
-            } => return Outcome::Completed(()),
+            } => return Outcome::Completed(WithdrawalEnforcement::Unverified),
             Outcome::Rejected {
                 reason: MailboxOwnerRefusal::Unavailable(fault),
                 ..
@@ -186,7 +186,7 @@ where
         };
         if owner != operation.controller {
             // Cross-controller cut attempt: never evict another controller's device.
-            return Outcome::Completed(());
+            return Outcome::Completed(WithdrawalEnforcement::ForeignDevice);
         }
         let principal = match device_principal(&operation.device) {
             Ok(principal) => principal,
@@ -198,7 +198,7 @@ where
             }
         };
         let _report = evictor.control.evict_principal_permanently(principal).await;
-        Outcome::Completed(())
+        Outcome::Completed(WithdrawalEnforcement::Withdrawn)
     }
 }
 
@@ -629,7 +629,7 @@ impl Behavior for WatcherWorker {
 }
 
 /// Remote ingress actor serving `selo.watcher` over `wire = "binary"`.
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 pub struct WatcherIngress {
     worker: ActorRef<StopOnShutdown<WatcherWorker>>,
 }

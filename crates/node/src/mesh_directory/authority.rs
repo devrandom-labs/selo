@@ -15,8 +15,8 @@ use bombay::ports::identity::{
 };
 use bombay::remote::OwnedResponderAuthority;
 use selo_bombay::{
-    DEVICE_MAILBOX_PROTOCOL, DelegationAuthority, MeshAuthority, REGISTRAR_PROTOCOL,
-    WATCHER_PROTOCOL, WITNESS_PROTOCOL,
+    DEVICE_MAILBOX_PROTOCOL, DelegationAuthority, MeshAuthority, OAUTH_GRANT_PROTOCOL,
+    REGISTRAR_PROTOCOL, TEL_REGISTRY_PROTOCOL, WATCHER_PROTOCOL, WITNESS_PROTOCOL,
 };
 use tokio::sync::watch;
 
@@ -26,6 +26,28 @@ use super::MeshDirectorySnapshot;
 
 const TOPIC_GATE_PREFIX: &str = "topic-sub-";
 const TOPIC_GATE_OPERATIONS: &[&str] = &["subscribe"];
+const HUB_MAILBOX_OPERATIONS: &[&str] =
+    &["enqueue", "enqueue_external", "fetch_batch", "ack_up_to"];
+const TEL_REGISTRY_OPERATIONS: &[&str] = &[
+    "submit_tel_frame",
+    "query_tel_status",
+    "query_tel_cesr_range",
+];
+const OAUTH_GRANT_OPERATIONS: &[&str] = &[
+    "stage_par",
+    "consume_par",
+    "issue_auth_code",
+    "redeem_auth_code",
+    "burn_challenge",
+    "burn_dpop_jti",
+    "stage_device_flow",
+    "approve_device_flow",
+    "deny_device_flow",
+    "poll_device_flow",
+    "put_vlei_presentation",
+    "read_vlei_presentation",
+    "list_active_vlei_presentations",
+];
 const MAX_DELEGATION_HOPS: NonZeroUsize = match NonZeroUsize::new(2) {
     Some(depth) => depth,
     None => unreachable!(),
@@ -96,7 +118,15 @@ impl NodeMeshAuthority {
             (
                 NodeRoleProfile::ServiceHub { .. } | NodeRoleProfile::AllRoles,
                 DEVICE_MAILBOX_PROTOCOL,
-            ) => Some(&["enqueue", "fetch_batch", "ack_up_to"]),
+            ) => Some(HUB_MAILBOX_OPERATIONS),
+            (
+                NodeRoleProfile::ServiceHub { .. } | NodeRoleProfile::AllRoles,
+                TEL_REGISTRY_PROTOCOL,
+            ) => Some(TEL_REGISTRY_OPERATIONS),
+            (
+                NodeRoleProfile::ServiceHub { .. } | NodeRoleProfile::AllRoles,
+                OAUTH_GRANT_PROTOCOL,
+            ) => Some(OAUTH_GRANT_OPERATIONS),
             _ => None,
         }
     }

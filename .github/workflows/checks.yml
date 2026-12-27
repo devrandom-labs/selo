@@ -19,7 +19,7 @@ jobs:
   flake_shards:
     name: Flake shard (${{ matrix.shard }})
     runs-on: ubuntu-latest
-    timeout-minutes: 90
+    timeout-minutes: 120
     permissions:
       actions: write
       contents: read
@@ -27,7 +27,7 @@ jobs:
       fail-fast: ${{ github.event_name == 'pull_request' }}
       matrix:
         include:
-          - shard: lint-and-docs
+          - shard: lint-and-clippy
             verify_exhaustiveness: "true"
             derivations: >-
               selo-antigame-selftest
@@ -37,6 +37,9 @@ jobs:
               selo-nostd
               selo-wasm32
               selo-clippy
+          - shard: docs-and-doctest
+            verify_exhaustiveness: "false"
+            derivations: >-
               selo-doc
               selo-doctest
           - shard: workspace-build
@@ -53,6 +56,8 @@ jobs:
               selo-postgres-test
               selo-node-smoke
               selo-node-image-smoke
+              selo-kms-pkcs11-smoke
+              selo-kms-pkcs11-image-smoke
     steps:
       - name: Checkout repository
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
@@ -87,7 +92,7 @@ jobs:
           restore-prefixes-first-match: |
             nix-checks-${{ runner.os }}-${{ matrix.shard }}-
             nix-checks-${{ runner.os }}-
-          gc-max-store-size-linux: 1G
+          gc-max-store-size-linux: 4G
           purge: true
           purge-prefixes: nix-checks-${{ runner.os }}-${{ matrix.shard }}-
           purge-created: 0
@@ -312,7 +317,31 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        shard: ["0/8", "1/8", "2/8", "3/8", "4/8", "5/8", "6/8", "7/8"]
+        shard:
+          - "0/24"
+          - "1/24"
+          - "2/24"
+          - "3/24"
+          - "4/24"
+          - "5/24"
+          - "6/24"
+          - "7/24"
+          - "8/24"
+          - "9/24"
+          - "10/24"
+          - "11/24"
+          - "12/24"
+          - "13/24"
+          - "14/24"
+          - "15/24"
+          - "16/24"
+          - "17/24"
+          - "18/24"
+          - "19/24"
+          - "20/24"
+          - "21/24"
+          - "22/24"
+          - "23/24"
     permissions:
       actions: write
       contents: read
@@ -339,7 +368,7 @@ jobs:
             nix-mutants-indiff-${{ runner.os }}-${{ strategy.job-index }}-
             nix-mutants-indiff-${{ runner.os }}-
             nix-checks-${{ runner.os }}-
-          gc-max-store-size-linux: 1G
+          gc-max-store-size-linux: 2G
 
       - name: Run cargo-mutants shard on PR production diff
         shell: bash
@@ -358,7 +387,7 @@ jobs:
             exit 0
           fi
           nix develop -c bash -euo pipefail <<'SH'
-            shard_count=$(cargo-mutants mutants --in-diff pr.diff --shard "$MUTANTS_SHARD" --sharding slice --list | wc -l)
+            shard_count=$(cargo-mutants mutants --all-features --in-diff pr.diff --shard "$MUTANTS_SHARD" --sharding slice --list | wc -l)
             echo "Shard ${MUTANTS_SHARD} assigned ${shard_count} mutant(s)."
             if (( shard_count == 0 )); then
               echo "No mutants assigned to shard ${MUTANTS_SHARD} — skipping."
@@ -367,10 +396,11 @@ jobs:
             status=0
             CARGO_PROFILE_DEV_DEBUG=0 CARGO_PROFILE_TEST_DEBUG=0 \
             PROPTEST_CASES=64 cargo-mutants mutants \
+              --all-features \
               --in-diff pr.diff \
               --shard "$MUTANTS_SHARD" \
               --sharding slice \
-              --test-tool nextest --test-workspace false --jobs 2 \
+              --test-tool nextest --test-workspace false --jobs 1 \
               --no-shuffle --colors never \
               --minimum-test-timeout 60 \
               -- --test-threads 2 || status=$?
